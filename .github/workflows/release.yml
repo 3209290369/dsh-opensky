@@ -1,0 +1,36 @@
+name: release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build archive packages
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          PREFIX="dsh-opensky-${VERSION}"
+          git archive --format=zip --prefix="${PREFIX}/" -o "${PREFIX}.zip" HEAD
+          git archive --format=tar.gz --prefix="${PREFIX}/" -o "${PREFIX}.tar.gz" HEAD
+          ls -lh "${PREFIX}.zip" "${PREFIX}.tar.gz"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+      - name: Ensure release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "v${VERSION}" >/dev/null 2>&1 || \
+            gh release create "v${VERSION}" --title "dsh-opensky v${VERSION}" --notes "dsh-opensky v${VERSION}"
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PREFIX="dsh-opensky-${VERSION}"
+          gh release upload "v${VERSION}" "${PREFIX}.zip" "${PREFIX}.tar.gz" --clobber
