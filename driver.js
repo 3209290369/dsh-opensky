@@ -1,0 +1,445 @@
+// Windows desktop driver for dsh-opensky: wraps a long-lived PowerShell host
+// (scripts/win-host.ps1) with JSON-lines RPC. No native npm dependencies.
+import { spawn } from 'node:child_process'
+import { createInterface } from 'node:readline'
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
+import { folders, programs, windowsApps, normalizeShortcut } from './commands.js'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const hostScript = join(__dirname, 'scripts', 'win-host.ps1')
+
+const VK = {
+  enter: 0x0d, tab: 0x09, space: 0x20, escape: 0x1b, backspace: 0x08, delete: 0x2e,
+  left: 0x25, up: 0x26, right: 0x27, down: 0x28, home: 0x24, end: 0x23,
+  pageup: 0x21, pagedown: 0x22,
+  insert: 0x2d, printscreen: 0x2c, pause: 0x13, capslock: 0x14, numlock: 0x90, scrolllock: 0x91, menu: 0x5d,
+  ',': 0xbc, '.': 0xbe, '/': 0xbf, '[': 0xdb, ']': 0xdd, '=': 0xbb, '-': 0xbd,
+  ';': 0xba, "'": 0xde, '`': 0xc0, '\\': 0xdc,
+}
+const MODIFIERS = { primary: 0x11, ctrl: 0x11, shift: 0x10, alt: 0x12, meta: 0x5b }
+for (let i = 0; i < 26; i++) VK[String.fromCharCode(97 + i)] = 0x41 + i
+for (let i = 0; i < 10; i++) VK[String(i)] = 0x30 + i
+for (let i = 1; i <= 24; i++) VK['f' + i] = 0x6f + i // F1 = 0x70
+
+export function virtualKeys(chord) {
+  const parts = normalizeShortcut(String(chord)).split('+')
+  const out = []
+  // A lone modifier is itself a key: "meta"/"win" opens the Start menu.
+  if (parts.length === 1 && Object.hasOwn(MODIFIERS, parts[0])) return [MODIFIERS[parts[0]]]
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]
+    if (i < parts.length - 1) {
+      if (!Object.hasOwn(MODIFIERS, part)) throw Error('Unsupported shortcut')
+      out.push(MODIFIERS[part])
+    } else {
+      if (!Object.hasOwn(VK, part)) throw Error('Unsupported shortcut')
+      out.push(VK[part])
+    }
+  }
+  return out
+}
+
+function powershellPath() {
+  const root = process.env.SystemRoot || 'C:\\Windows'
+  const full = join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  return existsSync(full) ? full : 'powershell.exe'
+}
+
+const winApps = {
+  edge: { start: 'msedge.exe' },
+  word: { paths: ['Microsoft Office/root/Office16/WINWORD.EXE', 'Microsoft Office/Office16/WINWORD.EXE'] },
+  excel: { paths: ['Microsoft Office/root/Office16/EXCEL.EXE', 'Microsoft Office/Office16/EXCEL.EXE'] },
+  vscode: {
+    paths: ['Microsoft VS Code/Code.exe'],
+    user: 'Programs/Microsoft VS Code/Code.exe',
+  },
+  whatsapp: { appId: '5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App' },
+  teams: { appId: 'MSTeams_8wekyb3d8bbwe!MSTeams' },
+  doubao: {
+    paths: ['Doubao/Doubao.exe'],
+    extra: ['D:/豆包/Doubao/Doubao.exe'],
+    user: 'Programs/Doubao/Doubao.exe',
+  },
+}
+
+function folderPath(name) {
+  const home = process.env.USERPROFILE || ''
+  const map = {
+    desktop: join(home, 'Desktop'),
+    downloads: join(home, 'Downloads'),
+    documents: join(home, 'Documents'),
+    pictures: join(home, 'Pictures'),
+    videos: join(home, 'Videos'),
+  }
+  return map[name]
+}
+
+function spawnDetached(file, args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, args, { detached: true, stdio: 'ignore', windowsHide: true, shell: false })
+    child.once('error', reject)
+    child.once('spawn', () => {
+      child.unref()
+      resolve()
+    })
+  })
+}
+
+// Locate the 豆包 (Doubao) desktop app without relying on PATH.
+function doubaoPath() {
+  const candidates = []
+  const local = process.env.LOCALAPPDATA
+  const home = process.env.USERPROFILE
+  if (local) candidates.push(join(local, 'Programs', 'Doubao', 'Doubao.exe'), join(local, 'Doubao', 'Doubao.exe'))
+  for (const root of [process.env.ProgramFiles, process.env.ProgramW6432, process.env['ProgramFiles(x86)']]) {
+    if (root) candidates.push(join(root, 'Doubao', 'Doubao.exe'))
+  }
+  for (const drive of [home?.slice(0, 2), 'D:', 'C:', 'E:'].filter(Boolean)) {
+    candidates.push(drive + '\\豆包\\Doubao\\Doubao.exe', drive + '\\Doubao\\Doubao.exe')
+  }
+  try {
+    for (const dir of [join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs'), join(process.env.ProgramData || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs')]) {
+      for (const f of readdirSync(dir).filter((n) => /豆包|doubao/i.test(n) && n.endsWith('.lnk'))) {
+        candidates.push(join(dir, f))
+      }
+    }
+  } catch {}
+  const hit = candidates.find((p) => p && existsSync(p))
+  return hit || null
+}
+
+export class WindowsDriver {
+  constructor({ dataDir, slow = false, platform = process.platform } = {}) {
+    this.dataDir = dataDir
+    this.framesDir = join(dataDir, 'frames')
+    this.slow = slow
+    this.platform = platform
+    this.child = null
+    this.nextId = 1
+    this.pending = new Map()
+    this.stderr = ''
+    this.frameSeq = 0
+    this.infoCache = null
+    this.jpegCache = new Map()
+  }
+
+  async start() {
+    if (this.child) return
+    mkdirSync(this.framesDir, { recursive: true })
+    const child = spawn(
+      powershellPath(),
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', hostScript],
+      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+    )
+    this.child = child
+    child.stderr.on('data', (chunk) => {
+      this.stderr = (this.stderr + chunk.toString()).slice(-4000)
+    })
+    const rl = createInterface({ input: child.stdout })
+    rl.on('line', (line) => {
+      const trimmed = line.trim()
+      if (!trimmed.startsWith('{')) return
+      let message
+      try {
+        message = JSON.parse(trimmed)
+      } catch {
+        return
+      }
+      const waiter = this.pending.get(message.id)
+      if (!waiter) return
+      this.pending.delete(message.id)
+      if (message.ok) waiter.resolve(message.result)
+      else waiter.reject(Error(message.error || 'desktop helper failed'))
+    })
+    child.on('exit', (code) => {
+      this.child = null
+      for (const waiter of this.pending.values()) waiter.reject(Error(`desktop helper exited (${code}) ${this.stderr.trim().slice(-400)}`))
+      this.pending.clear()
+    })
+    await this.call('info')
+  }
+
+  stop() {
+    const child = this.child
+    this.child = null
+    try {
+      child?.stdin?.end()
+      child?.kill()
+    } catch {}
+  }
+
+  call(action, args = {}, timeoutMs = 30000) {
+    if (!this.child) return Promise.reject(Error('desktop helper is not running'))
+    const id = this.nextId++
+    const payload = JSON.stringify({ id, action, ...args })
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) reject(Error(`desktop helper timed out: ${action}`))
+      }, timeoutMs)
+      this.pending.set(id, {
+        resolve: (value) => { clearTimeout(timer); resolve(value) },
+        reject: (error) => { clearTimeout(timer); reject(error) },
+      })
+      this.child.stdin.write(payload + '\n')
+    })
+  }
+
+  async info({ fresh = false } = {}) {
+    if (!fresh && this.infoCache && Date.now() - this.infoCache.at < 4000) return this.infoCache.value
+    const value = await this.call('info')
+    this.infoCache = { at: Date.now(), value }
+    return value
+  }
+
+  async bounds() {
+    const { screen } = await this.info()
+    return { x: screen.left, y: screen.top, width: screen.width, height: screen.height }
+  }
+
+  async cursor() {
+    return this.call('cursor')
+  }
+
+  async foreground() {
+    return this.call('foreground')
+  }
+
+  // After launching an app/URL, wait until a different window (or a new title)
+  // comes to the foreground, up to timeoutMs. Returns the new foreground or null.
+  async waitForForegroundChange(prev, timeoutMs = 5000) {
+    const until = performance.now() + timeoutMs
+    while (performance.now() < until) {
+      await delay(150)
+      let fg = null
+      try { fg = await this.foreground() } catch {}
+      if (fg && fg.hwnd && (!prev || fg.hwnd !== prev.hwnd || fg.title !== prev.title)) return fg
+    }
+    return null
+  }
+
+  async focus() {
+    return this.call('focus')
+  }
+
+  async uia({ maxItems = 48, maxNodes = 400, hwnd } = {}) {
+    const out = await this.call('uia', { maxItems, maxNodes, ...(hwnd ? { hwnd: String(hwnd) } : {}) })
+    return Array.isArray(out?.items) ? out.items : out?.items ? [out.items] : []
+  }
+
+  // Trigger a button/hyperlink/tab directly through UI Automation InvokePattern
+  // instead of moving the mouse. Resolves true when invoked, false when the
+  // handle is stale/unusable (caller falls back to a normal mouse click).
+  async invoke(iid) {
+    if (!iid) return false
+    try {
+      return (await this.call('invoke', { iid: String(iid) }, 8000)) === true
+    } catch (e) {
+      // Timeout means the app may still be processing the invoke: do NOT let
+      // the caller fall back to a mouse click (that could double-activate).
+      if (/timed out/i.test(String(e?.message || ''))) return null
+      return false
+    }
+  }
+
+  // Windows built-in OCR of the primary screen. Returns physical-pixel line
+  // boxes {lines:[{text,x,y,w,h}], screen:{left,top,width,height}} or null.
+  async ocr({ maxEdge = 1024 } = {}) {
+    try {
+      const out = await this.call('ocr', { maxEdge }, 15000)
+      if (!out || !Array.isArray(out.lines)) return null
+      return out
+    } catch {
+      return null
+    }
+  }
+
+  async move(x, y) {
+    await this.call('move', { x: Math.round(x), y: Math.round(y) })
+  }
+
+  async click({ x, y, button = 'left', count = 1 }) {
+    await this.call('click', {
+      ...(x != null && y != null ? { x: Math.round(x), y: Math.round(y) } : {}),
+      right: button === 'right',
+      count,
+    })
+  }
+
+  async scroll(dy, at) {
+    await this.call('scroll', {
+      dy: Math.round(dy),
+      ...(at && at.x != null && at.y != null ? { x: Math.round(at.x), y: Math.round(at.y) } : {}),
+    })
+  }
+
+  async press(chord, { repeat = 1, hold = 0 } = {}) {
+    await this.call('press', { vks: virtualKeys(chord), repeat, hold })
+  }
+
+  // Press at one point, glide with the primary button held, release at the other.
+  async drag(from, to) {
+    await this.call('drag', {
+      x1: Math.round(from.x), y1: Math.round(from.y),
+      x2: Math.round(to.x), y2: Math.round(to.y),
+    })
+  }
+
+  // { cursor: {x,y}, idle } — idle is ms since the last user mouse/keyboard input.
+  async activity() {
+    return this.call('activity')
+  }
+
+  async activate(hwnd) {
+    try {
+      return await this.call('activate', { hwnd: String(hwnd) })
+    } catch {
+      return false
+    }
+  }
+
+  // In-memory before/after frames for fast verification: mark = grab the screen into the
+  // helper's memory; diffMark = grab again and diff (no PNG encode, no disk, one RPC).
+  async markScreen() {
+    return this.call('mark', {}, 15000)
+  }
+
+  async diffMark(rect) {
+    const out = await this.call('diffmark', rect ? { rect: [rect.x, rect.y, rect.w, rect.h] } : {}, 15000)
+    if (out?.nomark) return undefined
+    const total = out.total ?? 1
+    const changed = out.changed ?? 1
+    return { mismatch: !!out.mismatch, changed, total, ratio: total ? changed / total : 1 }
+  }
+
+  // Live-mode snapshot: in-memory downscaled JPEG of the primary screen (no disk write).
+  async snap({ maxEdge = 1024, quality = 68 } = {}) {
+    const out = await this.call('snap', { maxEdge, quality }, 15000)
+    return { jpeg: Buffer.from(out.jpeg, 'base64'), bytes: out.bytes }
+  }
+
+  async crop(png, rectPx, out) {
+    return this.call('crop', { png, out, x: rectPx.x, y: rectPx.y, w: rectPx.w, h: rectPx.h })
+  }
+
+  // Silent screen recording to an animated GIF. Blocks for `seconds`.
+  async record({ seconds, out, fps = 4, maxEdge = 1024 }) {
+    return this.call('record', { seconds, out, fps, maxEdge }, Math.max(30000, seconds * 1000 + 20000))
+  }
+
+  async type(text) {
+    if (!text) return
+    // Send in bounded chunks so a huge string never overflows the helper pipe line.
+    for (let i = 0; i < text.length; i += 4000) {
+      await this.call('type', { text: text.slice(i, i + 4000) }, 60000)
+    }
+  }
+
+  async captureFrame() {
+    const file = join(this.framesDir, `frame-${Date.now()}-${this.frameSeq++}.png`)
+    const out = await this.call('capture', { file }, 30000)
+    this.pruneFrames()
+    return { png: file, left: out.left, top: out.top, width: out.width, height: out.height, at: performance.now() }
+  }
+
+  pruneFrames() {
+    try {
+      const files = readdirSync(this.framesDir)
+        .filter((f) => f.startsWith('frame-') && (f.endsWith('.png') || f.endsWith('.jpg')))
+        .map((f) => ({ f, t: statSync(join(this.framesDir, f)).mtimeMs }))
+        .sort((a, b) => b.t - a.t)
+      for (const old of files.slice(40)) {
+        rmSync(join(this.framesDir, old.f), { force: true })
+        this.jpegCache.delete(join(this.framesDir, old.f))
+      }
+      for (const key of this.jpegCache.keys()) if (!existsSync(key)) this.jpegCache.delete(key)
+    } catch {}
+  }
+
+  // Model-facing screenshot: JPEG, long edge at most 1440, quality 78 (same as Opensky).
+  async jpegFor(png) {
+    if (this.jpegCache.has(png)) return this.jpegCache.get(png)
+    const out = png.replace(/\.png$/i, '.jpg')
+    await this.call('jpeg', { png, out, maxEdge: 1440, quality: 78 })
+    this.jpegCache.set(png, out)
+    return out
+  }
+
+  // Pixel diff. rect is in frame pixels: {x,y,w,h}; omit to compare the whole frame.
+  async compare(aPng, bPng, rect) {
+    if (!aPng || !bPng || aPng === bPng) return { changed: 0, total: 1, ratio: 0, mismatch: false }
+    const args = { a: aPng, b: bPng }
+    if (rect) args.rect = [rect.x, rect.y, rect.w, rect.h]
+    const out = await this.call('compare', args, 30000)
+    const ratio = out.total > 0 ? out.changed / out.total : 0
+    return { changed: out.changed, total: out.total, ratio, mismatch: !!out.mismatch }
+  }
+
+  async clipboardImage(frame, rectPx) {
+    await this.call('clipboard', { png: frame.png, x: rectPx.x, y: rectPx.y, w: rectPx.w, h: rectPx.h })
+  }
+
+  async openProgram(name) {
+    // URLs and absolute paths are opened directly.
+    if (/^https?:\/\//i.test(name)) {
+      await spawnDetached('cmd.exe', ['/c', 'start', '', `"${name}"`])
+      return
+    }
+    if (/^[a-zA-Z]:[\\/]|^\\\\/.test(name)) {
+      if (!existsSync(name)) throw Error('That path does not exist: ' + name)
+      await spawnDetached(name, [])
+      return
+    }
+    if (name === 'browser') {
+      await spawnDetached('cmd.exe', ['/c', 'start', '', 'https://www.google.com'])
+      return
+    }
+    if (name === 'doubao') {
+      const exe = process.env.DOUBAO_PATH || doubaoPath()
+      if (!exe) throw Error('豆包 (Doubao) was not found on this computer. Open https://www.doubao.com/chat/ in the browser instead.')
+      if (exe.toLowerCase().endsWith('.lnk')) await spawnDetached('cmd.exe', ['/c', 'start', '', `"${exe}"`])
+      else await spawnDetached(exe, [])
+      return
+    }
+    if (folders.includes(name)) {
+      const dir = folderPath(name)
+      if (!dir || !existsSync(dir)) throw Error('Could not open the ' + name + ' folder.')
+      await spawnDetached('explorer.exe', [dir])
+      return
+    }
+    if (windowsApps.includes(name)) {
+      const app = winApps[name]
+      if (app.start) {
+        await spawnDetached('cmd.exe', ['/c', 'start', '', app.start])
+        return
+      }
+      if (app.appId) {
+        await spawnDetached('explorer.exe', ['shell:AppsFolder\\' + app.appId])
+        return
+      }
+      const roots = new Set([process.env.ProgramFiles, process.env.ProgramW6432, process.env['ProgramFiles(x86)']].filter(Boolean))
+      const candidates = []
+      for (const root of roots) for (const rel of app.paths || []) candidates.push(join(root, ...rel.split('/')))
+      if (app.user && process.env.LOCALAPPDATA) candidates.push(join(process.env.LOCALAPPDATA, ...app.user.split('/')))
+      const file = candidates.find((p) => existsSync(p))
+      if (!file) throw Error(name[0].toUpperCase() + name.slice(1) + ' was not found in a standard Windows installation.')
+      await spawnDetached(file, [])
+      return
+    }
+    const target = programs[name]?.[1]
+    if (!target) throw Error('Unsupported app')
+    if (/^[a-z]+:/i.test(target) && !target.endsWith('.exe')) {
+      await spawnDetached('cmd.exe', ['/c', 'start', '', target])
+      return
+    }
+    await spawnDetached('cmd.exe', ['/c', 'start', '', target])
+  }
+
+  async pause(ms) {
+    await delay(ms)
+  }
+}
+
+export { delay }

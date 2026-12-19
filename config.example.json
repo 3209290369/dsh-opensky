@@ -1,0 +1,18 @@
+{
+  "review": "never",
+  "autoApprove": true,
+  "live": {
+    "mode": "auto",
+    "slowRoutes": [],
+    "uiaHints": true,
+    "fallback": {
+      "provider": "your-fast-vision-provider",
+      "model": "your-model-id"
+    },
+    "hedge": {
+      "provider": "your-backup-vision-provider",
+      "model": "your-backup-model-id"
+    },
+    "hedgeMs": 5000
+  }
+}
