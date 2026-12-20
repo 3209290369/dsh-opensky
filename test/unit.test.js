@@ -2098,3 +2098,23 @@ test('recorder does not flag truncation for skipped sensitive or invalid entries
   assert.equal(draft.steps.length, 120)
   assert.equal(draft.truncated, undefined)
 })
+
+test('first step rejects a different recorded windowId when no title was recorded', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-hwnd-mismatch-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'hwnd-only', goal: 'x', windowTitle: '',
+    steps: [{ action: 'click', coords: { x: 120, y: 240 }, windowId: '200', effect: 'none' }],
+  })
+  const guard = {
+    observation: null, ocr: null,
+    async map() { guard.observation = { window: '999', title: '', items: [] }; return guard.observation },
+    async refreshOcr() { return { lines: [] } },
+  }
+  const calls = []
+  const runStep = async (step) => { calls.push(step); return { result: 'Done' } }
+  await assert.rejects(
+    () => workflow('run workflow hwnd-only', { directory: dir, guard, runStep, check: () => {} }),
+    /active window changed/,
+  )
+  assert.equal(calls.some((c) => c.action === 'click'), false, 'must not click blindly in a different window')
+})

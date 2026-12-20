@@ -1087,9 +1087,11 @@ export class LiveRunner {
             if (signal?.aborted) throw signal.reason || Error('Cancelled')
             return { res, ref: null, snapError: null, controls: '', appCard: '', obsId: null, keptObsId, readOnly: true, browser: '', zoomRef, zoomMeta, fg: null, beforeObs, afterObs, monitor: this.lastSnap?.monitor || null, capture: this.lastSnap?.capture || null }
           }
-          // A trailing wait already let the UI settle; a trailing waitFor/ocr/zoom
-          // is read-only and does not change the screen, so skip the settle poll.
-          const alreadyWaited = last?.action === 'ocr' || last?.action === 'waitFor' || last?.action === 'zoom' || last?.action === 'zoomTo' || last?.action === 'get_state' || (last?.action === 'wait' && (Number(last.seconds) || 0) >= 0.15)
+          // A trailing wait of 150ms+ already let the UI settle. Other trailing
+          // read-only actions (ocr / waitFor / zoom / get_state) do not wait for
+          // an earlier mutating action's animation, so only a no-op batch may skip
+          // the settle poll here.
+          const alreadyWaited = last?.action === 'wait' && (Number(last.seconds) || 0) >= 0.15
           // Stale rejection / failed batch / pure read-only actions changed
           // nothing on screen: skip the settle poll (saves 90–480 ms per call).
           const noMutation = !res?.mutated

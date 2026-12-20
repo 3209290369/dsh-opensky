@@ -1093,3 +1093,21 @@ test('record:true saves a workflow draft from the successful action trace', asyn
   assert.deepEqual(saved.steps[0].coords, { x: 820, y: 910 })
   assert.deepEqual(saved.steps[0].expect, { stable: true })
 })
+
+test('mixed mutating + trailing read-only call still waits for the UI to settle', async () => {
+  const engine = {
+    exclusive: (fn) => fn(),
+    async runSteps() { return { result: 'Done', notes: [], marks: [], mutated: true } },
+  }
+  const runner = new LiveRunner({ llm: {}, route: ROUTE, attachments: fakeAttachments(), engine, driver: fakeDriver() })
+  let seenSkip = null
+  runner.waitScreenSettled = async ({ skip = false } = {}) => { seenSkip = skip }
+  const call = runner.startCall(
+    { args: '{}' },
+    [{ action: 'click', x: 100, y: 100, effect: 'none' }, { action: 'ocr', effect: 'none' }],
+    new AbortController().signal,
+  )
+  const out = await call.promise
+  assert.equal(out.res.result, 'Done')
+  assert.equal(seenSkip, false, 'a trailing read-only action must not skip settling after a click')
+})

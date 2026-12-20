@@ -740,9 +740,15 @@ async function replayRich(record, steps, { guard, runStep, signal, check, direct
     // Same hwnd as recorded = same window even if its title changed (document /
     // tab names in the title). Only when the hwnd differs (new window or a
     // recording without windowId) fall back to matching the recorded title.
-    if (stepWindowId && obs.window != null && String(obs.window) === stepWindowId) {
-      expectedWindow = String(obs.window)
-      return
+    if (stepWindowId && obs.window != null) {
+      if (String(obs.window) === stepWindowId) {
+        expectedWindow = String(obs.window)
+        return
+      }
+      // A recorded hwnd that no longer matches must not fall through to blindly
+      // adopting whatever window is foreground. If a title was recorded too we
+      // may still accept a recreated window with the same title below.
+      if (!title) throw Error('The active window changed.')
     }
     if (!title) {
       if (obs.window != null) expectedWindow = String(obs.window)
