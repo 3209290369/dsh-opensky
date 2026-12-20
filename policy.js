@@ -10,7 +10,7 @@ import { programs, appName } from './commands.js'
 export const APP_MODES = ['readonly', 'ask', 'auto']
 // Actions that do not change the target application. A readonly app policy
 // permits only these. (move/scroll/click/type/press/... are all mutating.)
-export const OBSERVE_ACTIONS = new Set(['wait', 'waitFor', 'ocr', 'label', 'box', 'line', 'zoom', 'zoomTo', 'get_state'])
+export const OBSERVE_ACTIONS = new Set(['wait', 'waitFor', 'ocr', 'label', 'box', 'line', 'zoom', 'zoomTo', 'copy_region', 'get_state'])
 
 const SECURE_EXES = new Set([
   'consent.exe', 'logonui.exe', 'lockapp.exe', 'winlogon.exe',
@@ -20,9 +20,14 @@ const HOST_EXES = new Set(['deepseek harness.exe', 'deepseek-harness.exe', 'dsh.
 const HOST_STEMS = new Set(['deepseek harness', 'deepseek-harness', 'dsh', 'dsh-desktop'])
 const URL_BROWSERS = ['browser', 'chrome', 'edge', 'firefox', 'chromium', 'msedge']
 
+// Exact labels whose raw Name is safe to echo for a sensitive field.
 const KNOWN_PASSWORD_LABEL = /^(?:password|passwd|pwd|密码|密碼|口令|passcode|pin|text input)$/i
-const PASSWORD_LABEL = /^(?:password|passwd|pwd|密码|密碼|口令|passcode|pin)$/i
-const PASSWORD_AID = /pass(?:word|wd|code)?|pwd|密码|密碼/i
+// Broader detection for editable fields whose visible label/placeholder still
+// names a password (e.g. "请输入密码", "Confirm password", "Password input").
+// A password field switched to "show password" can report IsPassword=false,
+// so relying only on the exact label used to miss it.
+const PASSWORD_LABEL = /password|passwd|\bpwd\b|passcode|\bpin\b|密码|密碼|口令|验证码|校验码|动态码|安全码|\botp\b|\bcvv\b|\bcvc\b|one[- ]?time|(?:verification|security)[- ]?code|card\s*number|credit\s*card|银行卡|信用卡|卡号/i
+const PASSWORD_AID = /pass(?:word|wd|code)|\bpwd\b|密码|密碼|otp|onetime|one[- ]?time|verification|securitycode|cvv|cvc|cardnum|cardnumber|creditcard|验证码/i
 
 export const SENSITIVE_FIELD_MESSAGE =
   'SensitiveFieldRefused: password / sensitive fields cannot be typed into automatically. Clicking to focus is allowed, but ask the user to enter the secret manually.'
@@ -154,7 +159,11 @@ export function isSensitiveControl(obj) {
   if (obj.isPassword === true || obj.sensitive === true) return true
   const role = String(obj.role || '').toLowerCase()
   if (/password|securetext|axsecure/.test(role)) return true
-  if ((role === 'edit' || role === 'document' || role === 'custom') &&
+  // A whole document/editor node can be named after its file or page title
+  // ("password.txt", "How to reset password - Chrome"). Only input-like roles
+  // use the visible-label heuristic; real password documents still report
+  // IsPassword/sensitive directly.
+  if ((role === 'edit' || role === 'textbox' || role === 'combobox' || role === 'custom') &&
       (PASSWORD_LABEL.test(String(obj.name || '').trim()) || PASSWORD_AID.test(String(obj.automationId || '')))) {
     return true
   }

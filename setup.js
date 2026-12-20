@@ -83,12 +83,32 @@ if (process.argv[2] === 'disable') {
   config.dsh.profile.bundles = bundles.filter((x) => x !== name)
 } else {
   fs.mkdirSync(vendor, { recursive: true })
-  for (const file of files) fs.copyFileSync(join(here, file), join(vendor, file))
-  for (const dir of dirs) fs.cpSync(join(here, dir), join(vendor, dir), { recursive: true })
-  if (!fs.existsSync(link)) {
+  // Running setup.js from the installed vendor copy itself must not copy
+  // files/directories onto themselves (fs.cpSync throws ERR_FS_CP_EINVAL).
+  const sameDir = fs.realpathSync(here).toLowerCase() === fs.realpathSync(vendor).toLowerCase()
+  if (!sameDir) {
+    for (const file of files) fs.copyFileSync(join(here, file), join(vendor, file))
+    for (const dir of dirs) fs.cpSync(join(here, dir), join(vendor, dir), { recursive: true })
+  }
+  const ensureLink = () => {
+    let current = null
+    try { current = fs.realpathSync(link) } catch {}
+    let wanted = null
+    try { wanted = fs.realpathSync(vendor) } catch {}
+    if (current && wanted && current.toLowerCase() === wanted.toLowerCase()) return
+    // A broken junction or one pointing at an old plugin copy makes the module
+    // resolver fail (or load stale code). Only replace entries that are links;
+    // never delete a real user directory/file with the same name.
+    let st = null
+    try { st = fs.lstatSync(link) } catch {}
+    if (st) {
+      if (!st.isSymbolicLink()) throw Error(`node_modules/${name} 已存在且不是链接，请先手动移除：${link}`)
+      fs.unlinkSync(link)
+    }
     fs.mkdirSync(dirname(link), { recursive: true })
     fs.symlinkSync(vendor, link, 'junction')
   }
+  ensureLink()
   if (fs.realpathSync(createRequire(manifest).resolve(name)) !== fs.realpathSync(join(vendor, 'index.js'))) {
     throw Error('插件解析路径不一致')
   }
@@ -99,10 +119,16 @@ if (process.argv[2] === 'disable') {
 const after = JSON.stringify(config, null, 2) + '\n'
 if (after !== before) {
   const temp = `${manifest}.${name}-${Date.now()}`
-  fs.writeFileSync(temp + '.bak', before, { flag: 'wx' })
-  fs.writeFileSync(temp, after, { flag: 'wx' })
-  if (fs.readFileSync(manifest, 'utf8') !== before) throw Error('配置正在变更，请重试')
-  fs.renameSync(temp, manifest)
+  try {
+    fs.writeFileSync(temp + '.bak', before, { flag: 'wx' })
+    fs.writeFileSync(temp, after, { flag: 'wx' })
+    if (fs.readFileSync(manifest, 'utf8') !== before) throw Error('配置正在变更，请重试')
+    fs.renameSync(temp, manifest)
+  } finally {
+    // If the concurrent-change check or rename fails, never leave a stray
+    // temporary manifest beside package.json for DSH to trip over.
+    try { fs.rmSync(temp, { force: true }) } catch {}
+  }
 }
 console.log(name, config.dsh.profile.bundles.includes(name) ? 'enabled' : 'disabled')
 if (config.dsh.profile.bundles.includes(name)) {

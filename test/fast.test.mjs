@@ -2,7 +2,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { FastOpenAIClient, parseProviderFromPatch, toOpenAIMessages, findProviderConfig } from '../fast-client.js'
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { FastOpenAIClient, parseProviderFromPatch, toOpenAIMessages, toGeminiContents, ResponsesClient, findProviderConfig, profileDirs } from '../fast-client.js'
 
 test('parseProviderFromPatch reads the llm-pi-ai provider route scalars', () => {
   const yaml = `# comment
@@ -23,7 +26,7 @@ test('parseProviderFromPatch reads the llm-pi-ai provider route scalars', () => 
       other:
         apiKeyEnv: OTHER_KEY
         api: openai-responses
-        baseURL: https://other.test/v1
+        baseURL: "https://other.test/v1" # quoted inline comment
 - id: agent-default-model
   config:
     provider: deep
@@ -32,13 +35,35 @@ test('parseProviderFromPatch reads the llm-pi-ai provider route scalars', () => 
   assert.deepEqual(deep, { provider: 'deep', apiKeyEnv: 'DEEP_API_KEY', api: 'openai-completions', baseURL: 'https://example.test/v1' })
   const other = parseProviderFromPatch(yaml, 'other')
   assert.equal(other.api, 'openai-responses')
+  assert.equal(other.baseURL, 'https://other.test/v1')
   assert.equal(parseProviderFromPatch(yaml, 'missing'), null)
+})
+
+test('profileDirs honors DSH_PROFILE_DIR before default home discovery', () => {
+  const custom = mkdtempSync(join(tmpdir(), 'dsh-profile-override-'))
+  const old = process.env.DSH_PROFILE_DIR
+  process.env.DSH_PROFILE_DIR = custom
+  try {
+    assert.equal(profileDirs()[0], custom)
+  } finally {
+    if (old === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = old
+  }
 })
 
 test('findProviderConfig honours DSH_OPENSKY_BASE_URL override and misses cleanly', () => {
   const cfg = findProviderConfig('deep', { dirs: [], env: { DSH_OPENSKY_BASE_URL: 'http://127.0.0.1:9/v1', DSH_OPENSKY_API_KEY_ENV: 'K' } })
   assert.equal(cfg.baseURL, 'http://127.0.0.1:9/v1')
   assert.equal(findProviderConfig('nope', { dirs: [], env: {} }), null)
+})
+
+test('findProviderConfig prefers cordis.patch.yml over cordis.yml so the user override protocol wins', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fast-provider-'))
+  writeFileSync(join(dir, 'cordis.yml'), '- id: llm-pi-ai\n  name: "@deepseek-ai/dsh-llm-pi-ai"\n  config:\n    providers:\n      b:\n        apiKeyEnv: B_KEY\n        api: openai-completions\n        baseURL: https://old.example/v1\n')
+  writeFileSync(join(dir, 'cordis.patch.yml'), '- id: llm-pi-ai\n  name: "@deepseek-ai/dsh-llm-pi-ai"\n  config:\n    providers:\n      b:\n        apiKeyEnv: B_KEY\n        api: google-generative-ai\n        baseURL: https://new.example/v1beta\n')
+  const cfg = findProviderConfig('b', { dirs: [dir], env: {} })
+  assert.equal(cfg.api, 'google-generative-ai')
+  assert.equal(cfg.baseURL, 'https://new.example/v1beta')
 })
 
 test('toOpenAIMessages converts DSH-style messages and moves tool screenshots to a user message', () => {
@@ -64,6 +89,34 @@ test('toOpenAIMessages converts DSH-style messages and moves tool screenshots to
   assert.equal(out[3].tool_call_id, 'c1')
   assert.equal(out[4].role, 'user')
   assert.equal(out[4].content[1].image_url.url, 'data:image/jpeg;base64,BBB')
+})
+
+test('all direct transports keep an explicit placeholder for missing tool screenshots', () => {
+  const present = { attachmentId: 'present' }
+  const missing = { attachmentId: 'missing' }
+  const images = new WeakMap([[present, 'AAA']])
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: 'go' }] },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'desktop', arguments: '{}' }, { type: 'tool-call', id: 'c2', name: 'desktop', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'one' }, { type: 'image', attachment: present }] },
+    { role: 'tool', toolCallId: 'c2', content: [{ type: 'text', text: 'two' }, { type: 'image', attachment: missing }] },
+  ]
+  const oa = toOpenAIMessages(messages, images)
+  assert.equal(oa.at(-1).role, 'user')
+  assert.equal(oa.at(-1).content[1].type, 'image_url')
+  assert.deepEqual(oa.at(-1).content[2], { type: 'text', text: '[screenshot unavailable]' }, 'OpenAI tool screenshot marker should survive')
+
+  const gm = toGeminiContents(messages, images)
+  const gmParts = gm.contents.at(-1).parts
+  assert.equal(gmParts.some((p) => p.inlineData?.data === 'AAA'), true)
+  assert.equal(gmParts.some((p) => p.text === '[screenshot unavailable]'), true, 'Gemini tool screenshot marker should survive')
+
+  const rc = new ResponsesClient({ baseURL: 'https://example.test/v1', apiKey: 'k', model: 'm' })
+  const rb = rc.bodyFor({ messages, imageData: images })
+  const last = rb.input.at(-1)
+  assert.equal(last.role, 'user')
+  assert.equal(last.content.some((p) => p.type === 'input_image'), true)
+  assert.equal(last.content.some((p) => p.type === 'input_text' && p.text === '[screenshot unavailable]'), true, 'Responses tool screenshot marker should survive')
 })
 
 test('toOpenAIMessages keeps multiple tool results contiguous before one screenshot user message', () => {
@@ -164,6 +217,92 @@ test('FastOpenAIClient streams reasoning + tool-call deltas and sends reasoning_
   }
 })
 
+test('FastOpenAIClient treats a streamed tool call as tool-calls even when finish_reason is stop', async () => {
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const send = (o) => res.write('data: ' + JSON.stringify(o) + '\n\n')
+      send({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'desktop', arguments: '{"steps":[]}' } }] } }] })
+      send({ choices: [{ delta: {}, finish_reason: 'stop' }] })
+      res.write('data: [DONE]\n\n')
+      res.end()
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  try {
+    const client = new FastOpenAIClient({ baseURL: `http://127.0.0.1:${server.address().port}/v1`, apiKey: 'k', model: 'm' })
+    const chunks = []
+    for await (const c of client.stream({
+      provider: 'p', model: 'm',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }],
+      tools: [{ name: 'desktop', description: 'd', parameters: { type: 'object' } }],
+    })) chunks.push(c)
+    assert.equal(chunks.at(-1).type, 'finish')
+    assert.equal(chunks.at(-1).reason.kind, 'tool-calls')
+  } finally {
+    server.close()
+  }
+})
+
+test('FastOpenAIClient joins standard SSE events whose JSON spans multiple data: lines', async () => {
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"choices":[{"delta":\ndata: {"content":"hi"}}]}\n\n')
+      res.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\n')
+      res.end('data: [DONE]\n\n')
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  try {
+    const client = new FastOpenAIClient({ baseURL: `http://127.0.0.1:${port}/v1`, apiKey: 'k', model: 'm' })
+    const chunks = []
+    for await (const c of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) chunks.push(c)
+    assert.equal(chunks.find((c) => c.type === 'text-delta')?.text, 'hi')
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+  } finally {
+    server.close()
+  }
+})
+
+test('FastOpenAIClient surfaces AbortError instead of a normal finish when cancelled mid-stream', async () => {
+  let resRef = null
+  const server = http.createServer((req, res) => {
+    resRef = res
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'partial' } }] }) + '\n\n')
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  try {
+    const client = new FastOpenAIClient({ baseURL: `http://127.0.0.1:${port}/v1`, apiKey: 'k', model: 'm' })
+    const ctrl = new AbortController()
+    let sawText = false
+    let sawFinish = false
+    let err = null
+    try {
+      for await (const c of client.stream({
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        signal: ctrl.signal,
+      })) {
+        if (c.type === 'text-delta') { sawText = true; ctrl.abort() }
+        if (c.type === 'finish') sawFinish = true
+      }
+    } catch (e) { err = e }
+    assert.equal(sawText, true)
+    assert.ok(err, 'aborted stream must reject')
+    assert.equal(err.name, 'AbortError')
+    assert.equal(sawFinish, false, 'aborted stream must not emit a normal finish chunk')
+  } finally {
+    resRef?.destroy()
+    server.closeAllConnections?.()
+    server.close()
+  }
+})
+
 test('FastOpenAIClient marks a non-2xx response as retry-with-DSH when nothing streamed', async () => {
   const server = http.createServer((req, res) => { res.writeHead(500, { 'content-type': 'application/json' }); res.end('{"error":"boom"}') })
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
@@ -181,13 +320,255 @@ test('FastOpenAIClient marks a non-2xx response as retry-with-DSH when nothing s
     server.close()
   }
 })
-test('createFastClient picks ResponsesClient for openai-responses routes', async () => {
-  const { ResponsesClient, createFastClient } = await import('../fast-client.js')
+test('FastOpenAIClient rejects an empty 200 SSE stream instead of returning a blank done turn', async () => {
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end('data: [DONE]\n\n')
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  try {
+    const client = new FastOpenAIClient({ baseURL: `http://127.0.0.1:${port}/v1`, apiKey: 'k', model: 'm' })
+    let err = null
+    try {
+      for await (const _ of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) {}
+    } catch (e) { err = e }
+    assert.ok(err)
+    assert.equal(err.retryWithDsh, true)
+    assert.match(err.message, /without any content/)
+  } finally {
+    server.close()
+  }
+})
+test('FastOpenAIClient rejects a stream truncated after partial deltas without finish_reason or [DONE]', async () => {
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end('data: ' + JSON.stringify({ choices: [{ delta: { content: 'partial' } }] }) + '\n\n')
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  try {
+    const client = new FastOpenAIClient({ baseURL: `http://127.0.0.1:${port}/v1`, apiKey: 'k', model: 'm' })
+    let err = null
+    let sawFinish = false
+    try {
+      for await (const c of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] })) {
+        if (c.type === 'finish') sawFinish = true
+      }
+    } catch (e) { err = e }
+    assert.ok(err)
+    assert.match(err.message, /before finish_reason/)
+    assert.equal(err.retryWithDsh, false)
+    assert.equal(sawFinish, false)
+  } finally {
+    server.close()
+  }
+})
+
+test('ResponsesClient rejects an empty 200 SSE stream and a stream cut off before a terminal event', async () => {
+  const { ResponsesClient } = await import('../fast-client.js')
+  let mode = 'empty'
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      if (mode === 'empty') res.end('data: [DONE]\n\n')
+      else {
+        res.write('data: ' + JSON.stringify({ type: 'response.output_text.delta', delta: 'partial' }) + '\n\n')
+        res.end()
+      }
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  try {
+    const client = new ResponsesClient({ baseURL: `http://127.0.0.1:${port}/v1`, apiKey: 'k', model: 'm' })
+    let err1 = null
+    try {
+      for await (const _ of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }] })) {}
+    } catch (e) { err1 = e }
+    assert.ok(err1)
+    assert.equal(err1.retryWithDsh, true)
+    mode = 'cut'
+    let err2 = null
+    let sawFinish = false
+    try {
+      for await (const c of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }] })) {
+        if (c.type === 'finish') sawFinish = true
+      }
+    } catch (e) { err2 = e }
+    assert.ok(err2)
+    assert.match(err2.message, /before a terminal event/)
+    assert.equal(err2.retryWithDsh, false)
+    assert.equal(sawFinish, false)
+  } finally {
+    server.close()
+  }
+})
+
+test('createFastClient picks the client matching the configured API protocol', async () => {
+  const { ResponsesClient, GoogleGenerativeAIClient, createFastClient } = await import('../fast-client.js')
   const ctx = { get: () => ({ resolve: async () => ({ value: 'k' }) }) }
   const c = await createFastClient({ ctx, provider: 'c', model: 'gpt-6.2-sol', reasoningEffort: 'low', config: { api: 'openai-responses', baseURL: 'http://127.0.0.1:1/v1', apiKeyEnv: 'C_API_KEY' } })
   assert.ok(c instanceof ResponsesClient)
-  const none = await createFastClient({ ctx, provider: 'x', model: 'm', config: { api: 'google-generative-ai', baseURL: 'http://127.0.0.1:1', apiKeyEnv: 'K' } })
-  assert.equal(none, null)
+  const g = await createFastClient({ ctx, provider: 'b', model: 'gemini-3.8-flash', config: { api: 'google-generative-ai', baseURL: 'http://127.0.0.1:1/v1beta', apiKeyEnv: 'K' } })
+  assert.ok(g instanceof GoogleGenerativeAIClient)
+  const unknown = await createFastClient({ ctx, provider: 'x', model: 'm', config: { api: 'anthropic-messages', baseURL: 'http://127.0.0.1:1', apiKeyEnv: 'K' } })
+  assert.equal(unknown, null)
+  const missing = await createFastClient({ ctx, provider: 'x', model: 'm', config: { baseURL: 'http://127.0.0.1:1', apiKeyEnv: 'K' } })
+  assert.equal(missing, null, 'must not guess openai-completions when the route declares no protocol')
+})
+
+test('GoogleGenerativeAIClient maps Gemini request/SSE and follows the configured protocol', async () => {
+  const { GoogleGenerativeAIClient } = await import('../fast-client.js')
+  let seen = null
+  let seenUrl = ''
+  let seenKey = ''
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => { raw += c })
+    req.on('end', () => {
+      seenUrl = req.url
+      seenKey = req.headers['x-goog-api-key'] || ''
+      seen = JSON.parse(raw)
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const send = (o) => res.write('data: ' + JSON.stringify(o) + '\n\n')
+      send({ candidates: [{ content: { role: 'model', parts: [{ text: 'thinking', thought: true }] } }] })
+      send({ candidates: [{ content: { role: 'model', parts: [{ text: '打开中' }, { functionCall: { name: 'desktop', args: { steps: [{ action: 'open', text: '豆包', effect: 'none' }] } }, thoughtSignature: 'sig_1' }] } }] })
+      send({ candidates: [{ content: { role: 'model', parts: [] }, finishReason: 'STOP' }] })
+      res.end()
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  try {
+    const client = new GoogleGenerativeAIClient({ baseURL: `http://127.0.0.1:${port}/v1beta`, apiKey: 'secret', model: 'models/gemini-3.8-flash', reasoningEffort: 'low' })
+    const ref = { a: 1 }
+    const images = new WeakMap([[ref, 'AAA']])
+    const messages = [
+      { role: 'system', content: [{ type: 'text', text: 'SYS' }] },
+      { role: 'user', content: [{ type: 'text', text: 'go' }, { type: 'image', attachment: ref }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call_old', name: 'desktop', arguments: '{"steps":[]}' }] },
+      { role: 'tool', toolCallId: 'call_old', content: [{ type: 'text', text: 'Clicked' }, { type: 'image', attachment: ref }] },
+    ]
+    const tools = [{ name: 'desktop', description: 'd', parameters: { type: 'object', properties: { steps: { type: 'array', items: { type: 'object' } } }, additionalProperties: false } }]
+    const chunks = []
+    for await (const c of client.stream({ messages, tools, imageData: images })) chunks.push(c)
+    assert.equal(seenUrl, '/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse')
+    assert.equal(seenKey, 'secret')
+    assert.equal(seen.systemInstruction.parts[0].text, 'SYS')
+    assert.deepEqual(seen.contents.map((c) => c.role), ['user', 'model', 'user'])
+    assert.equal(seen.contents[0].parts[1].inlineData.mimeType, 'image/jpeg')
+    assert.equal(seen.contents[0].parts[1].inlineData.data, 'AAA')
+    assert.deepEqual(seen.contents[1].parts[0].functionCall, { name: 'desktop', args: { steps: [] } })
+    assert.equal(seen.contents[2].parts[0].functionResponse.name, 'desktop')
+    assert.equal(seen.contents[2].parts[0].functionResponse.response.result, 'Clicked')
+    assert.equal(seen.contents[2].parts.some((p) => p.inlineData?.data === 'AAA'), true)
+    assert.equal(seen.tools[0].functionDeclarations[0].name, 'desktop')
+    assert.equal('additionalProperties' in seen.tools[0].functionDeclarations[0].parameters, false)
+    assert.equal(chunks.some((c) => c.type === 'reasoning-delta' && c.text === 'thinking'), true)
+    assert.equal(chunks.some((c) => c.type === 'text-delta' && c.text === '打开中'), true)
+    const toolStart = chunks.find((c) => c.type === 'block-start' && c.blockType === 'tool-call')
+    const toolDelta = chunks.find((c) => c.type === 'tool-call-delta')
+    assert.equal(toolStart.name, 'desktop')
+    assert.deepEqual(JSON.parse(toolDelta.argumentsDelta), { steps: [{ action: 'open', text: '豆包', effect: 'none' }] })
+    const nextBody = client.bodyFor({
+      messages: [
+        ...messages,
+        { role: 'assistant', content: [{ type: 'tool-call', id: toolStart.id, name: 'desktop', arguments: toolDelta.argumentsDelta }] },
+        { role: 'tool', toolCallId: toolStart.id, content: [{ type: 'text', text: 'ok' }] },
+      ],
+      tools, imageData: images,
+    })
+    const modelParts = nextBody.contents.filter((c) => c.role === 'model').at(-1).parts
+    assert.equal(modelParts.at(-1).thoughtSignature, 'sig_1', 'thoughtSignature must be echoed back with the functionCall')
+    assert.equal(chunks.at(-1).type, 'finish')
+    assert.equal(chunks.at(-1).reason.kind, 'tool-calls')
+  } finally {
+    server.close()
+  }
+})
+
+test('GoogleGenerativeAIClient preserves MAX_TOKENS when a function call was emitted', async () => {
+  const { GoogleGenerativeAIClient } = await import('../fast-client.js')
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const send = (o) => res.write('data: ' + JSON.stringify(o) + '\n\n')
+      send({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'desktop', args: { steps: [{ action: 'click' }] } } }] } }] })
+      send({ candidates: [{ content: { role: 'model', parts: [] }, finishReason: 'MAX_TOKENS' }] })
+      res.end()
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  try {
+    const client = new GoogleGenerativeAIClient({ baseURL: `http://127.0.0.1:${port}/v1beta`, apiKey: 'secret', model: 'gemini-3.8-flash' })
+    const chunks = []
+    for await (const c of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }], tools: [] })) chunks.push(c)
+    assert.equal(chunks.at(-1).type, 'finish')
+    assert.equal(chunks.at(-1).reason.kind, 'max-tokens')
+    assert.equal(chunks.some((c) => c.type === 'block-start' && c.blockType === 'tool-call'), true)
+  } finally {
+    server.close()
+  }
+})
+
+test('GoogleGenerativeAIClient reports MALFORMED_FUNCTION_CALL as an error finish', async () => {
+  const { GoogleGenerativeAIClient } = await import('../fast-client.js')
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: ' + JSON.stringify({ candidates: [{ content: { role: 'model', parts: [] }, finishReason: 'MALFORMED_FUNCTION_CALL' }] }) + '\n\n')
+      res.end()
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  try {
+    const client = new GoogleGenerativeAIClient({ baseURL: `http://127.0.0.1:${port}/v1beta`, apiKey: 'secret', model: 'gemini-3.8-flash' })
+    const chunks = []
+    for await (const c of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }], tools: [] })) chunks.push(c)
+    const finish = chunks.at(-1)
+    assert.equal(finish.type, 'finish')
+    assert.equal(finish.reason.kind, 'error')
+    assert.match(finish.reason.failure.message, /MALFORMED_FUNCTION_CALL/)
+  } finally {
+    server.close()
+  }
+})
+
+test('FastOpenAIClient maps upper-case finish_reason LENGTH to max-tokens', async () => {
+  const { FastOpenAIClient, sseData } = await import('../fast-client.js')
+  assert.ok(sseData)
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'partial' }, finish_reason: null }] }) + '\n\n')
+      res.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'LENGTH' }] }) + '\n\n')
+      res.end('data: [DONE]\n\n')
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  try {
+    const client = new FastOpenAIClient({ baseURL: `http://127.0.0.1:${port}/v1`, apiKey: 'secret', model: 'm' })
+    const chunks = []
+    for await (const c of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }], tools: [] })) chunks.push(c)
+    assert.equal(chunks.at(-1).type, 'finish')
+    assert.equal(chunks.at(-1).reason.kind, 'max-tokens')
+  } finally {
+    server.close()
+  }
 })
 
 test('ResponsesClient maps messages and parses Responses SSE events into tool-call chunks', async () => {
@@ -246,6 +627,136 @@ test('ResponsesClient maps messages and parses Responses SSE events into tool-ca
   }
 })
 
+test('ResponsesClient patches missing tool call id/name revealed after argument deltas', async () => {
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const send = (o) => res.write('data: ' + JSON.stringify(o) + '\n\n')
+      // No response.output_item.added: metadata only arrives on output_item.done.
+      send({ type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"steps":[]}' })
+      send({ type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', call_id: 'call_late', name: 'desktop', arguments: '{"steps":[]}' } })
+      send({ type: 'response.completed', response: { status: 'completed' } })
+      res.end()
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  try {
+    const client = new ResponsesClient({ baseURL: `http://127.0.0.1:${server.address().port}/v1`, apiKey: 'k', model: 'm' })
+    const chunks = []
+    for await (const c of client.stream({
+      provider: 'p', model: 'm',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }],
+      tools: [{ name: 'desktop', description: 'd', parameters: { type: 'object' } }],
+    })) chunks.push(c)
+    assert.ok(chunks.some((c) => c.type === 'tool-call-delta' && c.id === 'call_late' && c.name === 'desktop'))
+    assert.equal(chunks.at(-1).reason.kind, 'tool-calls')
+  } finally {
+    server.close()
+  }
+})
+
+test('ResponsesClient maps response.incomplete max_output_tokens to finish kind max-tokens', async () => {
+  const { ResponsesClient } = await import('../fast-client.js')
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const send = (o) => res.write('data: ' + JSON.stringify(o) + '\n\n')
+      send({ type: 'response.output_text.delta', delta: 'partial' })
+      send({ type: 'response.incomplete', response: { incomplete_details: { reason: 'max_output_tokens' } } })
+      res.end()
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  try {
+    const client = new ResponsesClient({ baseURL: `http://127.0.0.1:${server.address().port}/v1`, apiKey: 'k', model: 'm' })
+    const chunks = []
+    for await (const c of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }] })) chunks.push(c)
+    assert.equal(chunks.at(-1).type, 'finish')
+    assert.equal(chunks.at(-1).reason.kind, 'max-tokens')
+  } finally {
+    server.close()
+  }
+})
+
+test('OpenAI content_filter stays an error finish even when a partial tool call was streamed', async () => {
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const send = (o) => res.write('data: ' + JSON.stringify(o) + '\n\n')
+      send({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'desktop', arguments: '{"steps":[' } }] } }] })
+      send({ choices: [{ delta: {}, finish_reason: 'content_filter' }] })
+      res.end('data: [DONE]\n\n')
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  try {
+    const client = new FastOpenAIClient({ baseURL: `http://127.0.0.1:${server.address().port}/v1`, apiKey: 'k', model: 'm' })
+    const chunks = []
+    for await (const c of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }], tools: [] })) chunks.push(c)
+    const finish = chunks.at(-1)
+    assert.equal(finish.type, 'finish')
+    assert.equal(finish.reason.kind, 'error')
+    assert.match(finish.reason.failure.message, /content_filter/)
+  } finally {
+    server.close()
+  }
+})
+
+test('Gemini SAFETY finish stays an error finish even when a functionCall part was streamed', async () => {
+  const { GoogleGenerativeAIClient } = await import('../fast-client.js')
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const send = (o) => res.write('data: ' + JSON.stringify(o) + '\n\n')
+      send({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'desktop', args: { steps: [{ action: 'click' }] } } }] } }] })
+      send({ candidates: [{ content: { role: 'model', parts: [] }, finishReason: 'SAFETY' }] })
+      res.end()
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  try {
+    const client = new GoogleGenerativeAIClient({ baseURL: `http://127.0.0.1:${server.address().port}/v1beta`, apiKey: 'k', model: 'gemini-test' })
+    const chunks = []
+    for await (const c of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }], tools: [] })) chunks.push(c)
+    const finish = chunks.at(-1)
+    assert.equal(finish.type, 'finish')
+    assert.equal(finish.reason.kind, 'error')
+    assert.match(finish.reason.failure.message, /SAFETY/)
+  } finally {
+    server.close()
+  }
+})
+
+test('Responses incomplete content_filter maps to error finish instead of executing partial calls', async () => {
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const send = (o) => res.write('data: ' + JSON.stringify(o) + '\n\n')
+      send({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', call_id: 'call_1', name: 'desktop' } })
+      send({ type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"steps":[' })
+      send({ type: 'response.incomplete', response: { incomplete_details: { reason: 'content_filter' } } })
+      res.end()
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  try {
+    const client = new ResponsesClient({ baseURL: `http://127.0.0.1:${server.address().port}/v1`, apiKey: 'k', model: 'm' })
+    const chunks = []
+    for await (const c of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }], tools: [] })) chunks.push(c)
+    const finish = chunks.at(-1)
+    assert.equal(finish.type, 'finish')
+    assert.equal(finish.reason.kind, 'error')
+    assert.match(finish.reason.failure.message, /content_filter/)
+  } finally {
+    server.close()
+  }
+})
+
 test('resolveLiveRoute: auto follows the session model, falls back only for known-slow routes', async () => {
   const { resolveLiveRoute } = await import('../index.js')
   const canUse = async () => true
@@ -271,6 +782,57 @@ test('resolveLiveRoute: auto follows the session model, falls back only for know
   assert.deepEqual(await resolveLiveRoute({ sessionProvider: 'deep', sessionModel: 'deepseek-v4.1-flash', cfg: null, env: {}, canUse }), { provider: 'deep', model: 'deepseek-v4.1-flash', source: 'session' })
   // env override wins over config
   assert.deepEqual(await resolveLiveRoute({ sessionProvider: 'deep', sessionModel: 'deepseek-v4.1-flash', cfg: auto, env: { DSH_OPENSKY_PROVIDER: 'a', DSH_OPENSKY_MODEL: 'gpt-6.3-astra' }, canUse }), { provider: 'a', model: 'gpt-6.3-astra', source: 'env' })
+})
+
+test('resolveHedgeRoutes never switches a session-routed live run to another model', async () => {
+  const { resolveHedgeRoutes } = await import('../index.js')
+  const cfg = {
+    live: {
+      mode: 'session',
+      hedge: { provider: 'c', model: 'gpt-6.2-sol' },
+      fallback: { provider: 'g8', model: 'gpt-6.3-astra' },
+    },
+  }
+  assert.deepEqual(resolveHedgeRoutes({
+    cfg, routeSource: 'session', primaryProvider: 'deep', primaryModel: 'deepseek-v4.1-flash',
+  }), [])
+  assert.deepEqual(resolveHedgeRoutes({
+    cfg, routeSource: 'fixed', primaryProvider: 'x', primaryModel: 'm',
+  }), [
+    { provider: 'c', model: 'gpt-6.2-sol' },
+    { provider: 'g8', model: 'gpt-6.3-astra' },
+  ])
+})
+
+test('resolveLiveTransport never rewrites fixed/env live routes when direct transport is unavailable', async () => {
+  const { resolveLiveTransport } = await import('../index.js')
+  const dsh = await resolveLiveTransport({
+    provider: 'c', model: 'gpt-6.2-sol', routeSource: 'fixed', transportPref: 'dsh',
+    makeClient: async () => { throw Error('must not be called when transport=dsh') },
+  })
+  assert.equal(dsh.client, null)
+  assert.equal(dsh.transport, 'dsh')
+  assert.equal(dsh.provider, 'c')
+  assert.equal(dsh.model, 'gpt-6.2-sol')
+  assert.equal(dsh.routeSource, 'fixed')
+  const missing = await resolveLiveTransport({
+    provider: 'g8', model: 'gpt-6.3-astra', routeSource: 'env', transportPref: '',
+    makeClient: async () => null,
+  })
+  assert.equal(missing.client, null)
+  assert.equal(missing.transport, 'dsh')
+  assert.equal(missing.provider, 'g8')
+  assert.equal(missing.model, 'gpt-6.3-astra')
+  assert.equal(missing.routeSource, 'env')
+  const fake = { stream() {} }
+  const direct = await resolveLiveTransport({
+    provider: 'c', model: 'gpt-6.2-sol', routeSource: 'fallback', transportPref: '',
+    makeClient: async () => fake,
+  })
+  assert.equal(direct.client, fake)
+  assert.equal(direct.transport, 'direct')
+  assert.equal(direct.provider, 'c')
+  assert.equal(direct.routeSource, 'fallback')
 })
 
 test('hedgedStream switches to the alternate when the primary stalls', async () => {
@@ -449,4 +1011,76 @@ test('hedgedStream surfaces the primary error when the hedge also ends empty', a
   } catch (e) { err = e }
   assert.ok(err, 'must not silently return an empty stream')
   assert.match(err.message, /primary-failed/)
+})
+
+test('hedgedStream removes its abort listeners after finishing', async () => {
+  const { hedgedStream } = await import('../fast-client.js')
+  const { getEventListeners } = await import('node:events')
+  const ac = new AbortController()
+  const client = {
+    stream() {
+      return (async function* () {
+        yield { type: 'text-delta', index: 1, text: 'hi' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  for await (const _ of hedgedStream({
+    options: { provider: 'p', model: 'a', signal: ac.signal },
+    primary: { client, provider: 'p', model: 'a' },
+    hedgeMs: 1000,
+  })) {}
+  assert.equal(getEventListeners(ac.signal, 'abort').length, 0)
+})
+
+test('SSE decoding recovers from a keepalive data line and flushes a final line without trailing newline', async () => {
+  const { FastOpenAIClient } = await import('../fast-client.js')
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      // No blank lines between events, a non-JSON keepalive line, and the final
+      // finish_reason event has no trailing newline.
+      res.write('data: keepalive\n')
+      res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: 'hi' } }] }) + '\n')
+      res.end('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }))
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  try {
+    const client = new FastOpenAIClient({ baseURL: `http://127.0.0.1:${server.address().port}/v1`, apiKey: 'k', model: 'm' })
+    const chunks = []
+    for await (const c of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }] })) chunks.push(c)
+    assert.equal(chunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''), 'hi')
+    assert.equal(chunks.at(-1).type, 'finish')
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+  } finally {
+    server.close()
+  }
+})
+
+test('HTTP error bodies keep multibyte UTF-8 text split across chunks', async () => {
+  const { FastOpenAIClient } = await import('../fast-client.js')
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      const body = Buffer.from('余额不足，请充值', 'utf8')
+      res.writeHead(402, { 'content-type': 'text/plain; charset=utf-8' })
+      res.write(body.subarray(0, 1))
+      res.end(body.subarray(1))
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  try {
+    const client = new FastOpenAIClient({ baseURL: `http://127.0.0.1:${server.address().port}/v1`, apiKey: 'k', model: 'm' })
+    let err = null
+    try {
+      for await (const _ of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }] })) {}
+    } catch (e) { err = e }
+    assert.ok(err)
+    assert.equal(err.statusCode, 402)
+    assert.match(err.message, /余额不足，请充值/)
+  } finally {
+    server.close()
+  }
 })

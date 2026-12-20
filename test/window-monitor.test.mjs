@@ -36,6 +36,10 @@ test('verifyWindowTarget fails closed when the bound window vanished, hid, or lo
   info = { exists: true, visible: false, foreground: false, hwnd: '100', title: '豆包' }
   await assert.rejects(() => engine.verifyWindowTarget({ window: { hwnd: '100' } }, opts), /^Error: WindowTargetLost:/)
 
+  // Missing foreground flag must fail closed, not be treated as foreground.
+  info = { exists: true, visible: true, hwnd: '100', title: '豆包' }
+  await assert.rejects(() => engine.verifyWindowTarget({ window: { hwnd: '100' } }, opts), /^Error: WindowTargetChanged:/)
+
   info = { exists: true, visible: true, foreground: false, hwnd: '100', title: '豆包' }
   await assert.rejects(() => engine.verifyWindowTarget({ window: { hwnd: '100' } }, opts), /WindowTargetChanged:/)
 
@@ -154,4 +158,8 @@ test('step window binding is rejected on read-only/observe actions instead of be
   }
   const ok = validate([{ action: 'click', x: 10, y: 20, effect: 'none', window: { hwnd: '123' } }])
   assert.deepEqual(ok[0].window, { hwnd: '123' })
+  for (const action of ['double_click', 'right_click']) {
+    const bound = validate([{ action, x: 10, y: 20, effect: 'none', window: { hwnd: '123' } }])
+    assert.deepEqual(bound[0].window, { hwnd: '123' }, `${action} must accept the same window binding as click`)
+  }
 })

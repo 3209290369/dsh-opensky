@@ -58,8 +58,9 @@ const aliasKeys = {
   arrow_down: 'down', 'arrow down': 'down', arrowleft: 'left', arrow_left: 'left',
   'arrow left': 'left', arrowright: 'right', arrow_right: 'right', 'arrow right': 'right',
   pgup: 'pageup', page_up: 'pageup', 'page up': 'pageup', prior: 'pageup', pgdn: 'pagedown',
-  page_down: 'pagedown', 'page down': 'pagedown', next: 'pagedown', equal: '=', equals: '=',
+  page_down: 'pagedown', 'page down': 'pagedown', next: 'pagedown', equal: '=', equals: '=', plus: '=',
   minus: '-', dash: '-', hyphen: '-', comma: ',', period: '.', dot: '.', slash: '/',
+  '>': 'shift+.', greaterthan: 'shift+.', 'greater than': 'shift+.', '<': 'shift+,', lessthan: 'shift+,', 'less than': 'shift+,',
   forwardslash: '/', bracketleft: '[', leftbracket: '[', bracketright: ']', rightbracket: ']',
   ins: 'insert', prtsc: 'printscreen', prtscn: 'printscreen', 'print screen': 'printscreen',
   caps: 'capslock', 'caps lock': 'capslock', 'num lock': 'numlock', brk: 'pause', break: 'pause',
@@ -69,15 +70,26 @@ const aliasKeys = {
 // A shortcut like "win+r" means the Windows key (meta); "meta" alone is a valid press.
 // Empty components stay in the result so chordOnly and the drivers reject
 // "+delete", "ctrl++a" and "ctrl+enter+" instead of dropping them.
+const modifierNames = new Set(['primary', 'ctrl', 'alt', 'shift', 'meta'])
 export function normalizeShortcut(value) {
-  return value
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/\s*\+\s*/g, '+')
-    .split('+')
-    .map((part) => (Object.hasOwn(aliasKeys, part) ? aliasKeys[part] : part))
-    .join('+')
+  const base = value.toLowerCase().replace(/\s+/g, ' ').trim().replace(/\s*\+\s*/g, '+')
+  // "ctrl++" / "ctrl+shift++" is common shortcut notation for the plus key;
+  // turn the trailing "++" into an explicit "plus" token instead of rejecting it.
+  const chord = base.endsWith('++') ? `${base.slice(0, -1)}plus` : base
+  const out = []
+  for (const rawPart of chord.split('+')) {
+    const expanded = Object.hasOwn(aliasKeys, rawPart) ? aliasKeys[rawPart] : rawPart
+    for (const part of expanded.split('+')) {
+      // `<` / `>` expand to Shift+, / Shift+. and command/control can map to
+      // different modifier names for the same physical key — collapse an
+      // already-present modifier family (primary == ctrl) instead of sending
+      // the same key twice (e.g. "ctrl+primary+a" -> "ctrl+a").
+      const modFamily = (p) => (p === 'primary' ? 'ctrl' : p)
+      if (modifierNames.has(part) && out.some((p) => modifierNames.has(p) && modFamily(p) === modFamily(part))) continue
+      out.push(part)
+    }
+  }
+  return out.join('+')
 }
 
 // Workflows also accept these prefixes but their values are case-sensitive.
@@ -236,10 +248,10 @@ export const tool = {
           required: ['action', 'effect'],
           properties: {
             action: { type: 'string', enum: actions },
-            x: { ...number, description: 'zoom: region left edge (0–1000). If w/h are omitted, x,y is the CENTER of a default 420x320 zoom box.' },
-            y: { ...number, description: 'zoom: region top edge (0–1000). If w/h are omitted, x,y is the CENTER of a default 420x320 zoom box.' },
-            w: { ...number, description: 'box/line/copy_region/zoom: region width on the 0–1000 grid (zoom requires > 0 unless using the x,y center shortcut)' },
-            h: { ...number, description: 'box/line/copy_region/zoom: region height on the 0–1000 grid (zoom requires > 0 unless using the x,y center shortcut)' },
+            x: { ...number, description: 'click/move/drag start: position x. zoom: region left edge (0–1000); if w/h are omitted, x,y is the CENTER of a default 420x320 zoom box.' },
+            y: { ...number, description: 'click/move/drag start: position y. zoom: region top edge (0–1000); if w/h are omitted, x,y is the CENTER of a default 420x320 zoom box.' },
+            w: { ...number, description: 'box/line/copy_region/zoom: region width on the 0–1000 grid (zoom requires > 0 unless using the x,y center shortcut). drag: END x coordinate (not width).' },
+            h: { ...number, description: 'box/line/copy_region/zoom: region height on the 0–1000 grid (zoom requires > 0 unless using the x,y center shortcut). drag: END y coordinate (not height).' },
             id: { type: 'integer', minimum: 1, maximum: 60, description: 'click/double_click/right_click: numbered control id from the latest screenshot or Numbered controls line; setValue: numbered id of an editable field (background ValuePattern fill); zoomTo: numbered control id to magnify (read-only)' },
             token: { type: 'string', description: 'click: element token {eN_M} from the latest Named controls list; bound to one observation and rejected when stale.' },
             browser_ref: { type: 'string', description: 'Browser DOM element ref like b1_3 from the latest "Browser DOM (CDP)" line. Only when the foreground Chromium page has a CDP lane; click/double_click/right_click/type. Bound to the latest screenshot and rejected when stale.' },
@@ -330,7 +342,10 @@ export function normalizeWindowTarget(value, at = 'window') {
     out.hwnd = h
   }
   if (value.pid !== undefined && value.pid !== null) {
-    const pid = Number(value.pid)
+    const rawPid = value.pid
+    const pid = typeof rawPid === 'number'
+      ? rawPid
+      : (typeof rawPid === 'string' && /^[1-9]\d*$/.test(rawPid.trim()) ? Number(rawPid) : NaN)
     if (!Number.isInteger(pid) || pid <= 0 || pid > 2147483647) fail('pid must be a positive integer')
     out.pid = pid
   }
@@ -346,7 +361,7 @@ export function normalizeWindowTarget(value, at = 'window') {
 }
 
 // Validation mirrors Opensky validate(): whole batch is checked before the first step runs.
-export function validate(steps) {
+export function validate(steps, { allowInternalItem = false } = {}) {
   if (!Array.isArray(steps) || !steps.length || steps.length > maxSteps) throw Error(`Expected 1–${maxSteps} actions`)
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i]
@@ -369,7 +384,12 @@ export function validate(steps) {
         if (/[\u0000-\u001f\u007f"]/.test(raw)) throw Error('Invalid URL: quotes and control characters are not allowed')
         s.text = raw
       }
-      else if (/^(?:[a-zA-Z]:[\\/]|\\\\)/.test(raw)) { s.text = raw }
+      else if (/^(?:[a-zA-Z]:[\\/]|\\\\)/.test(raw)) {
+        // Non-executable paths are opened through `cmd /c start "" "<path>"`;
+        // quotes or control characters could break out of the quoting.
+        if (/[\u0000-\u001f\u007f"]/.test(raw)) throw Error('Invalid path: quotes and control characters are not allowed')
+        s.text = raw
+      }
       else {
         const name = appName(raw)
         if (!appNames.includes(name))
@@ -393,7 +413,7 @@ export function validate(steps) {
       if (!Number.isInteger(s.id) || s.id < 1 || s.id > 60)
         throw Error(`Invalid control id at ${at}: expected an integer 1–60`)
     }
-    if (a === 'setValue' && s.id === undefined)
+    if (a === 'setValue' && s.id === undefined && !(allowInternalItem && s.item && typeof s.item === 'object'))
       throw Error(`Invalid id at ${at}: setValue needs the numbered "id" of an editable field`)
     if (s.token !== undefined) {
       if (a !== 'click') throw Error(`Invalid token at ${at}: "token" is only valid for click`)
@@ -409,6 +429,13 @@ export function validate(steps) {
       if (s.id !== undefined || s.token !== undefined)
         throw Error(`Invalid browser_ref at ${at}: use either "browser_ref" or "id"/"token", not both`)
       s.browser_ref = s.browser_ref.trim()
+    }
+    if (s.browser_text !== undefined || s.browserText !== undefined) {
+      const bt = s.browser_text !== undefined ? s.browser_text : s.browserText
+      if (a !== 'type')
+        throw Error(`Invalid browser_text at ${at}: "browser_text" is only valid for type`)
+      if (typeof bt !== 'string' || !bt.trim() || bt.trim().length > 120)
+        throw Error(`Invalid browser_text at ${at}: expected a non-empty field label from the latest Browser DOM list`)
     }
     if (s.window !== undefined) {
       if (a === 'open') throw Error(`Invalid window at ${at}: "open" launches a new window, so it cannot target an existing one`)
@@ -478,7 +505,7 @@ export function validate(steps) {
       throw Error('Invalid repeat')
     if (s.hold !== undefined && (a !== 'press' || !Number.isFinite(s.hold) || s.hold < 0 || s.hold > 2000))
       throw Error('Invalid hold')
-    if (a === 'drag' && (![w, h].every((n) => Number.isFinite(n) && n >= 0 && n <= 1000)))
+    if (a === 'drag' && ((!Number.isFinite(x) || !Number.isFinite(y)) || (!Number.isFinite(w) || !Number.isFinite(h) || w < 0 || w > 1000 || h < 0 || h > 1000)))
       throw Error('Invalid drag target')
     if (['move', 'label', 'line', 'box', 'copy_region'].includes(a) || x != null || y != null) {
       if (![x, y].every((n) => Number.isFinite(n) && n >= 0 && n <= 1000)) throw Error('Invalid position')

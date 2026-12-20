@@ -104,6 +104,24 @@ function itemSecurityFields(it) {
   return { name: safeControlName(it), sensitive: true, isPassword: true }
 }
 
+function stableSignatureValue(v, seen = new WeakSet()) {
+  if (Array.isArray(v)) return v.map((x) => stableSignatureValue(x, seen))
+  if (v && typeof v === 'object') {
+    if (seen.has(v)) return '[Circular]'
+    seen.add(v)
+    const out = {}
+    for (const k of Object.keys(v).sort()) out[k] = stableSignatureValue(v[k], seen)
+    seen.delete(v)
+    return out
+  }
+  return v
+}
+function windowSignature(w) {
+  if (w == null) return ''
+  if (typeof w !== 'object') return String(w)
+  try { return JSON.stringify(stableSignatureValue(w)) } catch { return String(w) }
+}
+
 export class Guard {
   constructor({
     driver,
@@ -164,19 +182,36 @@ export class Guard {
   // to. Accepts {x,y,w,h} or {left,top,width,height}.
   setSurface(rect, meta = {}) {
     if (!rect || typeof rect !== 'object') return this.surfaceRect
-    const x = Number(rect.x ?? rect.left)
-    const y = Number(rect.y ?? rect.top)
-    const w = Number(rect.width ?? rect.w)
-    const h = Number(rect.height ?? rect.h)
+    const num = (v) => (v == null || typeof v === 'boolean' || (typeof v === 'string' && v.trim() === '') ? NaN : Number(v))
+    const x = num(rect.x ?? rect.left)
+    const y = num(rect.y ?? rect.top)
+    const w = num(rect.width ?? rect.w)
+    const h = num(rect.height ?? rect.h)
     if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) return this.surfaceRect
-    this.surfaceRect = { x: Math.round(x), y: Math.round(y), width: Math.round(w), height: Math.round(h) }
+    const next = { x: Math.round(x), y: Math.round(y), width: Math.round(w), height: Math.round(h) }
+    const prev = this.surfaceRect
+    const changed = !prev || ['x', 'y', 'width', 'height'].some((k) => prev[k] !== next[k])
+    this.surfaceRect = next
     this.surfaceMeta = { ...(meta && typeof meta === 'object' ? meta : {}) }
+    if (changed) this.invalidateSurfaceDerived()
     return this.surfaceRect
+  }
+
+  invalidateSurfaceDerived() {
+    // Coordinates in the old UIA observation, numbered tokens, OCR lines and
+    // frame belong to the previous 0-1000 grid and must not leak across a
+    // window resize/move, monitor switch or surface clear.
+    this.observation = null
+    this.numbered = null
+    this.numbers = null
+    this.ocr = null
+    this.lastFrame = null
   }
 
   clearSurface() {
     this.surfaceRect = null
     this.surfaceMeta = {}
+    this.invalidateSurfaceDerived()
   }
 
   // Active coordinate surface: current screenshot rect, or driver bounds.
@@ -190,6 +225,7 @@ export class Guard {
     this.numbered = null
     this.ocr = null
     this.numbers = null
+    this.lastFrame = null
     this.surfaceRect = null
     this.surfaceMeta = {}
     this.attempts.clear()
@@ -205,6 +241,7 @@ export class Guard {
   }
 
   resetReflection() {
+    this.attempts.clear()
     this.reflection = { noChangeStreak: 0, lastNoChangeAt: 0 }
   }
 
@@ -251,8 +288,11 @@ export class Guard {
   // Record the input target touched by our own recent action. Never stores
   // password fields; expires quickly (TTL checked in stateInfo) and is ignored
   // when the foreground window changed.
-  noteLastInput({ kind = 'input', name = '', role = '', x = null, y = null, window = null } = {}) {
-    if (isSensitiveControl({ name, role })) return null
+  noteLastInput({ kind = 'input', name = '', role = '', x = null, y = null, window = null, automationId = '', sensitive = false, isPassword = false } = {}) {
+    // Honor explicit DOM/UIA sensitivity flags and id heuristics too: a password
+    // input can carry a harmless-looking label ("Account") while
+    // isSensitiveControl({name, role}) alone would still record it.
+    if (isSensitiveControl({ name, role, automationId, sensitive, isPassword })) return null
     const now = this.now()
     const w = window != null && window !== '' ? String(window)
       : (this.focusBefore?.hwnd != null ? String(this.focusBefore.hwnd) : (this.observation?.window != null ? String(this.observation.window) : null))
@@ -301,21 +341,28 @@ export class Guard {
     }
     if (step.action === 'scroll') return { x: 0, y: Math.round(height * 0.25), w: width, h: Math.round(height * 0.5) }
     if (step.action === 'box' || step.action === 'line' || step.action === 'copy_region') {
-      const a = this.toPx(step.x, step.y)
-      const b = this.toPx((step.x ?? 0) + (step.w ?? 0), (step.y ?? 0) + (step.h ?? 0))
+      const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0)
+      const sx = num(step.x), sy = num(step.y), sw = num(step.w), sh = num(step.h)
+      // Coerce numeric strings before addition; otherwise "100" + "300"
+      // concatenates to "100300" and clamps the region to the whole screen.
+      const a = this.toPx(sx, sy)
+      const b = this.toPx(sx + sw, sy + sh)
       return clampRect(a.x, a.y, b.x - a.x, b.y - a.y)
     }
-    if ((['click', 'double_click', 'right_click', 'move'].includes(step.action) && step.x != null) ||
-        (step.action === 'setValue' && (step.item?.x ?? step.x) != null)) {
+    if ((['click', 'double_click', 'right_click', 'move'].includes(step.action) && step.x != null && step.y != null) ||
+        (step.action === 'setValue' && (step.item?.x ?? step.x) != null && (step.item?.y ?? step.y) != null)) {
       const sx = step.action === 'setValue' ? (step.item?.x ?? step.x) : step.x
       const sy = step.action === 'setValue' ? (step.item?.y ?? step.y) : step.y
-      const p = this.toPx(sx, sy)
+      if (!Number.isFinite(Number(sx)) || !Number.isFinite(Number(sy))) return null
+      const p = this.toPx(Number(sx), Number(sy))
       const pad = 110
       return clampRect(p.x - pad, p.y - pad, pad * 2, pad * 2)
     }
-    if (step.action === 'drag' && step.x != null && step.w != null) {
-      const a = this.toPx(step.x, step.y)
-      const b = this.toPx(step.w, step.h)
+    if (step.action === 'drag' && step.x != null && step.y != null && step.w != null && step.h != null) {
+      const nx = Number(step.x), ny = Number(step.y), nw = Number(step.w), nh = Number(step.h)
+      if (![nx, ny, nw, nh].every(Number.isFinite)) return null
+      const a = this.toPx(nx, ny)
+      const b = this.toPx(nw, nh)
       const pad = 110
       return clampRect(Math.min(a.x, b.x) - pad, Math.min(a.y, b.y) - pad, Math.abs(b.x - a.x) + pad * 2, Math.abs(b.y - a.y) + pad * 2)
     }
@@ -341,8 +388,11 @@ export class Guard {
     const frame = typeof this.driver.markScreen === 'function'
       ? null // fast path: steps capture the screen in-memory (mark) instead of a PNG
       : await this.freshFrame()
-    await this.refreshItems()
-    this.observation.frame = frame
+    // fresh:true means callers (workflow replay, click-by-label, show-numbers)
+    // need the current control tree, not the TREE_TTL cache from before their
+    // last action. Only callers that explicitly ask for fresh:false reuse it.
+    await this.refreshItems({ force: fresh })
+    if (this.observation) this.observation.frame = frame
     return this.observation
   }
 
@@ -357,9 +407,26 @@ export class Guard {
   async refreshItems({ force = false, newObservation = false, snapshot = null } = {}) {
     const fg = await this.driver.foreground()
     const prev = this.observation
+    const currentView = this.view()
+    const sameRect = (a, b) => (
+      Array.isArray(a) && Array.isArray(b) && a.length >= 4 && b.length >= 4 &&
+      a.slice(0, 4).every((v, i) => Number(v) === Number(b[i]))
+    )
+    // Item coordinates are captured on the 0-1000 grid of the view at scan
+    // time. Reusing them after the window moved/resized (or the captured
+    // surface changed) would map every click/type target to the wrong pixel.
+    const sameWindowRect = Array.isArray(prev?.rect) || Array.isArray(fg?.rect)
+      ? sameRect(prev?.rect, fg?.rect)
+      : true
+    const sameView = !!prev?.screen && ['x', 'y', 'width', 'height'].every(
+      (k) => Number(prev.screen[k]) === Number(currentView[k]),
+    )
+    const sameDpi = (prev?.dpi == null && fg?.dpi == null) || Number(prev?.dpi) === Number(fg?.dpi)
     const sameTree = !!(
       prev?.itemsScanned && Array.isArray(prev.items) &&
+      prev.window != null && fg?.hwnd != null &&
       String(prev.window) === String(fg.hwnd) && prev.title === fg.title &&
+      sameWindowRect && sameView && sameDpi &&
       this.now() - prev.itemsAt < TREE_TTL
     )
     if (!force && !newObservation && sameTree) {
@@ -376,7 +443,11 @@ export class Guard {
       itemsAt = prev.itemsAt
       reused = true
     } else {
-      const raw = await this.driver.uia({ maxItems: 40, maxNodes: 300 })
+      // Bind the scan to the window whose geometry was just measured: scanning
+      // the unnamed foreground would return another window's controls if focus
+      // changes between foreground() and uia(), producing clickable controls
+      // on the wrong grid/window.
+      const raw = await this.driver.uia({ maxItems: 40, maxNodes: 300, ...(fg?.hwnd ? { hwnd: fg.hwnd } : {}) })
       items = []
       for (const it of raw) {
         const a = this.toStep(it.x + it.w / 2, it.y + it.h / 2)
@@ -389,7 +460,10 @@ export class Guard {
         items.push({
           name: sec.name,
           role: it.role,
-          ...(it.automationId ? { automationId: String(it.automationId).slice(0, 96) } : {}),
+          // Never keep raw automation ids for sensitive fields: an id such as
+          // "passwordInput" / "creditCardNumber" is itself sensitive metadata and
+          // would otherwise survive in snapshots, control lists and logs.
+          ...(it.automationId && !sec.sensitive && !sec.isPassword ? { automationId: String(it.automationId).slice(0, 96) } : {}),
           focused: it.focused === true,
           x: Math.max(0, Math.min(1000, Math.round(tl.x + w / 2))),
           y: Math.max(0, Math.min(1000, Math.round(tl.y + h / 2))),
@@ -414,7 +488,7 @@ export class Guard {
     const id = `obs_${this.obsSeq}_${Math.floor(this.now())}`
     const tokened = items.map((it, idx) => ({
       ...it,
-      id: Number.isInteger(Number(it.id)) && Number(it.id) > 0 ? Number(it.id) : idx + 1,
+      id: (typeof it.id === 'number' || (typeof it.id === 'string' && /^[1-9]\d*$/.test(it.id.trim()))) && Number.isInteger(Number(it.id)) && Number(it.id) > 0 ? Number(it.id) : idx + 1,
       token: `e${this.obsSeq}_${idx + 1}`,
       obsId: id,
     }))
@@ -457,7 +531,7 @@ export class Guard {
   // observation binding). Does not touch observation id/tokens/seq.
   async scanItems() {
     const fg = await this.driver.foreground()
-    const raw = await this.driver.uia({ maxItems: 40, maxNodes: 300 })
+    const raw = await this.driver.uia({ maxItems: 40, maxNodes: 300, ...(fg?.hwnd ? { hwnd: fg.hwnd } : {}) })
     const items = []
     for (let idx = 0; idx < raw.length; idx++) {
       const it = raw[idx]
@@ -472,7 +546,10 @@ export class Guard {
         id: idx + 1,
         name: sec.name,
         role: it.role,
-        ...(it.automationId ? { automationId: String(it.automationId).slice(0, 96) } : {}),
+        // Never keep raw automation ids for sensitive fields: an id such as
+          // "passwordInput" / "creditCardNumber" is itself sensitive metadata and
+          // would otherwise survive in snapshots, control lists and logs.
+          ...(it.automationId && !sec.sensitive && !sec.isPassword ? { automationId: String(it.automationId).slice(0, 96) } : {}),
         focused: it.focused === true,
         x: Math.max(0, Math.min(1000, Math.round(tl.x + w / 2))),
         y: Math.max(0, Math.min(1000, Math.round(tl.y + h / 2))),
@@ -507,7 +584,8 @@ export class Guard {
     try { focus = this.sanitizeFocus(await this.driver.focus()) } catch {}
     const now = this.now()
     const obs = this.observation
-    const sameWindow = !!obs && obs.window === app.hwnd && (obs.title || '') === (app.title || '')
+    const sameWindow = !!obs && obs.window != null && app.hwnd != null &&
+      String(obs.window) === String(app.hwnd) && (obs.title || '') === (app.title || '')
     const out = []
     const rect = Array.isArray(app.rect) ? app.rect.join(',') : (app.rect ? String(app.rect) : '?')
     const exeName = app.exe || app.processName || app.process || '?'
@@ -610,6 +688,11 @@ export class Guard {
     const t = String(token ?? '').trim()
     if (!t) throw Error('Unknown element token.')
     if (!obs) throw staleObsError('no active observation')
+    // Fail closed even when a caller invokes resolveToken directly (workflow
+    // replay / helper paths), not only through verifyObservation().
+    if (obs.expiresAt != null && Number.isFinite(Number(obs.expiresAt)) && this.now() > Number(obs.expiresAt)) {
+      throw staleObsError(`observation ${obs.id || ''} expired — use a token from the latest screenshot`)
+    }
     const item = (obs.items || []).find((it) => it.token === t)
     if (!item) throw staleObsError(`unknown or expired element token "${t.slice(0, 40)}" — use a {token} from the latest Named controls list`)
     return item
@@ -661,8 +744,10 @@ export class Guard {
     const v = this.view()
     const screenKey = `${v.x},${v.y},${v.width},${v.height}`
     if (
-      !force && this.ocr && this.ocr.window === fg.hwnd && this.ocr.screenKey === screenKey &&
-      this.now() - this.ocr.at < OCR_TTL
+      !force && this.ocr && fg?.hwnd != null && this.ocr.window != null &&
+      String(this.ocr.window) === String(fg.hwnd) &&
+      (this.ocr.title == null || this.ocr.title === fg.title) &&
+      this.ocr.screenKey === screenKey && this.now() - this.ocr.at < OCR_TTL
     ) return this.ocr
     const res = await this.driver.ocr({ maxEdge: 1024, rect: v })
     if (!res) return null
@@ -705,6 +790,7 @@ export class Guard {
     const items = []
     const used = new Set()
     for (const it of Array.isArray(rawItems) ? rawItems : []) {
+      if (!it || typeof it !== 'object') continue
       const x0 = Number(it.x) || 0
       const y0 = Number(it.y) || 0
       const w0 = Math.max(1, Number(it.w) || 0)
@@ -713,7 +799,13 @@ export class Guard {
       if (a.clamped) continue
       const tl = this.toStep(x0, y0)
       const br = this.toStep(x0 + w0, y0 + h0)
-      const id = Number.isInteger(Number(it.id)) && Number(it.id) > 0 ? Number(it.id) : null
+      // Host rows carry integer ids. Reject booleans, empty strings and padded
+// strings like " 1 " outright so malformed rows cannot steal a real id.
+      const rawId = it.id
+      const idNum = typeof rawId === 'number'
+        ? rawId
+        : (typeof rawId === 'string' && /^[1-9]\d*$/.test(rawId) ? Number(rawId) : NaN)
+      const id = Number.isInteger(idNum) && idNum > 0 ? idNum : null
       if (id != null) {
         if (used.has(id)) continue
         used.add(id)
@@ -723,7 +815,10 @@ export class Guard {
         id,
         name: sec.name,
         role: it.role,
-        ...(it.automationId ? { automationId: String(it.automationId).slice(0, 96) } : {}),
+        // Never keep raw automation ids for sensitive fields: an id such as
+          // "passwordInput" / "creditCardNumber" is itself sensitive metadata and
+          // would otherwise survive in snapshots, control lists and logs.
+          ...(it.automationId && !sec.sensitive && !sec.isPassword ? { automationId: String(it.automationId).slice(0, 96) } : {}),
         focused: it.focused === true,
         x: Math.max(0, Math.min(1000, Math.round(tl.x + Math.max(1, br.x - tl.x) / 2))),
         y: Math.max(0, Math.min(1000, Math.round(tl.y + Math.max(1, br.y - tl.y) / 2))),
@@ -738,9 +833,16 @@ export class Guard {
         source: it.source || 'uia',
       })
     }
-    // Fall back to sequential ids if the host did not pre-number items.
-    if (items.length && items.every((it) => it.id == null)) {
-      items.forEach((it, i) => { it.id = i + 1 })
+    // Assign missing ids the lowest unused positive numbers; this also covers
+    // mixed lists where the host numbered some items but left others without
+    // an id (otherwise those items could never be clicked by number).
+    let nextId = 1
+    for (const it of items) {
+      if (it.id != null) continue
+      while (used.has(nextId)) nextId++
+      it.id = nextId
+      used.add(nextId)
+      nextId++
     }
     this.obsSeq += 1
     const id = `obs_${this.obsSeq}_${Math.floor(at)}`
@@ -775,11 +877,21 @@ export class Guard {
   // that clears observation (click/press/open/...) or a newer UIA scan makes
   // the old numbers fail closed instead of clicking a moved control.
   resolveId(id, obs = this.observation) {
-    const n = Number(id)
+    const rawId = id
+    const n = typeof rawId === 'number'
+      ? rawId
+      : (typeof rawId === 'string' && /^[1-9]\d*$/.test(rawId.trim()) ? Number(rawId) : NaN)
     if (!Number.isInteger(n) || n < 1) throw Error(`Unknown control id ${id}. Use a number shown in the latest screenshot.`)
     if (!obs) throw staleObsError(`Numbered observation is stale — Unknown control id ${n}. Use a number shown in the latest screenshot.`)
+    if (obs.expiresAt != null && Number.isFinite(Number(obs.expiresAt)) && this.now() > Number(obs.expiresAt)) {
+      throw staleObsError(`Numbered observation expired — Unknown control id ${n}. Use a number shown in the latest screenshot.`)
+    }
     const item =
-      (obs.items || []).find((it) => Number(it.id) === n) ||
+      (obs.items || []).find((it) => {
+        const rawId = it.id
+        const idNum = typeof rawId === 'number' ? rawId : (typeof rawId === 'string' && /^[1-9]\d*$/.test(rawId.trim()) ? Number(rawId) : NaN)
+        return idNum === n
+      }) ||
       (this.numbered && this.numbered.id === obs.id ? this.numbered.items.find((it) => it.id === n) : null)
     if (!item) throw staleObsError(`Unknown control id ${n} (or it expired) — use an id/token from the latest screenshot`)
     return item
@@ -789,9 +901,16 @@ export class Guard {
   // (e.g. by an explicit ocr action in the last batch).
   ocrHint({ maxAge = 15000 } = {}) {
     const ocr = this.ocr
-    if (!ocr?.lines?.length || this.now() - ocr.at > maxAge) return null
+    const at = Number(ocr?.at)
+    if (!ocr?.lines?.length || !Number.isFinite(at) || this.now() - at > maxAge) return null
+    const v = this.view()
+    if (ocr.screenKey && ocr.screenKey !== `${v.x},${v.y},${v.width},${v.height}`) return null
     const obs = this.observation
-    if (obs && obs.window && ocr.window && obs.window !== ocr.window) return null
+    // Without a current observation we cannot prove this OCR pass belongs to
+    // the foreground window; never feed stale screen text to the model. Require
+    // a positive window match on both sides instead of accepting a missing id.
+    if (!obs) return null
+    if (!obs.window || !ocr.window || String(obs.window) !== String(ocr.window)) return null
     if (obs?.title && ocr?.title && obs.title !== ocr.title) return null
     return ocr
   }
@@ -820,7 +939,7 @@ export class Guard {
     return best
   }
 
-  findLabel(label, obs = this.observation) {
+  findLabel(label, obs = this.observation, { allowOcr = true } = {}) {
     const wanted = normalizeLabel(label)
     if (!wanted) return null
     const search = (items) => {
@@ -841,12 +960,20 @@ export class Guard {
     }
     const hit = search(obs?.items || [])
     if (hit) return hit
+    if (!allowOcr || !obs) return null
     // Fallback to OCR text lines (canvas apps / windows without UIA names).
+    // Without a current observation (or when its window/title does not match),
+    // a cached OCR line may belong to another foreground window; fail closed.
     // Only trust a recent OCR pass: an old cached line may point at a control
     // that has since moved or disappeared.
     const ocr = this.ocr
-    if (ocr && Array.isArray(ocr.lines) && ocr.lines.length && this.now() - (Number(ocr.at) || 0) <= 15000) {
-      if (!obs?.window || !ocr.window || ocr.window === obs.window) return search(ocr.lines)
+    const v = this.view()
+    if (ocr && (!ocr.screenKey || ocr.screenKey === `${v.x},${v.y},${v.width},${v.height}`) &&
+        (!obs?.title || !ocr.title || obs.title === ocr.title) &&
+        Array.isArray(ocr.lines) && ocr.lines.length && this.now() - (Number(ocr.at) || 0) <= 15000) {
+      // Require positive window proof from both sides. A missing window id is
+      // not evidence that the cached OCR pass belongs to the current window.
+      if (obs?.window && ocr.window && String(ocr.window) === String(obs.window)) return search(ocr.lines)
     }
     return null
   }
@@ -854,9 +981,12 @@ export class Guard {
   async showNumbers() {
     const obs = await this.map({ fresh: true })
     const items = obs.items.slice(0, 48)
-    const numbered = items.map((it, i) => ({ ...it, number: i + 1 }))
+    // The overlay badges and the "click N" command use number 1..N; overwrite
+    // the ids on the live observation copies too so a later desktop click by
+    // id resolves to the same control the badge/list showed.
+    const numbered = items.map((it, i) => ({ ...it, id: i + 1, number: i + 1 }))
     obs.items = numbered
-    this.numbers = { at: this.now(), window: obs.window, items: numbered }
+    this.numbers = { at: this.now(), window: obs.window, obsId: obs.id, items: numbered }
     return numbered
   }
 
@@ -865,9 +995,18 @@ export class Guard {
       this.numbers = null
       throw Error('The numbers expired. Say "show numbers" again.')
     }
-    const item = this.numbers.items.find((it) => it.number === n)
+    if (this.numbers.obsId && (!this.observation || this.observation.id !== this.numbers.obsId)) {
+      this.numbers = null
+      throw Error('The screen changed. Say "show numbers" again.')
+    }
+    const rawNum = n
+    const num = typeof rawNum === 'number'
+      ? rawNum
+      : (typeof rawNum === 'string' && /^[1-9]\d*$/.test(rawNum.trim()) ? Number(rawNum) : NaN)
+    if (!Number.isInteger(num) || num < 1) throw Error('No control has that number.')
+    const item = this.numbers.items.find((it) => it.number === num)
     if (!item) throw Error('No control has that number.')
-    return { action: 'click', x: item.x, y: item.y, effect: 'none', number: n, item }
+    return { action: 'click', x: item.x, y: item.y, effect: 'none', number: num, item }
   }
 
   // ---- batch reflection: lightweight failure detection ---------------------
@@ -879,7 +1018,11 @@ export class Guard {
       const h0 = Math.max(1, Number(it.h) || 0)
       const c = this.toStep((Number(it.x) || 0) + w0 / 2, (Number(it.y) || 0) + h0 / 2)
       if (c.clamped) continue
-      const name = String(it.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 96)
+      const name = safeControlName({
+        name: String(it.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 96),
+        role: it.role, automationId: it.automationId,
+        sensitive: it.sensitive === true, isPassword: it.isPassword === true,
+      })
       const role = String(it.role ?? '').toLowerCase().slice(0, 24)
       if (!name && !role) continue
       out.push({
@@ -895,7 +1038,11 @@ export class Guard {
 
   controlsFromGrid(items) {
     return (Array.isArray(items) ? items : []).slice(0, 80).map((it) => ({
-      name: String(it.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 96),
+      name: safeControlName({
+        name: String(it.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 96),
+        role: it.role, automationId: it.automationId,
+        sensitive: it.sensitive === true, isPassword: it.isPassword === true,
+      }),
       role: String(it.role ?? '').toLowerCase().slice(0, 24),
       x: Number(it.x) || 0,
       y: Number(it.y) || 0,
@@ -907,9 +1054,10 @@ export class Guard {
 
   focusOf(focus) {
     const field = focus?.field || null
+    const safe = field && isSensitiveControl(field) ? safeControlName(field) : String(field?.name ?? '')
     return {
       id: field?.id ? String(field.id) : '',
-      name: String(field?.name ?? ''),
+      name: safe,
       rect: Array.isArray(field?.rect) ? field.rect.map((n) => Math.round(Number(n) || 0)) : null,
     }
   }
@@ -953,7 +1101,7 @@ export class Guard {
       try { fg = await this.driver.foreground() } catch {}
       try { focus = typeof this.driver.focus === 'function' ? await this.driver.focus() : null } catch {}
       if (!reuseObs) {
-        try { raw = await this.driver.uia({ maxItems: 64, maxNodes: 320 }) } catch { raw = [] }
+        try { raw = await this.driver.uia({ maxItems: 64, maxNodes: 320, ...(fg?.hwnd ? { hwnd: fg.hwnd } : {}) }) } catch { raw = [] }
       }
       if (mark && typeof this.driver.markScreen === 'function') {
         try {
@@ -1004,6 +1152,10 @@ export class Guard {
       s.hold != null ? String(s.hold) : '',
       s.id != null ? `id:${s.id}` : '',
       s.token != null ? `tok:${s.token}` : '',
+      (s.browserRef ?? s.browser_ref) != null ? `ref:${s.browserRef ?? s.browser_ref}` : '',
+      s.browserText != null || s.browser_text != null ? `btext:${String(s.browserText ?? s.browser_text).slice(0, 80).toLowerCase()}` : '',
+      s.browserRole != null || s.browser_role != null ? `brole:${String(s.browserRole ?? s.browser_role).slice(0, 24).toLowerCase()}` : '',
+      s.window != null ? `win:${windowSignature(s.window)}` : '',
     ].join('|'))
     return hashText(rows.join('\n'))
   }
@@ -1049,7 +1201,9 @@ export class Guard {
       changed,
       total,
       ratio: total > 0 ? changed / total : 0,
-      pixelChanged: mismatch || changed >= CHANGED_PIXELS,
+      // No markScreen/diffMark result: pixel evidence is unavailable, not "no change".
+      pixelAvailable: !!whole,
+      pixelChanged: !!whole && (mismatch || changed >= CHANGED_PIXELS),
       targetChanged: target ? (target.mismatch || (target.changed ?? 0) >= CHANGED_PIXELS) : null,
       targetRect: targetRect || null,
     }
@@ -1061,7 +1215,7 @@ export class Guard {
     const beforeKeys = new Set(before.controls.map((c) => `${c.role}|${c.name}`))
     const added = after.controls.filter((c) => !beforeKeys.has(`${c.role}|${c.name}`))
     const addedNames = added.map((c) => c.name).filter(Boolean)
-    const native = after.fg.process === '#32770' && (before.fg.process !== '#32770' || before.fg.hwnd !== after.fg.hwnd)
+    const native = after.fg.process === '#32770' && (before.fg.process !== '#32770' || String(before.fg.hwnd ?? '') !== String(after.fg.hwnd ?? ''))
     const hasOk = DIALOG_OK.some((n) => afterNames.has(n)) && !DIALOG_OK.some((n) => beforeNames.has(n))
     const hasCancel = DIALOG_CANCEL.some((n) => afterNames.has(n)) && !DIALOG_CANCEL.some((n) => beforeNames.has(n))
     const pair = hasOk && hasCancel
@@ -1100,7 +1254,7 @@ export class Guard {
     const added = after.controls.filter((c) => !beforeKeys.has(`${c.role}|${c.name}`)).map((c) => c.name).filter(Boolean).slice(0, 6)
     const removed = before.controls.filter((c) => !afterKeys.has(`${c.role}|${c.name}`)).map((c) => c.name).filter(Boolean).slice(0, 6)
     const focusChanged = !sameFocus(before.focus, after.focus)
-    const hwndChanged = before.fg.hwnd !== after.fg.hwnd || before.fg.process !== after.fg.process
+    const hwndChanged = String(before.fg.hwnd ?? '') !== String(after.fg.hwnd ?? '') || before.fg.process !== after.fg.process
     const titleChanged = before.fg.title !== after.fg.title
     const dialog = this.dialogOf(before, after)
 
@@ -1108,6 +1262,9 @@ export class Guard {
     if (dialog.appeared) classification = 'BlockedByDialog'
     else if (hwndChanged) classification = 'WindowChanged'
     else if (pixel.pixelChanged || uiaChanged || focusChanged || titleChanged) classification = 'Changed'
+    // Missing pixel evidence (markScreen/diffMark failed) must not turn into a
+    // false "NoVisibleChange" that pauses or derails the task.
+    else if (!pixel.pixelAvailable) classification = 'Changed'
     else classification = 'NoVisibleChange'
 
     let action = 'Continue'
@@ -1228,6 +1385,11 @@ export class Guard {
       if (String(fg.hwnd ?? '') !== String(before.fg.hwnd ?? '') || cls !== before.fg.process) {
         return { transition: 'WindowChanged', foreground: foregroundOf(fg), detail: 'foreground window changed' }
       }
+      // Same HWND but a new title means the page/document navigated in place.
+      // Later coordinate actions in this batch were aimed at the old layout.
+      if (String(fg.title ?? '') !== String(before.fg.title ?? '')) {
+        return { transition: 'WindowChanged', foreground: foregroundOf(fg), detail: 'window title changed in place' }
+      }
     }
     if (before.mark && typeof this.driver.diffMark === 'function') {
       try {
@@ -1247,7 +1409,17 @@ export class Guard {
   // ---- review ----
   kindFor(step, appInfo) {
     const item = step.item || this.hit(step.x, step.y)
-    const app = appInfo ? { id: String(appInfo.process || '').toLowerCase() } : undefined
+    // The production host reports the executable in `exe` and the Win32 window
+    // class in `process` (e.g. "ConsoleWindowClass", "CabinetWClass"). Risk
+    // classification needs the real process name, otherwise Enter in a terminal
+    // or explorer is misclassified as an unknown/normal app.
+    let appId = ''
+    if (appInfo) {
+      if (appInfo.exe) appId = String(appInfo.exe)
+      else if (appInfo.exePath) appId = String(appInfo.exePath).split(/[\\/]/).pop() || ''
+      else appId = String(appInfo.process || appInfo.name || '')
+    }
+    const app = appInfo ? { id: appId.toLowerCase() } : undefined
     const kind = cost(step, { item, app, platform: this.platform })
     return { item: item || null, kind: kind || null }
   }
@@ -1265,9 +1437,12 @@ export class Guard {
 
   sanitizeFocus(focus) {
     if (!focus || !focus.field || !isSensitiveControl(focus.field)) return focus
+    // Drop sensitive automation ids (e.g. "passwordInput") from the focus
+    // object itself, not only from control lists/snapshots.
+    const { automationId: _aid, automation_id: _aid2, ...rest } = focus.field
     return {
       ...focus,
-      field: { ...focus.field, name: safeControlName(focus.field), sensitive: true, isPassword: true },
+      field: { ...rest, name: safeControlName(focus.field), sensitive: true, isPassword: true },
     }
   }
 
@@ -1287,14 +1462,31 @@ export class Guard {
     check()
     const fg = await this.driver.foreground()
     const result = this.policyFor(fg, step)
-    if (['type', 'press'].includes(step.action) && !step.browserRef && !step.browser_ref && typeof this.driver.focus === 'function') {
-      let focus = null
-      try { focus = await this.driver.focus() } catch {}
-      if (focus) {
-        focus = this.sanitizeFocus(focus)
-        this.assertSensitiveInput(step, focus)
-        this.focusBefore = focus
+    if (['type', 'press'].includes(step.action)) {
+      // Only `type` can be routed through the browser CDP lane; `press` always
+      // goes through the OS keyboard lane, so a stray browser field on press
+      // must never skip the focused password-field check.
+      const browserType = step.action === 'type' &&
+        (step.browserRef || step.browser_ref || step.browserText || step.browser_text)
+      if (browserType) {
+        // Browser-targeted input does not use the OS focus field; clear any
+        // focus cached by an earlier OS step so a fallback cannot consult it.
+        this.focusBefore = null
+      } else {
+        this.focusBefore = null
+        if (typeof this.driver.focus === 'function') {
+          let focus = null
+          try { focus = await this.driver.focus() } catch {}
+          if (focus) {
+            focus = this.sanitizeFocus(focus)
+            this.assertSensitiveInput(step, focus)
+            this.focusBefore = focus
+          }
+        }
       }
+    } else {
+      // A non-keyboard action must not inherit focus cached for a previous type.
+      this.focusBefore = null
     }
     return { ...result, fg }
   }
@@ -1304,8 +1496,10 @@ export class Guard {
     await this.checkTakeover(light ? 120 : 0)
     let fg = await this.driver.foreground()
     const policy = this.policyFor(fg, step)
+    const browserTyped = step.action === 'type' &&
+      (step.browserRef || step.browser_ref || step.browserText || step.browser_text)
     let focusInfo = null
-    if (['type', 'press'].includes(step.action) && !step.browserRef && !step.browser_ref && typeof this.driver.focus === 'function') {
+    if (['type', 'press'].includes(step.action) && !browserTyped && typeof this.driver.focus === 'function') {
       try { focusInfo = await this.driver.focus() } catch {}
       if (focusInfo) {
         focusInfo = this.sanitizeFocus(focusInfo)
@@ -1315,12 +1509,18 @@ export class Guard {
     // Resolve what a click or drag lands on (UIA map) before classifying its risk,
     // mirroring Opensky guard.before(): observation.map ??= this.map().
     let mappedItem = step.item || null
+    if (!['type', 'press'].includes(step.action) || browserTyped) {
+      // Never leave OS focus from an earlier step around for browser-targeted
+      // input or a non-keyboard action.
+      this.focusBefore = null
+    }
     if (light && this.review === 'never' && !policy.ask) {
       // Live fast path: no approval and no per-step pixel verification, so neither
       // the UIA risk map (~100 ms) nor the in-memory mark (~110 ms) is needed;
-      // only keep the focus guard used while typing/pressing.
-      if (focusInfo) this.focusBefore = focusInfo
-      return { frame: null, mark: null, item: mappedItem, kind: null, app: fg, policy }
+      // only keep the focus guard used while typing/pressing. Clear stale focus
+      // from an earlier step/call when the focus probe is unavailable.
+      if (['type', 'press'].includes(step.action) && !browserTyped) this.focusBefore = focusInfo
+      return { frame: null, mark: null, item: mappedItem, kind: null, app: fg, focus: focusInfo, policy }
     }
     // Risk classification only matters when an approval can be shown. With
     // review=never skip the fresh UIA tree: it costs 0.3–1 s per click and no
@@ -1364,10 +1564,19 @@ export class Guard {
       this.ownCursorAt = this.lastOwnAt
       try {
         const back = await this.driver.foreground()
-        if (back?.hwnd === fg.hwnd) fg = back
-      } catch {}
+        // The approval window just closed. If focus did not return to the exact
+        // window that was reviewed, stale coordinates/controls must not hit
+        // whatever window is now active (e.g. the host app or another dialog).
+        if (!back || String(back.hwnd ?? '') !== String(fg.hwnd ?? '')) {
+          throw Error('The active window changed while the approval panel was open; nothing was executed. Ask for a fresh screenshot.')
+        }
+        fg = back
+      } catch (e) {
+        if (/active window changed while the approval panel/.test(String(e?.message || ''))) throw e
+        throw Error('Could not verify the active window after the approval panel closed; nothing was executed. Ask for a fresh screenshot.')
+      }
     }
-    if (['type', 'press'].includes(step.action) && !step.browserRef && !step.browser_ref) {
+    if (['type', 'press'].includes(step.action) && !browserTyped) {
       if (ask && typeof this.driver.focus === 'function') {
         // The approval panel may have moved focus; re-check before sending input.
         try { focusInfo = await this.driver.focus() } catch { focusInfo = null }
@@ -1390,14 +1599,14 @@ export class Guard {
       }
       if (!mark) frame = await this.peekFrame()
     }
-    return { frame, mark, item, kind, app: fg, policy }
+    return { frame, mark, item, kind, app: fg, focus: focusInfo, policy }
   }
 
   // Called between typing chunks; stops if focus left the window we reviewed.
   async stays() {
     if (!this.focusBefore) return
     const fg = await this.driver.foreground()
-    if (fg.hwnd !== this.focusBefore.hwnd) throw Error('Paused · The target changed. Ask again.')
+    if (String(fg.hwnd ?? '') !== String(this.focusBefore.hwnd ?? '')) throw Error('Paused · The target changed. Ask again.')
   }
 
   // Should this step visibly change the screen?
@@ -1417,6 +1626,9 @@ export class Guard {
       step.h != null ? Math.round(step.h / 10) : '',
       step.repeat ?? '',
       step.hold ?? '',
+      (step.browserRef ?? step.browser_ref) != null ? `ref:${step.browserRef ?? step.browser_ref}` : '',
+      step.browserText != null || step.browser_text != null ? `btext:${String(step.browserText ?? step.browser_text).slice(0, 80).toLowerCase()}` : '',
+      step.window != null ? `win:${windowSignature(step.window)}` : '',
       hwnd || '',
     ].join('|')
   }
@@ -1436,12 +1648,18 @@ export class Guard {
     check()
     const afterFrame = await this.freshFrame()
     const fg = await this.driver.foreground()
+    // The action may have changed screen text/controls in place while the
+    // window title and bounds stayed identical; cached OCR and numbered items
+    // from before the action must not be reused as current UI facts.
     this.observation = null
+    this.ocr = null
+    this.numbered = null
+    this.numbers = null
 
     if (
       this.focusBefore &&
       ['type', 'press'].includes(step.action) &&
-      fg.hwnd !== this.focusBefore.hwnd
+      String(fg.hwnd ?? '') !== String(this.focusBefore.hwnd ?? '')
     ) {
       this.focusBefore = null
       this.noteProgress(this.signature(step, before.app?.hwnd))
@@ -1471,7 +1689,7 @@ export class Guard {
     const b = before.frame
     if (!b) return { changed: false, status: 'skipped', message: '', stop: false }
     const diff = await this.driver.compare(b.png, a.png, rect)
-    const windowChanged = before.app && before.app.hwnd !== fg.hwnd
+    const windowChanged = before.app && String(before.app.hwnd ?? '') !== String(fg.hwnd ?? '')
     return this.outcome(step, before, diff.mismatch || windowChanged || diff.changed >= CHANGED_PIXELS, more, { windowChanged })
   }
 
@@ -1510,14 +1728,13 @@ export class Guard {
     }
     const fg = await this.driver.foreground()
     this.observation = null
-    if (lost) {
-      this.focusBefore = null
-      return { changed: false, status: 'skipped', message: '', stop: false }
-    }
+    this.ocr = null
+    this.numbered = null
+    this.numbers = null
     if (
       this.focusBefore &&
       ['type', 'press'].includes(step.action) &&
-      fg.hwnd !== this.focusBefore.hwnd
+      String(fg.hwnd ?? '') !== String(this.focusBefore.hwnd ?? '')
     ) {
       this.focusBefore = null
       this.noteProgress(this.signature(step, before.app?.hwnd))
@@ -1530,8 +1747,37 @@ export class Guard {
         stop: true,
       }
     }
+    if (lost) {
+      this.focusBefore = null
+      // The in-memory mark was lost (helper restarted or diff unavailable), but
+      // the step already executed. Prefer a real before/after frame diff over
+      // silently reporting "skipped"; if no before frame exists, mark the step
+      // unverified so callers (e.g. workflow replay) do not claim success.
+      if (before.frame) {
+        try {
+          const afterFrame = await this.freshFrame()
+          const fgAfter = await this.driver.foreground()
+          let fallbackRect = this.regionPx(step, afterFrame)
+          if (['type', 'press'].includes(step.action) && before?.focus?.field?.rect) {
+            const [fx, fy, fw, fh] = before.focus.field.rect
+            const pad = 10
+            fallbackRect = {
+              x: Math.max(0, fx - before.frame.left - pad),
+              y: Math.max(0, fy - before.frame.top - pad),
+              w: fw + pad * 2,
+              h: fh + pad * 2,
+            }
+          }
+          const diff = await this.driver.compare(before.frame.png, afterFrame.png, fallbackRect)
+          const windowChanged = before.app && String(before.app.hwnd ?? '') !== String(fgAfter?.hwnd ?? '')
+          return this.outcome(step, before, diff.mismatch || windowChanged || diff.changed >= CHANGED_PIXELS, more, { windowChanged })
+        } catch {}
+      }
+      this.unverified = true
+      return { changed: false, status: 'skipped', message: '', stop: false }
+    }
     this.focusBefore = null
-    const windowChanged = before.app && before.app.hwnd !== fg.hwnd
+    const windowChanged = before.app && String(before.app.hwnd ?? '') !== String(fg.hwnd ?? '')
     return this.outcome(step, before, changed || windowChanged, more, { windowChanged })
   }
 

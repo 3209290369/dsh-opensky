@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { local, maxSteps, validate, withoutCommandPrefix } from './commands.js'
+import { isSensitiveControl } from './policy.js'
 
 const request = (text) => withoutCommandPrefix(String(text).trim())
 export const managesWorkflows = (text) =>
@@ -64,8 +65,13 @@ export function compile(lines) {
 }
 
 function parseNamedInputs(fields, text) {
+  if (!fields.length) return null
   const known = new Set(fields)
-  const parts = String(text).split(/[,，]\s*(?=[a-z][a-z0-9_]{0,31}\s*=)/i)
+  const escape = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  // Only split before a known field name; an unknown "word=" inside a value
+  // (e.g. "query=hello, note=1") must remain part of that value.
+  const splitter = new RegExp(`[,，]\\s*(?=(?:${fields.map(escape).join('|')})\\s*=)`, 'i')
+  const parts = String(text).split(splitter)
   const out = {}
   for (const part of parts) {
     const m = /^\s*([a-z][a-z0-9_]{0,31})\s*=\s*([\s\S]*)$/i.exec(part)
@@ -82,14 +88,22 @@ function parseInputs(fields, argument, single) {
   // and the documented named form ("with query=dogs"). Only treat the input as
   // named when it starts with that workflow's own field name + "=", so raw
   // values such as "a=b" are still passed through literally.
-  const namedSingle = fields.length === 1 && new RegExp(`^\\s*${fields[0]}\\s*=`, 'i').test(String(single))
-  const inputs = single
-    ? fields.length === 1 && !namedSingle
-      ? { [fields[0]]: single }
-      : parseNamedInputs(fields, single)
-    : argument
-      ? parseJson(argument)
-      : {}
+  const singleField = fields.length === 1 ? String(fields[0]).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : ''
+  const namedMatch = fields.length === 1
+    ? new RegExp(`^\\s*${singleField}\\s*=\\s*([\\s\\S]*)$`, 'i').exec(String(single))
+    : null
+  let inputs
+  if (single) {
+    if (fields.length === 1) {
+      // For a single field everything after "field=" is the literal value,
+      // including commas that resemble another "name=value" pair.
+      inputs = namedMatch ? { [fields[0]]: namedMatch[1].trim() } : { [fields[0]]: single }
+    } else {
+      inputs = parseNamedInputs(fields, single)
+    }
+  } else {
+    inputs = argument ? parseJson(argument) : {}
+  }
   if (
     !inputs ||
     Array.isArray(inputs) ||
@@ -131,7 +145,10 @@ function bindRich(record, argument, single) {
     if (step.field) {
       if (!Object.hasOwn(inputs, step.field)) throw Error('Expected inputs · ' + fields.join(', '))
       const original = typeof step.text === 'string' ? norm(step.text) : ''
-      if (original.length >= 2) replacedValues.add(original)
+      // Keep 1-char values too: an exact 1-char expectation (e.g. typed "a"
+      // echoed in a result) must still degrade when the input changes; only
+      // substring matching requires >= 2 chars to avoid over-matching.
+      if (original.length >= 1) replacedValues.add(original)
       step.text = inputs[step.field]
       delete step.field
       // The recorded post-step text/title expectation was derived from the
@@ -154,7 +171,20 @@ function bindRich(record, argument, single) {
       let stale = false
       for (const wanted of expected) {
         for (const original of replacedValues) {
-          if (wanted === original || wanted.includes(original)) { stale = true; break }
+          const exact = wanted === original
+          if (exact) stale = true
+          else if (original.length >= 2) {
+            if (wanted.includes(original)) stale = true
+          } else if (original.length === 1) {
+            // A single-char input inside a longer recorded expectation (e.g.
+            // "搜索 a" after typing "a") must also degrade, but only when it
+            // appears as a standalone token so unrelated text like "data" is
+            // not over-matched. Never clear an earlier match: a later
+            // unrelated variable must not overwrite stale back to false.
+            const escaped = original.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+            if (new RegExp(`(?:^|[\\s\\p{P}\\p{S}])${escaped}(?:$|[\\s\\p{P}\\p{S}])`, 'u').test(wanted)) stale = true
+          }
+          if (stale) break
         }
         if (stale) break
       }
@@ -172,20 +202,68 @@ const WORKFLOW_LOCK_STALE_MS = 30000
 const workflowSleepCell = new Int32Array(new SharedArrayBuffer(4))
 const sleepSync = (ms) => { try { Atomics.wait(workflowSleepCell, 0, 0, ms) } catch {} }
 
-function acquireWorkflowLock(file) {
+function reapStaleWorkflowLock(lock) {
+  // Serialize stale-lock removal through a short-lived reaper lock and re-check
+  // freshness after taking it. Without this, two processes that both stat the
+  // old lock can each unlink it: the first creates a fresh lock and the second
+  // then deletes that fresh lock by path, admitting a third writer concurrently.
+  const reap = lock + '.reap'
+  let fd
+  try {
+    fd = fs.openSync(reap, 'wx', 0o600)
+    try { fs.writeSync(fd, String(process.pid)) } finally { fs.closeSync(fd) }
+  } catch (e) {
+    if (e?.code === 'EEXIST') {
+      try {
+        const st = fs.statSync(reap)
+        if (Date.now() - st.mtimeMs > WORKFLOW_LOCK_STALE_MS) { try { fs.unlinkSync(reap) } catch {} }
+      } catch {}
+    }
+    return false
+  }
+  try {
+    const st = fs.statSync(lock)
+    if (Date.now() - st.mtimeMs > WORKFLOW_LOCK_STALE_MS) {
+      try { fs.unlinkSync(lock); return true } catch { return false }
+    }
+    return false
+  } catch {
+    return false
+  } finally {
+    try { fs.unlinkSync(reap) } catch {}
+  }
+}
+
+export function acquireWorkflowLock(file) {
   const lock = file + '.lock'
   const deadline = Date.now() + WORKFLOW_LOCK_WAIT_MS
   for (;;) {
     try {
       const fd = fs.openSync(lock, 'wx', 0o600)
-      try { fs.writeSync(fd, `${process.pid} ${Date.now()}`) } finally { fs.closeSync(fd) }
-      return () => { try { fs.unlinkSync(lock) } catch {} }
+      const token = `${process.pid} ${Date.now()} ${randomUUID()}`
+      try { fs.writeSync(fd, token) } finally { fs.closeSync(fd) }
+      return () => {
+        try {
+          // Only release the lock we created. If a stale-lock cleanup removed
+          // ours and another process acquired a fresh one, deleting it here
+          // would let a third writer in concurrently.
+          if (fs.readFileSync(lock, 'utf8') !== token) return
+        } catch { return }
+        try { fs.unlinkSync(lock) } catch {}
+      }
     } catch (e) {
       if (e?.code !== 'EEXIST') throw e
       try {
         const st = fs.statSync(lock)
-        if (Date.now() - st.mtimeMs > WORKFLOW_LOCK_STALE_MS) { try { fs.unlinkSync(lock) } catch {}; continue }
-      } catch { continue }
+        if (Date.now() - st.mtimeMs > WORKFLOW_LOCK_STALE_MS) reapStaleWorkflowLock(lock)
+      } catch (e) {
+        if (e?.message === 'workflows.json is being updated by another process; try again.') throw e
+        // stat failed (lock disappeared or is inaccessible): never busy-loop
+        // without checking the deadline.
+        if (Date.now() >= deadline) throw Error('workflows.json is being updated by another process; try again.')
+        sleepSync(20)
+        continue
+      }
       if (Date.now() >= deadline) throw Error('workflows.json is being updated by another process; try again.')
       sleepSync(20)
     }
@@ -237,12 +315,14 @@ function meaningfulName(name) {
   return true
 }
 
+const sensitiveItem = (it) => !!it && (it.sensitive === true || it.isPassword === true || isSensitiveControl(it))
+
 function obsItems(obs) {
-  return Array.isArray(obs?.items) ? obs.items.filter((it) => it && !it.sensitive && !it.isPassword) : []
+  return Array.isArray(obs?.items) ? obs.items.filter((it) => it && !sensitiveItem(it)) : []
 }
 
 function findRecordItem(step, item, beforeObs, afterObs) {
-  if (item && item.name && !item.sensitive && !item.isPassword) return item
+  if (item && item.name && !sensitiveItem(item)) return item
   if (step.browserRef || step.browser_ref) {
     const name = step.browserName || item?.name || ''
     if (name) return { name, role: step.browserRole || item?.role || 'element', source: 'cdp' }
@@ -263,18 +343,37 @@ function findRecordItem(step, item, beforeObs, afterObs) {
   }
   if (CLICK_ACTIONS.has(step.action) && typeof step.text === 'string' && step.text.trim()) {
     const wanted = norm(step.text)
+    // Prefer an exact match across both snapshots before any partial match, so
+    // a stale shorter control in beforeObs (e.g. "发送") cannot shadow the real
+    // clicked control in afterObs (e.g. "发送消息").
     for (const pool of pools) {
       const exact = pool.find((it) => norm(it.name) === wanted)
       if (exact) return exact
-      const partial = pool.find((it) => meaningfulName(it.name) && wanted.length >= 2 && (norm(it.name).includes(wanted) || wanted.includes(norm(it.name))))
-      if (partial) return partial
+    }
+    if (wanted.length >= 2) {
+      for (const pool of pools) {
+        const forward = pool.find((it) => {
+          const n = norm(it.name)
+          return n && n.includes(wanted)
+        })
+        if (forward) return forward
+      }
+      if (wanted.length >= 3) {
+        for (const pool of pools) {
+          const shorter = pool.find((it) => {
+            const n = norm(it.name)
+            return n && n.length >= 3 && wanted.includes(n)
+          })
+          if (shorter) return shorter
+        }
+      }
     }
   }
   return null
 }
 
 function selectorFromItem(item, step) {
-  if (!item || item.sensitive || item.isPassword) return null
+  if (!item || sensitiveItem(item)) return null
   const name = String(item.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 96)
   if (!name) return null
   const sel = { name }
@@ -300,8 +399,11 @@ function deriveExpect(action, step, selector, beforeObs, afterObs, titleAllowed 
   // Call-level before/after snapshots only describe the UI after the last step
   // of a batch; WorkflowRecorder passes titleAllowed=true only for that last step
   // and gives earlier steps {stable:true} so they do not wait for later results.
+  // Keep the same 96-char budget as windowTitle: truncating the expected title
+  // at 60 chars could cut off an input value that appears later in the title,
+  // so bindRich() would fail to detect and degrade the stale expectation.
   if (titleAllowed && afterTitle && afterTitle !== beforeTitle && afterTitle.length >= 2) {
-    return { title: afterTitle.slice(0, 60) }
+    return { title: afterTitle.slice(0, 96) }
   }
   const beforeNames = new Set(obsItems(before).map((it) => norm(it.name)).filter(Boolean))
   const afterPool = obsItems(after)
@@ -339,8 +441,8 @@ function focusFieldSensitive(obs) {
   const role = String(field.role || '').toLowerCase()
   const type = String(field.type || field.inputType || '').toLowerCase()
   if (role === 'password' || type === 'password') return true
-  const label = `${field.name || ''} ${field.label || ''} ${field.placeholder || ''}`
-  return /password|passwd|passcode|密码|口令|验证码|otp|one[- ]time|cvv|cvc|银行卡|信用卡|安全码/i.test(label)
+  const label = `${field.name || ''} ${field.label || ''} ${field.placeholder || ''} ${field.automationId || field.automation_id || ''}`
+  return /password|passwd|passcode|\bpwd\b|\bpin\b|密码|密碼|口令|验证码|校验码|动态码|安全码|otp|one[- ]?time|verification\s*code|security\s*code|cvv|cvc|card\s*number|credit\s*card|银行卡|信用卡|卡号/i.test(label)
 }
 
 export class WorkflowRecorder {
@@ -356,18 +458,31 @@ export class WorkflowRecorder {
     const startIndex = this.steps.length
     let lastMeta = null
     let truncatedInCall = false
+    let skippedSinceKept = false
+    let stickySkippedLive = false
     for (const entry of Array.isArray(trace) ? trace : []) {
       const step = entry?.step || entry
       const action = String(entry?.action || step?.action || '')
       if (!RECORDABLE_ACTIONS.has(action)) continue
       if (!step || step.field) continue
       const rawItem = entry?.item || step.item || null
+      // Only a skipped action that actually ran and changed the UI contaminates
+      // the call-level before/after snapshots. Blocked/no-op sensitive entries
+      // (no result and not mutated) must not force the final expectation to
+      // stable. Once a live skipped change happened, keep the flag sticky for
+      // the rest of this call even if later normal steps are recorded.
+      const skippedWasLive = entry?.mutated === true || (typeof entry?.result === 'string' && entry.result.trim().length > 0)
+      const markSkipped = () => { skippedSinceKept = true; if (skippedWasLive) stickySkippedLive = true }
       // Never record actions aimed at password / sensitive controls, even when the
       // control cannot be resolved against the observations.
-      if (rawItem && (rawItem.sensitive || rawItem.isPassword)) continue
-      if ((action === 'type' || action === 'setValue') && (focusFieldSensitive(beforeObs) || focusFieldSensitive(afterObs))) continue
+      if (sensitiveItem(rawItem)) { markSkipped(); continue }
+      // Typing goes to whatever control currently has focus, so skip it when
+      // either snapshot shows a sensitive focused field. setValue targets an
+      // explicit control item instead (checked above/below), so sensitive focus
+      // elsewhere must not drop a valid setValue on a normal field.
+      if (action === 'type' && (focusFieldSensitive(beforeObs) || focusFieldSensitive(afterObs))) { markSkipped(); continue }
       const item = findRecordItem({ ...step, action }, rawItem, beforeObs, afterObs)
-      if (item && (item.sensitive || item.isPassword)) continue
+      if (sensitiveItem(item)) { markSkipped(); continue }
       const selector = selectorFromItem(item, { ...step, action })
       const rec = { action, effect: step.effect || 'none' }
       const beforeTitle = String(beforeObs?.title ?? '').replace(/\s+/g, ' ').trim()
@@ -386,12 +501,40 @@ export class WorkflowRecorder {
       if (stepWindowId) rec.windowId = stepWindowId.slice(0, 32)
       if (selector) rec.selector = selector
       if (CLICK_ACTIONS.has(action)) {
-        if (Number.isFinite(Number(step.x)) && Number.isFinite(Number(step.y))) {
-          rec.coords = { x: Math.round(Number(step.x)), y: Math.round(Number(step.y)) }
+        // Resolved item clicks (numbered id / token / text) carry their center
+        // on the item rather than on step.x/y. Persist it so unnamed controls
+        // are still recordable and named controls keep a coordinate fallback.
+        const sourceItem = item || rawItem
+        const cx = step.x != null ? step.x : sourceItem?.x
+        const cy = step.y != null ? step.y : sourceItem?.y
+        if (Number.isFinite(Number(cx)) && Number.isFinite(Number(cy))) {
+          rec.coords = { x: Math.round(Number(cx)), y: Math.round(Number(cy)) }
         }
-        if (!selector && !rec.coords) continue
+        if (!selector && !rec.coords) {
+          // If this unrecordable click actually ran, its UI effect is still
+          // present in afterObs and must not be turned into an expectation for
+          // the previous recorded step.
+          if (skippedWasLive) markSkipped()
+          continue
+        }
       } else if (action === 'type' || action === 'setValue') {
-        if (typeof step.text !== 'string' || !step.text.length) continue
+        // Empty text is valid for setValue (clears the field) but not for type.
+        if (typeof step.text !== 'string' || (action === 'type' && !step.text.length)) continue
+        if (action === 'setValue') {
+          // Keep non-sensitive target coordinates so replay can still fall back
+          // to click + type when the control disappears from the UIA/OCR tree.
+          const sx = step.x != null ? step.x : item?.x
+          const sy = step.y != null ? step.y : item?.y
+          if (Number.isFinite(Number(sx)) && Number.isFinite(Number(sy))) {
+            rec.coords = { x: Math.round(Number(sx)), y: Math.round(Number(sy)) }
+          }
+        }
+        // setValue writes through an explicit target control. If the target
+        // could not be resolved to a non-sensitive selector/coordinate (e.g.
+        // the trace item was missing and both snapshots only held a filtered
+        // password field), do not persist the text into the workflow draft:
+        // replay could not target it and the value might be sensitive.
+        if (action === 'setValue' && !selector && !rec.coords) { markSkipped(); continue }
         rec.text = step.text.slice(0, 5000)
       } else if (action === 'press') {
         if (typeof step.text !== 'string' || !step.text.trim()) continue
@@ -403,11 +546,16 @@ export class WorkflowRecorder {
         rec.text = step.text.trim().slice(0, 500)
       } else if (action === 'scroll') {
         rec.dy = Number.isFinite(Number(step.dy)) ? Math.round(Number(step.dy)) : 600
-        if (Number.isFinite(Number(step.x)) && Number.isFinite(Number(step.y))) {
+        // `Number(null)` is 0, so check for null/undefined explicitly: an
+        // explicit-null coordinate must not turn into "scroll at top-left".
+        if (step.x != null && step.y != null && Number.isFinite(Number(step.x)) && Number.isFinite(Number(step.y))) {
           rec.coords = { x: Math.round(Number(step.x)), y: Math.round(Number(step.y)) }
         }
       } else if (action === 'drag') {
-        if (![step.x, step.y, step.w, step.h].every((v) => Number.isFinite(Number(v)))) continue
+        if (![step.x, step.y, step.w, step.h].every((v) => Number.isFinite(Number(v)))) {
+          if (skippedWasLive) markSkipped()
+          continue
+        }
         rec.x = Math.round(Number(step.x))
         rec.y = Math.round(Number(step.y))
         rec.w = Math.round(Number(step.w))
@@ -425,14 +573,17 @@ export class WorkflowRecorder {
       // Earlier steps therefore only check that the UI settles.
       this.steps.push(rec)
       lastMeta = { action, step, selector }
+      skippedSinceKept = false
     }
     if (this.steps.length > startIndex) {
       for (let k = startIndex; k < this.steps.length - 1; k++) {
         this.steps[k].expect = { stable: true }
       }
-      if (truncatedInCall) {
-        // The call was cut off mid-batch: afterObs reflects actions that were
-        // not kept, so the last kept step must only wait for the UI to settle.
+      if (truncatedInCall || skippedSinceKept || stickySkippedLive) {
+        // The call was cut off mid-batch or included an executed sensitive
+        // action that was intentionally not recorded: afterObs reflects UI
+        // changes the replay will not reproduce, so the last kept step must
+        // only wait for the UI to settle.
         this.steps[this.steps.length - 1].expect = { stable: true }
       } else {
         const expect = deriveExpect(lastMeta.action, lastMeta.step, lastMeta.selector, beforeObs, afterObs, true)
@@ -517,7 +668,9 @@ function isRecordedWorkflow(record) {
 // Workflow waits must stay interruptible: a plain delay(15s) would ignore Esc /
 // user takeover and stale-session checks for the whole wait.
 async function waitInterruptible(step, { signal, check } = {}) {
-  const raw = Number(step?.seconds)
+  // Missing / null / empty seconds use the documented 0.4 s default (same as
+// engine wait steps) instead of Number(null) === 0 skipping the wait entirely.
+  const raw = step?.seconds == null || step.seconds === '' ? NaN : Number(step.seconds)
   const secs = Number.isFinite(raw) ? Math.max(0, Math.min(15, raw)) : 0.4
   const until = performance.now() + secs * 1000
   for (;;) {
@@ -533,7 +686,11 @@ async function replay(steps, { guard, runStep, signal, check }) {
   let expectedWindow
   const abort = () => signal?.throwIfAborted?.()
   const sameWindow = (obs) => {
-    if (expectedWindow && obs.window !== expectedWindow) throw Error('The active window changed.')
+    if (expectedWindow == null) return
+    // Window handles come from different layers (UIA target vs foreground
+    // snapshot) and may be number vs string; compare as strings and fail closed
+    // when the live window identity is missing.
+    if (obs?.window == null || String(obs.window) !== String(expectedWindow)) throw Error('The active window changed.')
   }
   for (const step of steps) {
     abort()
@@ -590,11 +747,13 @@ async function replay(steps, { guard, runStep, signal, check }) {
 
 function waitFailed(out) {
   if (out && typeof out === 'object' && out.ok === false) return true
-  const text = typeof out === 'string' ? out : [out?.result ?? '', ...(Array.isArray(out?.notes) ? out.notes : [])].join(' ')
-  // Only the engine's own timeout wording means a failed waitFor. A successful
-  // waitFor whose "last state" textual detail happens to contain "timed out"
-  // (e.g. OCR text on screen) must not be reported as a missed expectation.
-  return /waitFor timed out/i.test(text)
+  const result = typeof out === 'string' ? out : String(out?.result ?? '')
+  const notes = Array.isArray(out?.notes) ? out.notes : []
+  // Only the engine's own timeout wording at the start of the result/note means
+  // a failed waitFor. A successful waitFor may include arbitrary last-state
+  // screen text (even the literal phrase "waitFor timed out") after its
+  // "waitFor satisfied ..." prefix and must not be misreported as a miss.
+  return /^\s*waitFor timed out\b/i.test(result) || notes.some((n) => /^\s*waitFor timed out\b/i.test(String(n)))
 }
 
 async function findRichItem(guard, selector, { allowOcr = false } = {}) {
@@ -605,13 +764,26 @@ async function findRichItem(guard, selector, { allowOcr = false } = {}) {
   const pick = (items) => {
     const list = Array.isArray(items) ? items : []
     const exact = list.filter((it) => norm(it.name) === wanted)
-    let pool = exact.length
-      ? exact
-      : list.filter((it) => {
+    let pool = exact.length ? exact : []
+    if (!pool.length) {
+      // Prefer controls whose name contains the full recorded name (e.g. a
+      // suffix was added to the label). Only fall back to a shorter control
+      // whose name is contained in the recorded name when nothing contains the
+      // recorded name, so "发送消息" does not click a smaller unrelated "发送".
+      const forward = list.filter((it) => {
+        const n = norm(it.name)
+        return n && n.includes(wanted)
+      })
+      if (forward.length) pool = forward
+      else {
+        // Only allow a shorter control when it still carries at least 3 chars;
+        // otherwise "发送消息" would silently degrade to an unrelated "发送".
+        pool = list.filter((it) => {
           const n = norm(it.name)
-          if (!n) return false
-          return n.includes(wanted) || (wanted.length >= 3 && n.length >= 2 && wanted.includes(n))
+          return n && n.length >= 3 && wanted.length >= 3 && wanted.includes(n)
         })
+      }
+    }
     if (!pool.length) return null
     if (wantedRole && wantedRole !== 'ocr-text' && wantedRole !== 'element') {
       const byRole = pool.filter((it) => String(it.role ?? '').trim().toLowerCase() === wantedRole)
@@ -629,12 +801,22 @@ async function findRichItem(guard, selector, { allowOcr = false } = {}) {
     })[0] || null
   }
   let obs = null
-  try { obs = await guard.map({ fresh: true }) } catch {}
-  let item = pick(obs?.items || guard.observation?.items || [])
+  try {
+    obs = typeof guard.map === 'function' ? await guard.map({ fresh: true }) : guard.observation
+  } catch {
+    // Fail closed: a failed fresh UIA scan must not fall back to cached items
+    // from an older observation — their coordinates may point at a different UI.
+    return null
+  }
+  let item = pick(obs?.items || [])
   if (!item && allowOcr && typeof guard.refreshOcr === 'function') {
     try {
-      await guard.refreshOcr({ force: true })
-      item = pick(guard.ocr?.lines || [])
+      const previousOcr = guard.ocr
+      const refreshed = await guard.refreshOcr({ force: true })
+      const freshOcr = refreshed || guard.ocr
+      // A failed forced capture (null result) can leave the previous cache in
+      // place. Only trust OCR that this call actually refreshed.
+      if (freshOcr && freshOcr !== previousOcr) item = pick(freshOcr.lines || [])
     } catch {}
   }
   return item
@@ -669,7 +851,7 @@ async function replayRich(record, steps, { guard, runStep, signal, check, direct
   const runWait = async (expect, timeoutMs = 3000, extra = null) => {
     try {
       const step = { action: 'waitFor', expect, timeoutMs, intervalMs: 150, effect: 'none' }
-      if (extra && extra.x != null && extra.w != null && extra.h != null) {
+      if (extra && [extra.x, extra.y, extra.w, extra.h].every((v) => v != null && v !== '' && Number.isFinite(Number(v)))) {
         step.x = extra.x; step.y = extra.y; step.w = extra.w; step.h = extra.h
       }
       const out = await exec(step)
@@ -682,6 +864,13 @@ async function replayRich(record, steps, { guard, runStep, signal, check, direct
   const isOcrItem = (item) => item && (item.role === 'ocr-text' || item.source === 'ocr')
   const resolveClickTarget = async (index, step) => {
     const selector = step.selector
+    // Recorded browser DOM controls are resolved DOM-first so an identically
+    // named browser chrome / UIA control cannot shadow the real page element.
+    // The engine re-resolves by text through CDP and falls back to UIA/OCR only
+    // when the browser lane is unavailable.
+    if (selector?.source === 'cdp' && selector.name) {
+      return { browserText: selector.name, browserRole: selector.role || '' }
+    }
     // One UIA map; only fall through to OCR when UIA did not resolve the
     // selector (avoids paying for a second UIA scan on OCR-only windows).
     const item = await findRichItem(guard, selector, { allowOcr: true })
@@ -701,6 +890,22 @@ async function replayRich(record, steps, { guard, runStep, signal, check, direct
     }
     return null
   }
+  // Verify the window of a resolved click/setValue target. OCR fallback
+  // refreshes OCR against the live foreground window but leaves
+  // guard.observation from the earlier UIA scan, so OCR targets must be
+  // checked against the OCR window instead of the stale UIA snapshot.
+  const verifyResolvedTargetWindow = async (step, item) => {
+    const targetWindow = item.target?.window ?? (isOcrItem(item) ? guard?.ocr?.window : null)
+    const obsForWindow = isOcrItem(item)
+      ? { window: targetWindow, title: guard?.ocr?.title || '' }
+      : guard?.observation
+    sameWindowSafe(obsForWindow, step)
+    // If OCR did not carry a title (e.g. older/minimal OCR sources), let
+    // ensureRecordedWindow obtain a fresh observation to verify the title.
+    // Never borrow the title of a stale UIA observation here.
+    await ensureRecordedWindow(step, obsForWindow?.title ? obsForWindow : null)
+    expectedWindow = expectedWindow ?? targetWindow ?? guard?.observation?.window
+  }
   let currentStep = null
   // Recorded window titles are stored truncated to 96 characters. For titles
   // long enough to hit that limit compare as a prefix of the live title instead
@@ -713,7 +918,11 @@ async function replayRich(record, steps, { guard, runStep, signal, check, direct
     return a === b || (b.length >= 96 && a.startsWith(b))
   }
   const sameWindowSafe = (obs, step = currentStep) => {
-    if (!expectedWindow || obs?.window == null) return
+    if (!expectedWindow) return
+    // Once a workflow has adopted a window, missing window identity is not a
+    // match: fail closed instead of sending input while the foreground window
+    // cannot be verified.
+    if (obs?.window == null) throw Error('The active window could not be verified.')
     if (String(obs.window) === String(expectedWindow)) return
     // Accept the window the step was recorded in (same hwnd, even if the title
     // changed because of a document/tab name), or a new window whose title
@@ -741,10 +950,20 @@ async function replayRich(record, steps, { guard, runStep, signal, check, direct
     const obs = knownObs || ((title || stepWindowId) && typeof guard?.map === 'function'
       ? await guard.map({ fresh: true })
       : null)
-    if (!obs) return
+    if (!obs) {
+      // A step recorded in a named window must not run blind when the live
+      // window observation is unavailable. Only metadata-less legacy steps may
+      // continue without a window expectation.
+      if (title || stepWindowId) throw Error('The active window could not be verified.')
+      return
+    }
     // Same hwnd as recorded = same window even if its title changed (document /
     // tab names in the title). Only when the hwnd differs (new window or a
     // recording without windowId) fall back to matching the recorded title.
+    // A step recorded in a named window needs a real live window identity; an
+    // observation with title but no hwnd must not let it run blind (especially
+    // a windowId-only step, which would otherwise skip both checks and execute).
+    if ((title || stepWindowId) && obs.window == null) throw Error('The active window could not be verified.')
     if (stepWindowId && obs.window != null) {
       if (String(obs.window) === stepWindowId) {
         expectedWindow = String(obs.window)
@@ -797,30 +1016,102 @@ async function replayRich(record, steps, { guard, runStep, signal, check, direct
       // handled above
     } else if (step.action === 'type' || step.action === 'press') {
       const actionStep = { action: step.action, text: step.text, effect: step.effect || 'none' }
+      if (step.action === 'type' && step.selector?.source === 'cdp' && step.selector.name) {
+        // Recorded DOM input fields have a browser selector but no UIA ref.
+        // Re-resolve the field by name on replay instead of typing into
+        // whatever happens to have focus.
+        actionStep.browserText = step.selector.name
+        if (step.selector.role) actionStep.browserRole = step.selector.role
+      }
       if (step.action === 'press') {
         if (Number(step.repeat) > 1) actionStep.repeat = Math.min(20, Math.round(Number(step.repeat)))
         if (Number(step.hold) > 0) actionStep.hold = Math.min(2000, Math.round(Number(step.hold)))
       }
       await exec(actionStep)
     } else if (step.action === 'setValue') {
-      const found = await findRichItem(guard, step.selector, { allowOcr: false })
+      const value = step.text == null ? '' : String(step.text)
+      // A recorded browser DOM field must stay on the DOM/CDP lane; a
+      // same-named settable UIA control elsewhere in the browser chrome must
+      // not intercept the write.
+      const found = step.selector?.source === 'cdp'
+        ? null
+        : await findRichItem(guard, step.selector, { allowOcr: false })
       if (found && found.settable && found.iid) {
-        await exec({ action: 'setValue', item: found, text: step.text, effect: step.effect || 'none' })
+        // findRichItem scans fresh; verify that scan still belongs to the
+        // workflow's expected window before writing through UIA. When no window
+        // has been adopted yet (first step), adopt/verify the recorded window
+        // from this fresh observation instead of skipping the check.
+        if (expectedWindow !== undefined) sameWindowSafe(guard?.observation, step)
+        else await ensureRecordedWindow(step, guard?.observation)
+        await exec({ action: 'setValue', item: found, text: value, effect: step.effect || 'none' })
       } else {
-        logDeviation(i, step, 'SetValueFallbackClickType', 'background setValue unavailable; using click + type')
         const target = await resolveClickTarget(i, step)
+        logDeviation(
+          i, step,
+          target?.browserText ? 'SetValueBrowserField' : 'SetValueFallbackClickType',
+          target?.browserText ? 'using DOM field input via CDP' : 'background setValue unavailable; using click + type',
+        )
         if (!target) {
           logDeviation(i, step, 'StepFailed', 'control not found by UIA, OCR or recorded coordinates')
           throw Error(`Step ${i + 1}: control "${step.selector?.name || ''}" not found for setValue fallback.`)
         }
-        if (target.item) await exec({ action: 'click', x: target.item.x, y: target.item.y, effect: 'none', item: target.item, text: target.item.name })
-        else await exec({ action: 'click', x: target.x, y: target.y, effect: 'none' })
-        await exec({ action: 'type', text: step.text, effect: step.effect || 'none' })
+        if (target.item) {
+          await verifyResolvedTargetWindow(step, target.item)
+          await exec({ action: 'click', x: target.item.x, y: target.item.y, effect: 'none', item: target.item, text: target.item.name })
+        } else if (target.browserText) {
+          if (expectedWindow) {
+            const obs = typeof guard?.map === 'function' ? await guard.map({ fresh: true }) : guard?.observation
+            sameWindowSafe(obs, step)
+          } else {
+            await ensureRecordedWindow(step)
+          }
+          try {
+            await exec({
+              action: 'type', text: value, effect: step.effect || 'none',
+              browserText: target.browserText,
+              ...(target.browserRole ? { browserRole: target.browserRole } : {}),
+            })
+          } catch (e) {
+            logDeviation(i, step, 'StepFailed', e?.message || String(e))
+            throw e
+          }
+        } else {
+          if (expectedWindow) {
+            const obs = typeof guard?.map === 'function' ? await guard.map({ fresh: true }) : guard?.observation
+            sameWindowSafe(obs, step)
+          } else {
+            await ensureRecordedWindow(step)
+          }
+          await exec({ action: 'click', x: target.x, y: target.y, effect: 'none' })
+        }
+        // The click may have opened or focused a different window; re-verify
+        // before sending the fallback text so input cannot land elsewhere.
+        // Browser DOM targets already typed directly through CDP above, so the
+        // OS keyboard fallback must not run a second time on top of them.
+        if (!target.browserText) {
+          if (expectedWindow) {
+            const afterClickObs = typeof guard?.map === 'function' ? await guard.map({ fresh: true }) : guard?.observation
+            sameWindowSafe(afterClickObs, step)
+          }
+          if (value === '') {
+            // setValue with empty text clears the field; type '' is a no-op, so
+            // select all and delete through the keyboard after focusing it.
+            await exec({ action: 'press', text: 'ctrl+a', effect: 'none' })
+            await exec({ action: 'press', text: 'delete', effect: 'none' })
+          } else {
+            await exec({ action: 'type', text: value, effect: step.effect || 'none' })
+          }
+        }
       }
     } else if (CLICK_ACTIONS.has(step.action)) {
       if (step.selector?.name) {
         const exp = { text: step.selector.name, ocr: true }
-        if (step.selector.role && step.selector.role !== 'ocr-text' && step.selector.role !== 'element') exp.role = step.selector.role
+        // CDP roles (link/button/textbox) do not match UIA role names
+        // (hyperlink/button/edit). The browser DOM text check in waitFor ignores
+        // role anyway, so keeping a CDP role only hurts the UIA fallback.
+        if (step.selector.role && step.selector.role !== 'ocr-text' && step.selector.role !== 'element' && step.selector.source !== 'cdp') {
+          exp.role = step.selector.role
+        }
         const pre = await runWait(exp, Number(step.waitTimeoutMs) || 2500)
         if (!pre.ok) logDeviation(i, step, 'PreWaitMissed', `selector "${step.selector.name}" was not ready before the step`)
       }
@@ -830,10 +1121,25 @@ async function replayRich(record, steps, { guard, runStep, signal, check, direct
           action: step.action, x: target.item.x, y: target.item.y,
           effect: step.effect || 'none', item: target.item, text: step.selector?.name || target.item.name,
         }
-        sameWindowSafe(guard?.observation)
-        await ensureRecordedWindow(step, guard?.observation)
-        expectedWindow = expectedWindow ?? target.item.target?.window ?? guard?.observation?.window
+        await verifyResolvedTargetWindow(step, target.item)
         await exec(clickStep)
+      } else if (target?.browserText) {
+        if (expectedWindow) {
+          const obs = typeof guard?.map === 'function' ? await guard.map({ fresh: true }) : guard?.observation
+          sameWindowSafe(obs, step)
+        } else {
+          await ensureRecordedWindow(step)
+        }
+        try {
+          await exec({
+            action: step.action, text: target.browserText, effect: step.effect || 'none',
+            browserOnly: true,
+            ...(target.browserRole ? { browserRole: target.browserRole } : {}),
+          })
+        } catch (e) {
+          logDeviation(i, step, 'StepFailed', e?.message || String(e))
+          throw e
+        }
       } else if (target) {
         // Pure coordinate fallback: no text/name (engine would try to resolve the
         // label again and throw "No control named ..." instead of using x,y).

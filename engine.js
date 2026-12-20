@@ -8,6 +8,7 @@ import { LocalCommands, programs, validate } from './commands.js'
 import { workflow, isWorkflow } from './workflows.js'
 import { showOverlay } from './ui.js'
 import { normalizeLabel } from './guard.js'
+import { isSensitiveControl } from './policy.js'
 
 const appLabels = {
   edge: 'Microsoft Edge', word: 'Word', excel: 'Excel', vscode: 'VS Code',
@@ -104,7 +105,7 @@ export class Engine {
   browserObsMatches(obs, screenObsId) {
     if (!obs) return false
     if (!screenObsId) return true
-    return !obs.screenObsId || obs.screenObsId === screenObsId
+    return !!obs.screenObsId && obs.screenObsId === screenObsId
   }
 
   toPx(step) {
@@ -160,7 +161,7 @@ export class Engine {
       const why = info.iconic === true ? 'is minimized' : 'exists but is not visible (hidden)'
       throw this.windowTargetError(`WindowTargetLost: target window ${label}${info.title ? ` ("${String(info.title).slice(0, 60)}")` : ''} ${why}. Nothing was executed; restore the window and take a fresh screenshot.`)
     }
-    if (requireForeground && info.foreground === false) {
+    if (requireForeground && info.foreground !== true) {
       throw this.windowTargetError(`WindowTargetChanged: target window ${label}${info.title ? ` ("${String(info.title).slice(0, 60)}")` : ''} is visible but no longer the foreground window. Nothing was executed; another window took focus — use the fresh screenshot and target the current foreground window.`)
     }
     return info
@@ -178,15 +179,17 @@ export class Engine {
     return fg
   }
 
-  // A click on a send/submit/search style button right after typing in the
-  // same batch is almost always just "send the message"; the keyboard does
-  // the same thing faster and without pixel aiming, so perform Enter instead.
+  // A click on a real "send message" button right after typing in the same batch
+  // is almost always just "send the message"; Enter does the same thing faster
+  // without pixel aiming. Broader labels such as 发布/分享/提交/搜索 or Reply can
+  // live next to multiline editors where Enter inserts a newline (or does
+  // nothing) instead of clicking the button, so those keep their pointer click.
   static isSendLike(label) {
     const cleaned = String(label ?? '')
       .replace(/[\s\u00a0]+/g, '')
       .replace(/[（(][^）)]*[)）]/g, '')
       .toLowerCase()
-    return /^(发送|發送|发送消息|send|sendmessage|sendnow|submit|提交|搜索|search|查询|reply|回复|发布|post|share|分享)$/.test(cleaned)
+    return /^(发送|發送|发送消息|發送訊息|send|sendmessage|sendnow)$/.test(cleaned)
   }
 
   // Condition-based wait: poll UIA/title/screen-diff and return as soon as the
@@ -221,7 +224,13 @@ export class Engine {
 
     let mark = null
     if (wantChange && typeof this.driver?.markScreen === 'function') {
-      try { mark = await this.driver.markScreen() } catch {}
+      try {
+        // Mark the same monitor/window view used by the 0-1000 grid. The host
+        // default mark can be the primary monitor, which would make a region on
+        // a secondary monitor compare the wrong pixels.
+        const v = this.guard.view()
+        mark = await this.driver.markScreen({ rect: { x: v.x, y: v.y, width: v.width, height: v.height } })
+      } catch {}
     }
     let stablePrev = null
     let ocrAt = -Infinity
@@ -236,7 +245,9 @@ export class Engine {
         let changed = false
         if (mark && typeof this.driver?.diffMark === 'function') {
           try {
-            const region = step.x != null && step.w != null && step.h != null
+            const regionReady = [step.x, step.y, step.w, step.h]
+              .every((v) => v != null && v !== '' && Number.isFinite(Number(v)))
+            const region = regionReady
               ? this.guard.regionPx({ ...step, action: 'box' }, mark)
               : undefined
             const d = await this.driver.diffMark(region)
@@ -253,7 +264,17 @@ export class Engine {
         let same = false
         if (typeof this.driver?.snap === 'function') {
           try {
-            const shot = await this.driver.snap({ maxEdge: 360, quality: 25 })
+            // Snap the same monitor as the active screenshot surface. The host
+            // default with no monitor argument is the primary monitor, which
+            // would make stable:true watch the wrong screen on a secondary
+            // monitor (or return stable immediately while the target animates).
+            const mon = this.guard?.surfaceMeta?.monitor
+            let snapMonitor = 'auto'
+            if (mon && typeof mon === 'object') {
+              if (mon.mode === 'all' || Number(mon.index) === 0) snapMonitor = 'all'
+              else if (Number(mon.index) > 0) snapMonitor = String(Number(mon.index))
+            }
+            const shot = await this.driver.snap({ maxEdge: 360, quality: 25, monitor: snapMonitor })
             const buf = Buffer.from(shot.jpeg)
             if (stablePrev && stablePrev.equals(buf)) same = true
             stablePrev = buf
@@ -268,7 +289,12 @@ export class Engine {
       if (wantedTitle) {
         try {
           const fg = await this.driver.foreground()
-          const hit = String(fg?.title || '').toLowerCase().includes(wantedTitle.toLowerCase())
+          // Window titles are compared with collapsed whitespace because the
+          // workflow recorder derives title expectations from normalized titles
+          // (multiple spaces / line breaks in real window titles must not cause
+          // a recorded title waitFor to time out).
+          const normTitle = (v) => String(v || '').replace(/\s+/g, ' ').trim().toLowerCase()
+          const hit = normTitle(fg?.title).includes(normTitle(wantedTitle))
           if (!hit) ok = false
           details.push(hit ? 'title matched' : `title="${String(fg?.title || '').slice(0, 60)}"`)
         } catch { ok = false }
@@ -278,49 +304,107 @@ export class Engine {
         let item = null
         let probe = null
         let browserChecked = false
+        let browserUnknown = false
+        let domMatched = false
+        let textOk = true
+        let ocrChecked = false
+        let uiaChecked = false
         if (this.browser && typeof this.browser.hasText === 'function') {
+          let attachedHere = false
           try {
             const fg = await this.driver.foreground()
             const att = await this.browserAttached(fg)
             if (att) {
-              const presentDom = await this.browser.hasText(wantedText, { state })
+              attachedHere = true
+              // hasText already applies state: true = condition satisfied in DOM.
+              domMatched = await this.browser.hasText(wantedText, { state })
               browserChecked = true
-              if (!presentDom) ok = false
-              details.push(presentDom
+              if (!domMatched) textOk = false
+              details.push(domMatched
                 ? (state === 'disappear' ? `DOM text "${wantedText}" disappeared` : `DOM text found "${wantedText}"`)
                 : `DOM text "${wantedText}" ${state === 'disappear' ? 'still present' : 'not present'}`)
             }
-          } catch {}
+          } catch {
+            // The page was attached but its DOM could not be read. For
+            // disappear this is unknown, not proof that the text vanished.
+            if (attachedHere) browserUnknown = true
+          }
         }
-        if (!browserChecked) {
+        // For state=appear only a DOM hit is decisive; a DOM miss may live in
+        // browser chrome/toolbar, so try UIA/OCR. For state=disappear only a
+        // DOM miss is decisive (still present -> fail); a DOM disappearance must
+        // still be confirmed absent from UIA/OCR before declaring success.
+        const needFallback = !browserChecked || (state === 'disappear' ? domMatched : !domMatched)
+        if (needFallback) {
           try {
             if (typeof this.guard.scanItems === 'function') {
               // Read-only probe: never replaces the bound observation / its tokens
               // while waitFor is polling.
               probe = await this.guard.scanItems()
-              item = this.guard.findLabel(wantedText, probe)
+              uiaChecked = true
+              item = this.guard.findLabel(wantedText, probe, { allowOcr: false })
             } else if (typeof this.guard.refreshItems === 'function') {
               await this.guard.refreshItems({ force: true })
-              item = this.guard.findLabel(wantedText)
+              uiaChecked = true
+              item = this.guard.findLabel(wantedText, undefined, { allowOcr: false })
             }
           } catch {}
-          if (!roleMatches(item)) item = null
+          // For state=disappear, a label that is still on screen under another
+          // role proves the text did not go away; fail closed instead of
+          // reporting the disappearance just because the role filter missed.
+          if (!roleMatches(item)) item = state === 'disappear' && item ? item : null
           if (!item && exp.ocr === true && typeof this.guard.refreshOcr === 'function') {
             const nowMs = performance.now()
             if (nowMs - ocrAt >= 900) {
               ocrAt = nowMs
               try {
-                await this.guard.refreshOcr({ force: true })
-                item = this.guard.findLabel(wantedText, probe || undefined)
+                const previousOcr = this.guard.ocr
+                const refreshed = await this.guard.refreshOcr({ force: true })
+                const freshOcr = refreshed || this.guard.ocr
+                // Only use OCR captured by this forced refresh. If the capture
+                // failed and left the previous cache in place, its lines may
+                // belong to another window and must not satisfy waitFor. A new
+                // window is fine: refreshOcr captured the current foreground,
+                // and comparing to the old bound observation would block the
+                // OCR fallback whenever a just-opened dialog has a new hwnd.
+                if (freshOcr && freshOcr !== previousOcr) {
+                  ocrChecked = true
+                  // Search the refreshed OCR lines only. Passing the UIA probe
+                  // back here would just return the same wrong-role UIA control
+                  // again and discard the OCR result.
+                  item = this.guard.findLabel(wantedText, { items: [], window: freshOcr.window })
+                }
               } catch {}
-              if (!roleMatches(item)) item = null
+              if (!roleMatches(item)) item = state === 'disappear' && item ? item : null
             }
           }
           const present = !!item
-          const matched = state === 'disappear' ? !present : present
-          if (!matched) ok = false
-          details.push(present ? `found "${wantedText}"` : `"${wantedText}" not present`)
+          // For state=disappear, OCR is throttled to once per ~900 ms. A poll
+          // that skipped OCR (or whose OCR refresh failed) only knows that UIA
+          // did not find the label; it must not report the text as gone while
+          // the previous OCR result still showed it.
+          const ocrUnknown = state === 'disappear' && exp.ocr === true && !ocrChecked
+          // A failed/throwing UIA scan proves nothing: for state=disappear it
+          // must fail closed instead of treating "no item found" as "text gone".
+          const uiaUnknown = state === 'disappear' && !uiaChecked
+          // Same for a browser page whose DOM text read failed while attached.
+          const domUnknown = state === 'disappear' && browserUnknown
+          // A successful DOM read that still sees the text is direct evidence
+          // it has NOT disappeared. Without this, a DOM-present poll skipped
+          // the UIA/OCR fallback (`present` stayed false) and incorrectly
+          // reported the disappear condition as satisfied.
+          const domStillPresent = state === 'disappear' && browserChecked && !domMatched
+          // For appear, a DOM match alone is already proof the text appeared.
+          // A DOM miss may live in browser chrome/toolbar, so fall back to UIA/OCR.
+          // For disappear, a DOM miss is decisive (still present -> fail); a DOM
+          // disappearance must still be confirmed absent from UIA/OCR.
+          const matched = state === 'disappear'
+            ? (!present && !ocrUnknown && !uiaUnknown && !domUnknown && !domStillPresent)
+            : (domMatched || present)
+          textOk = matched
+          if (!(state === 'appear' && domMatched)) details.push(present ? `found "${wantedText}"` : `"${wantedText}" not present`)
         }
+        if (!textOk) ok = false
       }
 
       lastDetail = details.join('; ')
@@ -376,8 +460,10 @@ export class Engine {
   async zoomRegion(step, check = () => this.check()) {
     check()
     if (typeof this.driver?.zoom !== 'function') return 'Zoom is not available in this host.'
-    const a = this.guard.toPx(step.x ?? 0, step.y ?? 0)
-    const b = this.guard.toPx((step.x ?? 0) + (step.w ?? 0), (step.y ?? 0) + (step.h ?? 0))
+    const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0)
+    const zx = num(step.x), zy = num(step.y), zw = num(step.w), zh = num(step.h)
+    const a = this.guard.toPx(zx, zy)
+    const b = this.guard.toPx(zx + zw, zy + zh)
     // zoom takes absolute desktop physical pixels (works on every monitor).
     const rect = {
       x: Math.round(a.x),
@@ -428,8 +514,9 @@ export class Engine {
       }
       if (!item) return `Zoom failed: no control matching "${label.slice(0, 60)}" in the current observation.`
     }
-    const gw = Number.isFinite(item.w) && item.w > 0 ? item.w : 60
-    const gh = Number.isFinite(item.h) && item.h > 0 ? item.h : 30
+    const iw = Number(item.w), ih = Number(item.h)
+    const gw = Number.isFinite(iw) && iw > 0 ? iw : 60
+    const gh = Number.isFinite(ih) && ih > 0 ? ih : 30
     const w = Math.round(Math.max(180, Math.min(800, gw + Math.max(90, gw * 0.9))))
     const h = Math.round(Math.max(120, Math.min(600, gh + Math.max(70, gh * 1.2))))
     const x = Math.round(Math.max(0, Math.min(1000 - w, (Number(item.x) || 0) - w / 2)))
@@ -456,6 +543,12 @@ export class Engine {
     let batchStopped = null
     let outcomePause = null
     const executedMutating = []
+    // Stale-observation messages must not claim "Nothing was executed" when
+    // an earlier step in this same batch already ran (e.g. step 1 clicked, then
+    // step 2 used an expired browser_ref / token / id).
+    const staleSuffix = () => (lines.length > 0 || mutated
+      ? ' Earlier steps in this batch already executed — inspect the fresh screenshot and do not repeat them.'
+      : ' Nothing was executed for this call.')
     this.guard.lastCrop = null
     this.guard.lastZoom = null
     let justTyped = false
@@ -487,7 +580,9 @@ export class Engine {
         if (step.action === 'wait') {
           // Honour "seconds" (0–15 s). Waiting 400 ms made the model re-check
           // chat replies in several extra 3–5 s rounds instead of one wait.
-          const secs = Number.isFinite(step.seconds) ? Math.max(0, Math.min(15, step.seconds)) : 0.4
+          const rawSecs = step.seconds
+          const secsNum = typeof rawSecs === 'number' ? rawSecs : (typeof rawSecs === 'string' && rawSecs.trim() !== '' ? Number(rawSecs) : NaN)
+          const secs = Number.isFinite(secsNum) ? Math.max(0, Math.min(15, secsNum)) : 0.4
           const until = performance.now() + secs * 1000
           for (;;) {
             check()
@@ -547,7 +642,7 @@ export class Engine {
         // that belongs to the same screenshot observation shown to the model.
         // Old refs fail closed as StaleObservation; nothing is clicked.
         if (current.browserRef) {
-          if (!this.browser) throw Error('Browser DOM lane is not available in this session.')
+          if (!this.browser) throw Error('Invalid browser_ref: the Browser CDP lane, which is unavailable in this session.')
           if (!['click', 'double_click', 'right_click', 'type'].includes(current.action)) {
             throw Error('browser_ref is only valid for click, double_click, right_click or type')
           }
@@ -566,6 +661,7 @@ export class Engine {
               ...current,
               item: current.item || {
                 name: item.name, role: item.role, source: 'cdp',
+                ...(item.sensitive === true ? { sensitive: true } : {}),
                 ...(fg?.hwnd != null ? { target: { window: fg.hwnd } } : {}),
               },
               browserName: item.name,
@@ -573,7 +669,7 @@ export class Engine {
             }
           } catch (e) {
             if (strict && (e?.code === 'STALE_OBSERVATION' || /^StaleObservation/.test(e?.message || ''))) {
-              notes.push(`${e.message} Nothing was executed for this call. Look at the fresh screenshot and its new Observation ID / Browser DOM list.`)
+              notes.push(`${e.message}${staleSuffix()} Look at the fresh screenshot and its new Observation ID / Browser DOM list.`)
               aborted = 'stale'
               break
             }
@@ -600,7 +696,7 @@ export class Engine {
             }
           } catch (e) {
             if (strict && (e?.code === 'STALE_OBSERVATION' || /^StaleObservation/.test(e?.message || ''))) {
-              notes.push(`${e.message} Nothing was executed for this call. Look at the fresh screenshot and use its new observation_id.`)
+              notes.push(`${e.message}${staleSuffix()} Look at the fresh screenshot and use its new observation_id.`)
               aborted = 'stale'
               break
             }
@@ -615,7 +711,7 @@ export class Engine {
             item = this.guard.resolveId(current.id, strict ? roundObs : this.guard.observation)
           } catch (e) {
             if (strict) {
-              notes.push(`${e.message} Nothing was executed for this call. Look at the fresh screenshot and use its new observation_id or element token.`)
+              notes.push(`${e.message}${staleSuffix()} Look at the fresh screenshot and use its new observation_id or element token.`)
               aborted = 'stale'
               break
             }
@@ -637,9 +733,14 @@ export class Engine {
           current = { action: 'press', text: 'enter', effect: current.effect || 'send', ...(current.window ? { window: current.window } : {}) }
         }
         // "click <label>" inside a workflow/numbered click carries an item.
-        if (!current.item && current.text && current.action === 'click') {
+        // Only resolve a label when no explicit grid coordinates were supplied;
+        // a coordinate click may also carry descriptive text, and that text
+        // must never override the user's/model's exact x,y target (or abort it
+        // as "missing" when UIA cannot see the label).
+        if (!current.item && current.text && (current.x == null && current.y == null) && ['click', 'double_click', 'right_click'].includes(current.action)) {
           let item = null
           let browserItem = null
+          let browserLookupMissed = false
           // Web pages: DOM-first. If the foreground page has a live CDP lane
           // observed for this exact screenshot, resolve the label to a DOM
           // element and click it through CDP (no OS pointer movement).
@@ -652,8 +753,11 @@ export class Engine {
                 if (!bobs && !strict) bobs = await this.browser.observe(fg, { observationId: null })
                 const screenObsId = this.browserScreenObsId(strict, roundObs)
                 if (this.browserObsMatches(bobs, screenObsId)) {
-                  const hit = this.browser.findRefByText?.(current.text)
+                  browserLookupMissed = true
+                  const browserRole = String(current.browserRole || current.browser_role || '').trim()
+                  const hit = this.browser.findRefByText?.(current.text, { role: browserRole })
                   if (hit) {
+                    browserLookupMissed = false
                     browserItem = hit
                     current = {
                       ...current,
@@ -662,6 +766,7 @@ export class Engine {
                       browserRole: hit.role,
                       item: {
                         name: hit.name, role: hit.role, source: 'cdp',
+                        ...(hit.sensitive === true ? { sensitive: true } : {}),
                         ...(fg?.hwnd != null ? { target: { window: fg.hwnd } } : {}),
                       },
                     }
@@ -670,6 +775,12 @@ export class Engine {
               }
             } catch {}
           }
+          if (!browserItem && browserLookupMissed && (current.browserOnly || current.browser_only)) {
+            // A recorded browser DOM click must not silently fall back to a
+            // same-named UIA/OCR control (e.g. browser chrome) when the live
+            // page is attached but no longer contains the recorded element.
+            throw Error(`Browser element "${String(current.text).slice(0, 60)}" was not found in the current page.`)
+          }
           if (!browserItem) {
             if (strict) {
               // Resolve names only against the bound observation (and its cached
@@ -677,24 +788,38 @@ export class Engine {
               // and defeat the binding.
               item = this.guard.findLabel(current.text, roundObs)
               if (!item) {
-                notes.push(`No control named "${String(current.text).slice(0, 60)}" in the current observation. Nothing was executed; use the fresh screenshot and its new observation_id.`)
+                const earlierRan = lines.length > 0 || mutated
+                const remaining = steps.length - i
+                notes.push(`No control named "${String(current.text).slice(0, 60)}" in the current observation. Stopped before step ${i + 1}; ${remaining} action(s) were skipped.${earlierRan ? ' Earlier steps in this batch already executed — inspect the fresh screenshot and do not repeat them.' : ' Nothing was executed.'} Use the fresh screenshot and its new observation_id.`)
                 aborted = 'missing'
                 break
               }
             } else {
               await this.guard.map({ fresh: true })
-              item = this.guard.findLabel(current.text)
+              // UIA-only lookup first; cached OCR is not trusted until a forced
+              // refresh below succeeds for the current window.
+              item = this.guard.findLabel(current.text, undefined, { allowOcr: false })
               if (!item && typeof this.guard.refreshItems === 'function') {
                 try {
                   await this.guard.refreshItems({ force: true })
-                  item = this.guard.findLabel(current.text)
+                  item = this.guard.findLabel(current.text, undefined, { allowOcr: false })
                 } catch {}
               }
               // No UIA match: fall back to OCR text on screen (canvas/non-UIA apps).
               if (!item && typeof this.guard.refreshOcr === 'function') {
                 try {
-                  await this.guard.refreshOcr({ force: true })
-                  item = this.guard.findLabel(current.text)
+                  const previousOcr = this.guard.ocr
+                  const refreshed = await this.guard.refreshOcr({ force: true })
+                  const freshOcr = refreshed || this.guard.ocr
+                  const obsWindow = this.guard.observation?.window
+                  // Require a positive window match. A missing observation
+                  // window cannot prove a freshly OCR'd window is the same one.
+                  const sameWindow = !!obsWindow && !!freshOcr?.window && String(obsWindow) === String(freshOcr.window)
+                  // A failed forced capture may leave the old OCR cache in place;
+                  // never click coordinates from that stale capture.
+                  if (freshOcr && freshOcr !== previousOcr && sameWindow) {
+                    item = this.guard.findLabel(current.text, { items: [], window: freshOcr.window })
+                  }
                 } catch {}
               }
               if (!item) {
@@ -702,7 +827,7 @@ export class Engine {
                 throw Error(`No control named "${String(current.text).slice(0, 60)}" in the active window. Use pixel x,y or an exact name from the Controls list.`)
               }
             }
-            current = { action: 'click', x: item.x, y: item.y, text: current.text, effect: current.effect || 'none', item, ...(rawToken ? { token: rawToken } : {}), ...(current.window ? { window: current.window } : {}) }
+            current = { ...current, action: current.action, x: item.x, y: item.y, text: current.text, effect: current.effect || 'none', item, ...(rawToken ? { token: rawToken } : {}), ...(current.window ? { window: current.window } : {}) }
           }
         }
         if (current.action === 'click' && justTyped) {
@@ -736,7 +861,7 @@ export class Engine {
           } catch (e) {
             if (e?.code === 'STALE_OBSERVATION') {
               const remaining = steps.length - i
-              notes.push(`${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped. Use the fresh screenshot.`)
+              notes.push(`${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped.${staleSuffix()} Use the fresh screenshot.`)
               aborted = 'stale'
               break
             }
@@ -746,7 +871,7 @@ export class Engine {
             !(current.action === 'scroll' && current.x == null && current.y == null)
           if (interfaceChanged && pointerAction) {
             const remaining = steps.length - i
-            notes.push(`StaleObservation: the interface already changed earlier in this batch, so old screenshot coordinates/tokens cannot be reused for another pointer action. Stopped before step ${i + 1}; ${remaining} action(s) were skipped. Use the fresh screenshot.`)
+            notes.push(`StaleObservation: the interface already changed earlier in this batch, so old screenshot coordinates/tokens cannot be reused for another pointer action. Stopped before step ${i + 1}; ${remaining} action(s) were skipped.${staleSuffix()} Use the fresh screenshot.`)
             aborted = 'stale'
             break
           }
@@ -762,7 +887,7 @@ export class Engine {
           } catch (e) {
             if (e?.code === 'WINDOW_TARGET_STALE') {
               const remaining = steps.length - i
-              notes.push(`${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped.`)
+              notes.push(`${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped.${staleSuffix()}`)
               aborted = 'stale'
               break
             }
@@ -801,7 +926,7 @@ export class Engine {
           } catch (e) {
             if (e?.code === 'WINDOW_TARGET_STALE') {
               const remaining = steps.length - i
-              notes.push(`${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped.`)
+              notes.push(`${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped.${staleSuffix()}`)
               aborted = 'stale'
               break
             }
@@ -823,13 +948,13 @@ export class Engine {
           // returns a fresh screenshot instead of crashing the session.
           if (e?.code === 'WINDOW_TARGET_STALE' || /^WindowTarget(?:Lost|Changed):/.test(String(e?.message || ''))) {
             const remaining = steps.length - i
-            notes.push(`${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped.`)
+            notes.push(`${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped.${staleSuffix()}`)
             aborted = 'stale'
             break
           }
           if (e?.code === 'STALE_OBSERVATION' || /^StaleObservation/.test(String(e?.message || ''))) {
             const remaining = steps.length - i
-            notes.push(`${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped. Use the fresh screenshot and its new Observation ID / Browser DOM list.`)
+            notes.push(`${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped.${staleSuffix()} Use the fresh screenshot and its new Observation ID / Browser DOM list.`)
             aborted = 'stale'
             break
           }
@@ -852,11 +977,11 @@ export class Engine {
         // UI may have changed: never reuse the cached control list after these.
         // Typing into a field does not change the control tree, so keep the UIA
         // cache across type (refreshItems still expires it after TREE_TTL).
-        if (['click', 'double_click', 'right_click', 'press', 'open', 'scroll', 'setValue'].includes(current.action)) {
+        if (['click', 'double_click', 'right_click', 'drag', 'press', 'open', 'scroll', 'setValue'].includes(current.action)) {
           this.guard.observation = null
         }
-        // Screen text may change after any input (typed text, new page, ...).
-        if (['click', 'double_click', 'right_click', 'press', 'open', 'scroll', 'type', 'setValue'].includes(current.action)) {
+        // Screen text may change after any input (typed text, drag, new page, ...).
+        if (['click', 'double_click', 'right_click', 'drag', 'press', 'open', 'scroll', 'type', 'setValue'].includes(current.action)) {
           this.guard.ocr = null
         }
         if (result) lines.push(result)
@@ -1016,7 +1141,7 @@ export class Engine {
         try { prev = await driver.foreground() } catch {}
         await driver.openProgram(step.text)
         if (typeof driver.waitForForegroundChange === 'function') {
-          await driver.waitForForegroundChange(prev, 5000)
+          await driver.waitForForegroundChange(prev, 5000, check)
           await delay(250)
         } else {
           await delay(220)
@@ -1058,10 +1183,23 @@ export class Engine {
             }
           }
           if (item?.invoke && item.iid) {
-            const ok = await driver.invoke(item.iid, {
-              borrow: this.mode === 'borrow',
-              targetHwnd: item.target?.window || target,
-            })
+            let ok = false
+            try {
+              ok = await driver.invoke(item.iid, {
+                borrow: this.mode === 'borrow',
+                targetHwnd: item.target?.window || target,
+              })
+            } catch (e) {
+              // A stale handle / removed pattern definitely performed no action,
+              // so fall back to the normal mouse click as documented. Do NOT
+              // fall back after ambiguous failures (RPC timeout / driver closed):
+              // UIA Invoke may already have fired and a second click could
+              // duplicate a send/payment.
+              const definiteNoop = /that control handle is stale|no InvokePattern|no longer exists|not available|element.*gone/i
+                .test(String(e?.message || ''))
+              if (!definiteNoop) throw e
+              ok = false
+            }
             if (ok === true || ok === null) {
               await this.guard.ownInput()
               const name = String(item.name).slice(0, 40)
@@ -1088,6 +1226,8 @@ export class Engine {
             this.guard.noteLastInput({
               kind: 'click', name: tap.name || step.text || 'input', role: tap.role || 'input',
               x: step.x, y: step.y, window: tap.target?.window || target,
+              automationId: tap.automationId || tap.automation_id || '',
+              sensitive: tap.sensitive === true, isPassword: tap.isPassword === true,
             })
           }
         }
@@ -1120,13 +1260,19 @@ export class Engine {
         return 'Right-clicked'
       }
       case 'drag': {
-        const from = this.toPx(step)
-        const to = this.guard.toPx(step.w ?? 0, step.h ?? 0)
+        const nx = Number(step.x), ny = Number(step.y), nw = Number(step.w), nh = Number(step.h)
+        if (![nx, ny, nw, nh].every(Number.isFinite)) throw Error('drag requires numeric x, y, w, h')
+        const clamp = (v) => Math.max(0, Math.min(1000, v))
+        const from = this.guard.toPx(clamp(nx), clamp(ny))
+        const to = this.guard.toPx(clamp(nw), clamp(nh))
         await this.withBorrow(target, () => driver.drag(from, to))
         await this.guard.ownInput()
         return 'Dragged'
       }
       case 'scroll': {
+        const rawDy = Number(step.dy)
+        const dy = Number.isFinite(rawDy) ? Math.max(-20000, Math.min(20000, Math.trunc(rawDy))) : 0
+        if (!dy) return 'Scrolled 0'
         // Web pages: wheel the DOM page directly through CDP (no OS pointer).
         // An explicit grid point (x/y) asks to scroll under that element/sidebar,
         // which CDP's viewport-center wheel cannot honour — use the native lane.
@@ -1134,22 +1280,30 @@ export class Engine {
           try {
             const att = await this.browserAttached()
             if (att) {
-              await this.browser.scrollBy(step.dy)
-              return 'Browser DOM scrolled ' + (step.dy < 0 ? 'up ' : 'down ') + Math.abs(step.dy)
+              await this.browser.scrollBy(dy)
+              return 'Browser DOM scrolled ' + (dy < 0 ? 'up ' : 'down ') + Math.abs(dy)
             }
-          } catch {}
+          } catch (e) {
+            // Never re-send the same scroll through the OS wheel after an
+            // ambiguous CDP dispatch: the page may already have scrolled.
+            if (e?.ambiguousInput) throw e
+          }
         }
         // Scroll under the requested grid point (not wherever the pointer was
         // left). Otherwise the wheel can land on the sidebar / history list and
         // scroll past conversations instead of the current page.
-        const at = step.x != null && step.y != null ? this.toPx(step) : undefined
-        await this.withBorrow(target, () => driver.scroll(step.dy, at))
+        const at = step.x != null && step.y != null
+          ? this.toPx(step)
+          : (this.mode === 'borrow' ? this.toPx({ x: 500, y: 500 }) : undefined)
+        await this.withBorrow(target, () => driver.scroll(dy, at))
         await this.guard.ownInput()
-        return 'Scrolled ' + (step.dy < 0 ? 'up ' : 'down ') + Math.abs(step.dy)
+        return 'Scrolled ' + (dy < 0 ? 'up ' : 'down ') + Math.abs(dy)
       }
       case 'press': {
-        const repeat = step.repeat ?? 1
-        const hold = step.hold ?? 0
+        const repeatNum = Number(step.repeat ?? 1)
+        const repeat = Number.isFinite(repeatNum) ? Math.max(1, Math.min(20, Math.trunc(repeatNum))) : 1
+        const holdNum = Number(step.hold ?? 0)
+        const hold = Number.isFinite(holdNum) ? Math.max(0, holdNum) : 0
         // Page-level shortcuts go straight to the browser DOM session. Browser
         // chrome keys (ctrl+l, ctrl+t, alt+left, f5, win+…) stay on the OS lane.
         if (this.browser && this.browser.enabled !== false && !(hold > 0) && typeof this.browser.supportsShortcut === 'function' && this.browser.supportsShortcut(step.text)) {
@@ -1158,7 +1312,14 @@ export class Engine {
             if (att && await this.browser.pressShortcut(step.text, { repeat })) {
               return 'Pressed ' + step.text + (repeat > 1 ? ' ×' + repeat : '') + ' (browser page)'
             }
-          } catch {}
+          } catch (e) {
+            // Never fall back to the OS keyboard after a sensitive-field refusal,
+            // a failed DOM safety probe, or an ambiguous CDP dispatch (the key
+            // may already have reached the page): the native lane would deliver
+            // the same character/shortcut a second time.
+            if (e?.code === 'SENSITIVE_FIELD_REFUSED' || e?.ambiguousInput ||
+                /^(?:Refused|SensitiveFieldRefused|StaleObservation)/.test(String(e?.message || ''))) throw e
+          }
         }
         await this.withBorrow(target, () => driver.press(step.text, { repeat, hold }))
         await this.guard.ownInput()
@@ -1166,19 +1327,44 @@ export class Engine {
       }
       case 'type': {
         const bref = step.browserRef || step.browser_ref || null
+        const btext = step.browserText || step.browser_text || null
+        const text = step.text == null ? '' : String(step.text)
+        if (!bref && btext) {
+          // Workflow replay targets a recorded DOM field by its label instead
+          // of a one-off ref: resolve it freshly in the current page and type
+          // through CDP (select-all + insertText) like the original ref did.
+          // Fail closed when the field/page is gone: falling back to whatever
+          // has focus could type into the wrong field (or an OS password box).
+          if (!this.browser || this.browser.enabled === false) {
+            throw Error(`Browser field "${String(btext).slice(0, 60)}" is unavailable: the Browser CDP lane is disabled.`)
+          }
+          const fg = await driver.foreground()
+          const att = await this.browserAttached(fg)
+          if (!att) throw Error('StaleObservation: the foreground browser page is no longer attached over CDP.')
+          if (typeof this.browser.ensureObserved === 'function') await this.browser.ensureObserved(fg)
+          const hit = this.browser.findRefByText?.(btext, { role: step.browserRole || '', editableOnly: true })
+          if (!hit?.ref) {
+            throw Error(`Browser field "${String(btext).slice(0, 60)}" was not found in the current page.`)
+          }
+          await this.browser.typeRef(hit.ref, text)
+          this.guard.noteLastInput({ kind: 'type', name: hit.name || btext, role: hit.role || 'browser', window: target })
+          return `Typed ${text.length} characters into browser field "${hit.name || btext}"`
+        }
         if (bref && this.browser) {
           const att = await this.browserAttached()
           if (!att) throw Error('StaleObservation: the foreground browser page is no longer attached over CDP.')
-          await this.browser.typeRef(bref, step.text, { screenObsId: ctx.observationId || null })
+          await this.browser.typeRef(bref, text, { screenObsId: ctx.observationId || null })
           this.guard.noteLastInput({ kind: 'type', name: step.browserName || 'browser field', role: 'browser', window: target })
-          return `Typed ${step.text.length} characters into browser field`
+          return `Typed ${text.length} characters into browser field`
         }
+        let usedBrowserLane = false
         if (this.browser && this.browser.enabled !== false) {
           let att = null
           try { att = await this.browserAttached() } catch {}
           if (att) {
+            usedBrowserLane = true
             try {
-              const typed = await this.browser.typeActive?.(step.text)
+              const typed = await this.browser.typeActive?.(text)
               if (typed) {
                 let bf = null
                 try { bf = await this.browser.activeFocus?.() } catch {}
@@ -1187,28 +1373,60 @@ export class Engine {
                   name: bf?.label || 'browser active input',
                   role: bf?.role || bf?.tag || 'dom',
                   window: target,
+                  automationId: bf?.id || bf?.automationId || '',
+                  sensitive: bf?.sensitive === true,
+                  isPassword: bf?.isPassword === true || String(bf?.type || bf?.inputType || '').toLowerCase() === 'password',
                 })
-                return `Typed ${step.text.length} characters (browser page)`
+                return `Typed ${text.length} characters (browser page)`
               }
             } catch (e) {
-              if (/^(?:Refused|StaleObservation|SensitiveFieldRefused)/.test(String(e?.message || ''))) throw e
+              if (/^(?:Refused|StaleObservation|SensitiveFieldRefused)/.test(String(e?.message || '')) || e?.ambiguousInput) throw e
             }
           }
         }
-        let field = this.guard.focusBefore?.field
-        if (!field && typeof driver.focus === 'function') {
-          try { field = (await driver.focus())?.field } catch {}
+        // Besides "typeActive returned false", never rely on guard.focusBefore
+        // after a browser-lane attempt: browser-targeted input cleared it, and
+        // an OS fallback must probe the current focus (and catch password fields)
+        // instead of using a field cached from an earlier action.
+        let field = usedBrowserLane ? null : this.guard.focusBefore?.field
+        const canProbeFocus = typeof driver.focus === 'function'
+        // A prior successful focus probe with no focused field is a valid
+        // result; a missing driver.focus API is a legacy host. Only when the
+        // probe API exists and every attempt failed must we fail closed.
+        let focusProbeOk = !usedBrowserLane && this.guard.focusBefore != null
+        if (!field && canProbeFocus && !focusProbeOk) {
+          try {
+            const probed = await driver.focus()
+            if (probed) {
+              focusProbeOk = true
+              field = probed.field
+            }
+          } catch {}
         }
-        if (field?.sensitive) {
+        if (canProbeFocus && !field && !focusProbeOk) {
+          const err = Error('SensitiveFieldRefused: Could not verify the focused field before typing. Nothing was typed; take a fresh screenshot and retry.')
+          err.code = 'SENSITIVE_FIELD_REFUSED'
+          throw err
+        }
+        const safeFocus = field ? this.guard.sanitizeFocus?.({ field })?.field || field : field
+        if (safeFocus?.sensitive || safeFocus?.isPassword) {
           const err = Error('SensitiveFieldRefused: Refusing to type into a password or sensitive field. Ask the user to enter it.')
           err.code = 'SENSITIVE_FIELD_REFUSED'
           throw err
         }
-        const text = step.text
         await this.withBorrow(target, async () => {
-          for (let i = 0; i < text.length; i += 40) {
+          for (let i = 0; i < text.length;) {
             check()
-            await driver.type(text.slice(i, i + 40))
+            let end = Math.min(i + 40, text.length)
+            // Never cut a UTF-16 surrogate pair (emoji / rare CJK) between two
+            // driver.type calls: a lone half becomes a replacement character.
+            if (end < text.length) {
+              const code = text.charCodeAt(end - 1)
+              if (code >= 0xd800 && code <= 0xdbff) end -= 1
+            }
+            if (end <= i) end = Math.min(i + 2, text.length)
+            await driver.type(text.slice(i, end))
+            i = end
             await this.guard.ownInput()
             await this.guard.stays()
           }
@@ -1226,6 +1444,9 @@ export class Engine {
           this.guard.noteLastInput({
             kind: 'type', name: liName, role: field?.role || 'input',
             x: lx, y: ly, window: this.guard.focusBefore?.hwnd || target,
+            automationId: field?.automationId || field?.automation_id || '',
+            sensitive: safeFocus?.sensitive === true || field?.sensitive === true,
+            isPassword: safeFocus?.isPassword === true || field?.isPassword === true,
           })
         }
         return 'Typed ' + text.length + ' characters'
@@ -1239,7 +1460,7 @@ export class Engine {
           : null)
         if (!item) throw Error('setValue needs a numbered control id of an editable field from the latest screenshot.')
         const name = String(item.name || 'control').slice(0, 40)
-        if (item.sensitive) {
+        if (item.sensitive || item.isPassword || isSensitiveControl(item)) {
           const err = Error(`SensitiveFieldRefused: Refusing to set the password or sensitive field "${name}". Ask the user to enter it.`)
           err.code = 'SENSITIVE_FIELD_REFUSED'
           throw err
@@ -1247,7 +1468,8 @@ export class Engine {
         if (!item.settable || !item.iid || typeof driver.setValue !== 'function') {
           throw Error(`Control "${name}" does not support background setValue. Click its id or coordinates and use type instead.`)
         }
-        const ok = await driver.setValue(item.iid, step.text, {
+        const value = step.text == null ? '' : String(step.text)
+        const ok = await driver.setValue(item.iid, value, {
           borrow: this.mode === 'borrow',
           targetHwnd: item.target?.window || target,
         })
@@ -1257,13 +1479,16 @@ export class Engine {
         this.guard.noteLastInput({
           kind: 'setValue', name: item.name || 'control', role: item.role || 'edit',
           x: item.x, y: item.y, window: item.target?.window || target,
+          automationId: item.automationId || item.automation_id || '',
+          sensitive: item.sensitive === true, isPassword: item.isPassword === true,
         })
         return `Set value of "${name}" (background ValuePattern)`
       }
       case 'copy_region': {
         const frame = await this.guard.freshFrame()
         const a = this.toPx(step)
-        const b = this.guard.toPx((step.x ?? 0) + (step.w ?? 0), (step.y ?? 0) + (step.h ?? 0))
+        const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0)
+        const b = this.guard.toPx(num(step.x) + num(step.w), num(step.y) + num(step.h))
         const rect = {
           x: a.x - frame.left, y: a.y - frame.top,
           w: Math.max(1, b.x - a.x), h: Math.max(1, b.y - a.y),
@@ -1285,7 +1510,10 @@ export class Engine {
         const dir = this.videosDir()
         if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
         const out = join(dir, `Opensky-${Date.now()}.gif`)
-        const info = await driver.record({ seconds: step.seconds ?? 3, out })
+        const rawRecSecs = step.seconds ?? 3
+        const recSecsNum = typeof rawRecSecs === 'number' ? rawRecSecs : (typeof rawRecSecs === 'string' && rawRecSecs.trim() !== '' ? Number(rawRecSecs) : NaN)
+        const recSecs = Number.isFinite(recSecsNum) ? Math.max(0.5, Math.min(60, recSecsNum)) : 3
+        const info = await driver.record({ seconds: recSecs, out })
         return 'Saved ' + basename(out) + (info?.info ? ` (${info.info})` : '')
       }
       case 'ocr': {
@@ -1354,6 +1582,18 @@ export class Engine {
     const numbered = /^(?:click|点击|點擊)\s*(\d{1,2})[。.!！]?$/i.exec(input)
     if (numbered) {
       const step = this.guard.numberStep(Number(numbered[1]))
+      // Number coordinates belong to the window that was active during
+      // "show numbers". If the person switched windows (or the old window moved /
+      // retitled) during the 20 s number TTL, fail closed instead of clicking
+      // stale coordinates in whatever app is now in front.
+      if (this.guard.observation && typeof this.guard.verifyObservation === 'function') {
+        try {
+          await this.guard.verifyObservation(this.guard.observation, { check })
+        } catch (e) {
+          this.guard.numbers = null
+          throw Error(`The screen changed. Say "show numbers" again. (${e?.message || 'window mismatch'})`)
+        }
+      }
       validate([step])
       const out = await this.runSteps([step], { check })
       return { matched: true, ...out }
@@ -1366,6 +1606,10 @@ export class Engine {
         signal: this.signal,
         check,
         runStep: async (step, opts = {}) => {
+          // Rich replay bypasses live JSON validation; validate every stored
+          // step (text/coord/chord bounds) before it reaches the engine. The
+          // item is resolved internally by replay, not supplied by the model.
+          validate([step], { allowInternalItem: true })
           const out = await this.runSteps([step], { check, skipReview: false, ...opts })
           return out
         },

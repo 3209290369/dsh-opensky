@@ -50,7 +50,7 @@ const patterns = Object.entries(latin).map(([kind, words]) => [
   new RegExp('(?<![\\p{L}\\p{N}])(?:' + words.join('|') + ')(?![\\p{L}\\p{N}])', 'iu'),
 ])
 // These look expensive but only open a page or sort a list.
-const harmless = /^(?:orders|order (?:by|history)|posts$|bookings$|payments?$|shared|move (?:up|down))/i
+const harmless = /^(?:orders|order (?:by|history)|posts|bookings|payments?|shared|move (?:up|down))$/i
 export function named(name) {
   if (!name || harmless.test(name)) return null
   for (const [kind, pattern] of patterns) if (pattern.test(name) || unspaced[kind]?.test(name)) return kind
@@ -61,7 +61,7 @@ export function named(name) {
 const terminals =
   /terminal|iterm|warp|ghostty|kitty|alacritty|wezterm|hyper|tabby|rio\b|^(?:cmd|powershell|pwsh|conhost|wsl|bash|putty|mintty|openconsole)(?:\.exe)?$|vscode|^code(?: - insiders)?(?:\.exe)?$|cursor|todesktop|windsurf|vscodium|zed|jetbrains|idea64|pycharm|webstorm/i
 const messengers =
-  /mobilesms|whatsapp|telegram|signal|slack|discord|teams|messenger|wechat|xinwechat|line\b|kakao|viber|skype|zoom|lark|feishu|dingtalk/i
+  /mobilesms|whatsapp|telegram|signal|slack|discord|teams|messenger|wechat|weixin|xinwechat|wxwork|wecom|doubao|line\b|kakao|viber|skype|zoom|lark|feishu|dingtalk/i
 const mail = /apple\.mail|outlook|thunderbird|spark|airmail|olk(?:\.exe)?$/i
 const files = /apple\.finder|^explorer(?:\.exe)?$/i
 
@@ -104,9 +104,10 @@ export function cost(step, { item, app, platform = process.platform } = {}) {
   if (declared.includes(step.effect)) found.push(step.effect)
   if (action === 'click' || action === 'double_click' || action === 'right_click' || action === 'drag') {
     const kind = named(item?.name)
-    if (kind) found.push(kind)
     // Nothing on this computer or in the request says what this click does.
-    else if (!item) found.push('unknown')
+    // Unnamed controls are just as unknown as a raw coordinate click.
+    if (kind) found.push(kind)
+    else if (!item || !String(item.name ?? '').trim()) found.push('unknown')
   }
   if (action === 'press') found.push(key(step, app, platform))
   if (action === 'type' && /[\r\n]/.test(step.text)) found.push(submits(step, app))

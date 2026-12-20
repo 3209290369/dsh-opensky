@@ -196,7 +196,44 @@ export async function resolveLiveRoute({ sessionProvider, sessionModel, cfg, env
   return { provider: sessionProvider, model: sessionModel, source: 'session' }
 }
 
-function stepLabel(step) {
+// Routes that may be raced against the primary stream when it stalls. A
+// session-routed run must never switch to a different model: hedging is then
+// limited to hedgedStream's own fresh retry of the same primary route.
+// Pick an optional direct transport without ever changing the already resolved
+// live route. When direct transport is disabled/unavailable, the chosen route
+// (session / fixed / env / fallback) is still streamed through DSH's own
+// llm.stream; silently switching a fixed/env override back to the session
+// model would ignore the user's configured route.
+export async function resolveLiveTransport({ provider, model, routeSource, transportPref, makeClient }) {
+  const pref = String(transportPref ?? '').trim().toLowerCase()
+  let client = null
+  if (pref !== 'dsh') {
+    try { client = await makeClient(provider, model) } catch {}
+  }
+  return {
+    provider, model, routeSource, client,
+    transport: client ? 'direct' : 'dsh',
+  }
+}
+
+export function resolveHedgeRoutes({ cfg, routeSource, primaryProvider, primaryModel }) {
+  if (routeSource === 'session') return []
+  const live = cfg?.live && typeof cfg.live === 'object' ? cfg.live : null
+  if (!live) return []
+  const out = []
+  for (const raw of [live.hedge, live.fallback]) {
+    if (!raw || typeof raw !== 'object') continue
+    const provider = String(raw.provider ?? '').trim()
+    const model = String(raw.model ?? '').trim()
+    if (!provider || !model) continue
+    if (provider === primaryProvider && model === primaryModel) continue
+    if (out.some((x) => x.provider === provider && x.model === model)) continue
+    out.push({ provider, model })
+  }
+  return out
+}
+
+export function stepLabel(step) {
   const target = step.text ? `「${String(step.text).slice(0, 40)}」` : ''
   const where = step.x != null && step.y != null ? ` @ (${step.x}, ${step.y})` : ''
   switch (step.action) {
@@ -207,6 +244,9 @@ function stepLabel(step) {
     case 'scroll': return `滚动 ${step.dy}`
     case 'press': return `按键 ${target}`
     case 'type': return `输入 ${String(step.text || '').length} 个字符`
+    // setValue text is user data and may be tried on a password/secret field
+    // before the engine refuses it; never echo it into approval panels / logs.
+    case 'setValue': return `填入 ${String(step.text || '').length} 个字符${where}`
     case 'open': return `打开 ${target}`
     case 'copy_region': return `复制屏幕区域`
     case 'zoom': return `放大查看区域${where}`
@@ -243,25 +283,26 @@ async function liveReasoningEffort(ctx, exec, provider, model, routedEffort) {
   return order[0] ?? efforts[0] ?? routedEffort
 }
 
-async function modelSupportsImage(ctx, exec) {
+function getAttachmentStore(ctx) {
   const attachments = ctx.get?.('attachments')
   if (!attachments) throw Error('no attachment store is mounted')
-  let routed
-  try {
-    routed = exec.agent?.session?.requestHeader?.()?.config
-  } catch {}
-  const provider = routed?.provider ?? exec.agent?.options?.provider
-  const model = routed?.model ?? exec.agent?.options?.model
+  return attachments
+}
+
+// Verify the route that live actually uses (which may differ from the session
+// route via fixed/auto fallback) can accept screenshots.
+async function assertImageModel(ctx, exec, provider, model) {
   const llm = ctx.get?.('llm')
-  if (provider === undefined || model === undefined || !llm) throw Error('the current model route could not be resolved')
+  if (!llm) throw Error('the current model route could not be resolved')
   let info
   try {
     info = await llm.resolveModelInfo(provider, model, exec.signal)
   } catch {
     throw Error('the current model route could not be verified')
   }
-  if (!info?.inputModalities?.includes('image')) throw Error(`model "${model}" does not declare image input`)
-  return attachments
+  if (!info?.inputModalities?.includes('image')) {
+    throw Error(`model "${model}" does not declare image input`)
+  }
 }
 
 export function apply(ctx) {
@@ -269,6 +310,8 @@ export function apply(ctx) {
   let driver = null
   let bounds = null
   let starting = null
+  let disposed = false
+  let driverGeneration = 0
   // Session-scoped per-app shortcut cards. Cleared 5 min after the last live
   // run stops and on DSH exit; stale files from dead pids are discarded.
   let shortcutCache = null
@@ -277,6 +320,9 @@ export function apply(ctx) {
   function getShortcutCache() {
     const dir = readConfig().dataDir
     if (!shortcutCache || shortcutCacheDir !== dir) {
+      // Dispose the previous cache so its exit listener and pending clear timer
+      // do not outlive the dataDir change (and the old cache file is removed).
+      try { shortcutCache?.dispose?.() } catch {}
       shortcutCache = new AppShortcutCache({ dataDir: dir })
       shortcutCacheDir = dir
     }
@@ -300,7 +346,13 @@ export function apply(ctx) {
       bounds = null
     }
     if (driver && bounds) return { driver, bounds }
+    if (driver && !bounds) {
+      // Never overwrite a live helper with a second one when bounds is missing.
+      try { driver.stop() } catch {}
+      driver = null
+    }
     if (!starting) {
+      const gen = driverGeneration
       starting = (async () => {
         const fresh = new WindowsDriver({ dataDir: readConfig().dataDir, slow: readConfig().slow })
         try {
@@ -308,7 +360,13 @@ export function apply(ctx) {
           const b = await fresh.bounds()
           // Publish only after both start and bounds() succeeded; a failed
           // startup must not leak a helper process or leave a half-initialized
-          // driver behind for the next call.
+          // driver behind for the next call. If the plugin was disposed or the
+          // driver was reset while startup was in flight, stop the fresh helper
+          // instead of publishing a zombie process.
+          if (disposed || gen !== driverGeneration) {
+            try { fresh.stop() } catch {}
+            throw Error('dsh-opensky disposed')
+          }
           driver = fresh
           bounds = b
           return { driver, bounds }
@@ -338,7 +396,7 @@ export function apply(ctx) {
             title: '允许这次桌面操作吗？',
             summary: stepLabel(step),
             details: [
-              `动作：${step.action}${step.text ? ' — ' + String(step.text).slice(0, 80) : ''}${step.x != null ? `  @ (${step.x}, ${step.y})` : ''}`,
+              `动作：${step.action}${step.text && step.action !== 'type' && step.action !== 'setValue' ? ' — ' + String(step.text).slice(0, 80) : ''}${step.action === 'type' || step.action === 'setValue' ? ` — ${String(step.text || '').length} 个字符` : ''}${step.x != null ? `  @ (${step.x}, ${step.y})` : ''}`,
               `控件：${control}`,
               `窗口：${app?.title || '(未知)'} — ${app?.process || ''}`,
               `风险类别：${kind || 'action'}`,
@@ -409,16 +467,27 @@ export function apply(ctx) {
         security: config.security,
       })
       guard.dataDir = config.dataDir
-      const engine = new Engine({ driver: drv, guard, signal: exec.signal, platform: process.platform, dataDir: config.dataDir, mode: config.mode })
-      const out = await withDesktopLock(async () => {
-        try {
-          return await engine.exclusive(() => engine.runCommand(args.command, { language: args.language || 'auto' }))
-        } finally {
-          if (config.mode === 'borrow' && typeof drv.borrowRelease === 'function') {
-            try { await drv.borrowRelease() } catch {}
-          }
-        }
+      const browserLane = new BrowserCDP({
+        endpoint: config.browser.cdpUrl,
+        maxElements: config.browser.maxElements,
+        disabled: !config.browser.enabled,
+        log: (entry) => appendDiag(join(config.dataDir, 'live.log'), entry),
       })
+      const engine = new Engine({ driver: drv, guard, signal: exec.signal, platform: process.platform, dataDir: config.dataDir, mode: config.mode, browser: browserLane })
+      let out
+      try {
+        out = await withDesktopLock(async () => {
+          try {
+            return await engine.exclusive(() => engine.runCommand(args.command, { language: args.language || 'auto' }))
+          } finally {
+            if (config.mode === 'borrow' && typeof drv.borrowRelease === 'function') {
+              try { await drv.borrowRelease() } catch {}
+            }
+          }
+        })
+      } finally {
+        try { browserLane.close() } catch {}
+      }
       if (!out.matched) {
         return { matched: false, result: 'Not a built-in command.', notes: [], marks: [] }
       }
@@ -523,7 +592,7 @@ export function apply(ctx) {
       if (!goal) throw Error('goal is required')
       const config = readConfig()
       if (config.modeError) throw Error(config.modeError)
-      const attachments = await modelSupportsImage(ctx, exec)
+      const attachments = getAttachmentStore(ctx)
       const llm = ctx.get?.('llm')
       if (!llm || typeof llm.stream !== 'function') throw Error('the llm service is unavailable for live mode')
       let routed
@@ -572,18 +641,15 @@ export function apply(ctx) {
       // first direct attempt fails before emitting anything.
       // DSH_OPENSKY_TRANSPORT=dsh forces the old path.
       let client = null
-      const transportPref = String(process.env.DSH_OPENSKY_TRANSPORT || '').trim().toLowerCase()
-      if (transportPref !== 'dsh') {
-        try { client = await createFastClient({ ctx, provider: liveProvider, model: liveModel, reasoningEffort: effort }) } catch {}
-        if (!client && routeSource !== 'session') {
-          // override route has no direct transport → use the session route instead
-          liveProvider = provider
-          liveModel = model
-          routeSource = 'session'
-          effort = await liveReasoningEffort(ctx, exec, provider, model, routed?.reasoningEffort)
-          try { client = await createFastClient({ ctx, provider, model, reasoningEffort: effort }) } catch {}
-        }
+      const transportPref = process.env.DSH_OPENSKY_TRANSPORT
+      {
+        const picked = await resolveLiveTransport({
+          provider: liveProvider, model: liveModel, routeSource, transportPref,
+          makeClient: (p, m) => createFastClient({ ctx, provider: p, model: m, reasoningEffort: effort }),
+        })
+        client = picked.client
       }
+      await assertImageModel(ctx, exec, liveProvider, liveModel)
       let fastStream = null
       let transport = 'dsh'
       // ---- Hedging against gateway first-token stalls ----------------------
@@ -605,13 +671,12 @@ export function apply(ctx) {
         // Establish the keep-alive TLS connection while the first snapshot is taken.
         try { client.preconnect?.().catch?.(() => {}) } catch {}
         const same = (p, m) => p === liveProvider && m === liveModel
-        const cands = []
-        const h = liveCfg?.live?.hedge
-        if (h && typeof h === 'object' && String(h.provider || '').trim() && String(h.model || '').trim())
-          cands.push({ provider: String(h.provider).trim(), model: String(h.model).trim() })
-        const fb = liveCfg?.live?.fallback
-        if (fb && typeof fb === 'object' && String(fb.provider || '').trim() && String(fb.model || '').trim())
-          cands.push({ provider: String(fb.provider).trim(), model: String(fb.model).trim() })
+        const cands = resolveHedgeRoutes({
+          cfg: liveCfg,
+          routeSource,
+          primaryProvider: liveProvider,
+          primaryModel: liveModel,
+        })
         const seen = new Set()
         for (const c of cands) {
           if (same(c.provider, c.model)) continue
@@ -688,7 +753,7 @@ export function apply(ctx) {
         dataDir: config.dataDir,
         shortcutCache: getShortcutCache(),
         fastStream,
-        transport: transport === 'direct' ? `direct:${client.constructor.name === 'ResponsesClient' ? 'responses' : 'completions'}` : 'dsh',
+        transport: transport === 'direct' ? `direct:${client.constructor.name === 'ResponsesClient' ? 'responses' : client.constructor.name === 'GoogleGenerativeAIClient' ? 'google-generative-ai' : 'completions'}` : 'dsh',
         routeSource,
         browser: browserLane,
       })
@@ -742,8 +807,9 @@ export function apply(ctx) {
             if (helperStop?.takeover && config.hud.messageWaitMs > 0) {
               resolution = await hud.waitForResolution(config.hud.messageWaitMs, signal)
               const extra = []
-              if (resolution?.action === 'message' && resolution.text.trim()) {
-                extra.push(`User message during takeover: ${resolution.text.trim().slice(0, 2000)}`)
+              const resolutionText = String(resolution?.text ?? '').trim()
+              if (resolution?.action === 'message' && resolutionText) {
+                extra.push(`User message during takeover: ${resolutionText.slice(0, 2000)}`)
               } else if (resolution?.action === 'resume') {
                 extra.push('User ended takeover and kept control.')
               }
@@ -818,7 +884,7 @@ export function apply(ctx) {
       const projection = projections.get(exec)
       if (!projection) return undefined
       projections.delete(exec)
-      if (result.isError) return undefined
+      if (result?.isError) return undefined
       return projection.content
     },
   })
@@ -826,15 +892,18 @@ export function apply(ctx) {
   ctx.systemPrompt.section({ name, order: 55, text: instructions })
 
   // Stop the PowerShell helper when the plugin is disposed/reloaded.
-  let disposed = false
   let prewarmTimer = null
   try {
     if (ctx && 'effect' in ctx && typeof ctx.effect === 'function') {
       ctx.effect(() => () => {
         disposed = true
+        driverGeneration++
         if (prewarmTimer) clearTimeout(prewarmTimer)
         try { activeTakeover?.stop() } catch {}
         activeTakeover = null
+        try { shortcutCache?.dispose?.() } catch {}
+        shortcutCache = null
+        shortcutCacheDir = null
         try { driver?.stop() } catch {}
         driver = null
         bounds = null

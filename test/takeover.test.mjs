@@ -179,6 +179,27 @@ test('helper marks itself stopped and cleans IPC files when spawn fails or exits
   assert.equal(existsSync(secondPaths.state), false)
 })
 
+test('helper cleans IPC files when spawn throws or returns no child', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-hud-'))
+  const thrower = new TakeoverHelper({
+    dataDir: dir, platform: 'win32', now: () => 1000,
+    spawnImpl: () => { throw new Error('spawn exploded') },
+  })
+  assert.equal(await thrower.start(), false)
+  assert.equal(thrower.started, false)
+  assert.equal(thrower.child, null)
+  assert.equal(existsSync(thrower.paths.state), false)
+  assert.equal(existsSync(thrower.paths.pid), false)
+
+  const empty = new TakeoverHelper({
+    dataDir: dir, platform: 'win32', now: () => 1000,
+    spawnImpl: () => null,
+  })
+  assert.equal(await empty.start(), false)
+  assert.equal(empty.started, false)
+  assert.equal(existsSync(empty.paths.state), false)
+})
+
 test('takeover.ps1 selftest renders HUD and takeover panel PNGs', { skip: process.platform !== 'win32' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'opensky-hud-selftest-'))
   const res = await takeoverSelftest(dir)

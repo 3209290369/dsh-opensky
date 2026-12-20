@@ -10,6 +10,8 @@ import { readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 
 export const SHORTCUT_CACHE_TTL_MS = 5 * 60 * 1000
+export const MAX_DYNAMIC_SHORTCUTS = 80
+const DYNAMIC_SCAN_RETRY_MS = 60 * 1000
 
 const K = (keys, use) => `${keys}=${use}`
 const card = (label, keys) => ({ label, keys })
@@ -44,7 +46,7 @@ const CHAT = card('chat / IM', [
   K('Ctrl+W', 'close current chat tab/window'),
   K('Ctrl+L / Ctrl+T / F5', 'web chat in a browser: address bar / new tab / reload'),
   K('Up', 'in some IM apps edits your last message'),
-  K('Ctrl+Shift+J / Win+Shift+S', 'screenshot to clipboard (Win+Shift+S)'),
+  K('Win+Shift+S', 'screenshot to clipboard'),
   K('Win+V', 'clipboard history'),
   K('Alt+F4', 'close the chat window'),
 ])
@@ -71,7 +73,7 @@ const BROWSER = card('web browser', [
   K('Ctrl+Plus / Ctrl+Minus / Ctrl+0', 'zoom in / out / reset zoom'),
   K('F11', 'fullscreen toggle'),
   K('Ctrl+Shift+Delete', 'clear browsing data'),
-  K('Ctrl+Shift+I / Ctrl+Shift+C', 'devtools / inspect element'),
+  K('Ctrl+Shift+I / Ctrl+Shift+C / Ctrl+Shift+J', 'devtools / inspect element / console'),
   K('Space / Shift+Space', 'scroll down / up one screen; Home/End top/bottom'),
   K('Tab / Shift+Tab / Enter', 'move through page controls / activate link or button'),
   K('Alt+Home', 'open the home page'),
@@ -293,7 +295,7 @@ const PROFILES = {
 }
 
 function haystack(app) {
-  return `${app?.title || ''} ${app?.process || ''} ${app?.id || ''} ${app?.name || ''}`.toLowerCase()
+  return `${app?.title || ''} ${app?.process || ''} ${app?.exe || ''} ${app?.exePath || ''} ${app?.id || ''} ${app?.name || ''}`.toLowerCase()
 }
 
 // Classify the foreground window into one shortcut profile. Order matters:
@@ -301,15 +303,35 @@ function haystack(app) {
 export function classifyApp(app) {
   const h = haystack(app)
   const has = (re) => re.test(h)
-  if (has(/豆包|doubao|wechat|微信|weixin|qq|tim|telegram|whatsapp|feishu|lark|飞书|dingtalk|钉钉|slack|discord|wecom|企业微信/)) return 'chat'
-  if (has(/powershell|pwsh|cmd\.exe|命令提示符|windows terminal|终端|terminal|bash|wsl|git bash/)) return 'terminal'
-  if (has(/visual studio code|vscode|sublime|cursor|trae|pycharm|webstorm|idea64|notepad\+\+/)) return 'editor'
+  // A real browser executable wins over words in the window/tab title. A
+  // Chrome page titled "微信网页版" or "QQ邮箱" must still use the browser
+  // shortcut card (Ctrl+L/Ctrl+T...), not the chat card (Enter=send).
+  const exeBase = String(app?.exe || app?.exePath || app?.path || '').trim().split(/[\\/]/).pop().toLowerCase()
+  if (/^(?:chrome|msedge|firefox|brave|opera|chromium|iexplore|360se|qqbrowser|sogouexplorer)\.exe$/.test(exeBase)) return 'browser'
+  // Known executables beat words in the window title: editing a Word/Notepad
+  // document or opening a folder whose name contains "豆包/微信/Excel" must not
+  // hijack that app's shortcut card. Title-only matching stays below for
+  // generic wrapper processes that expose no useful exe name.
+  if (/^(?:winword|excel|powerpnt|notepad|explorer)\.exe$/.test(exeBase)) {
+    return exeBase.startsWith('winword') ? 'word'
+      : exeBase.startsWith('excel') ? 'excel'
+        : exeBase.startsWith('powerpnt') ? 'powerpoint'
+          : exeBase.startsWith('notepad') ? 'notepad' : 'explorer'
+  }
+  if (/^(?:powershell|pwsh|cmd|windowsterminal|wt)\.exe$/.test(exeBase)) return 'terminal'
+  if (/^(?:code|code - insiders|cursor|sublime_text|trae|pycharm64|idea64|webstorm64|notepad\+\+)\.exe$/.test(exeBase)) return 'editor'
+  // Word boundaries prevent ordinary titles such as "Time & Language" or
+  // "Excellent Notes" from matching "tim" / "excel" and receiving the wrong
+  // resident shortcut card.
+  if (has(/豆包|doubao|\bwechat\b|微信|weixin|\bqq\b|\btim\b|\btelegram\b|\bwhatsapp\b|\bfeishu\b|飞书|\blark\b|\bdingtalk\b|钉钉|\bslack\b|\bdiscord\b|\bwecom\b|\bwxwork\b|企业微信/)) return 'chat'
+  if (has(/\bpowershell\b|\bpwsh\b|cmd\.exe|命令提示符|windows terminal|windowsterminal|终端|\bterminal\b|\bbash\b|\bwsl\b|git bash/)) return 'terminal'
+  if (has(/\bvisual studio code\b|\bvs code\b|\bvscode\b|\bsublime\b|\bcursor\b|\btrae\b|\bpycharm\b|\bwebstorm\b|idea64|notepad\+\+/)) return 'editor'
   if (has(/chrome|msedge|microsoft edge|\bedge\b|firefox|brave|opera|浏览器|browser/)) return 'browser'
   if (has(/资源管理器|explorer|此电脑|回收站|file explorer|打开|另存为|save as|open file|选择文件/)) return 'explorer'
   if (has(/记事本|notepad|写字板|wordpad/)) return 'notepad'
-  if (has(/excel|工作簿|wps表格|\.xlsx?\b/)) return 'excel'
-  if (has(/powerpoint|\bppt\b|演示文稿|wps演示|\.pptx?\b/)) return 'powerpoint'
-  if (has(/word|wps|文档|\.docx?\b/)) return 'word'
+  if (has(/\bexcel\b|工作簿|wps表格|\.xlsx?\b/)) return 'excel'
+  if (has(/\bpowerpoint\b|powerpnt|\bppt\b|演示文稿|wps演示|\.pptx?\b/)) return 'powerpoint'
+  if (has(/\bwinword\b|\bword\b|microsoft word|\bwps\b|\.docx?\b/)) return 'word'
   if (has(/设置|settings|控制面板|control panel|task manager|任务管理器/)) return 'system'
   return 'generic'
 }
@@ -320,16 +342,96 @@ export function describeShortcutCard(app) {
   const title = String(app?.title || '').trim().split(/\s[-—–]\s/)[0].slice(0, 28)
   const appName = title || String(app?.process || app?.id || '').trim().slice(0, 28) || category
   const text = `${appName} (${category}): ${profile.keys.join('; ')}`
-  const proc = String(app?.process || app?.id || appName || 'unknown').replace(/[^a-z0-9\u4e00-\u9fff]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'unknown'
+  // Key on category + a stable app identity, never the window title. Prefer
+  // the real executable: Electron apps (Doubao/WeChat/Feishu…) and browsers
+  // often share one window class such as Chrome_WidgetWin_1, so keying only
+  // on `process` would leak one app's dynamically scanned shortcuts into the
+  // card of a completely different app.
+  const exeFromPath = String(app?.exePath || app?.path || '').trim().split(/[\\/]/).pop() || ''
+  const identity = String(app?.exe || exeFromPath || app?.id || app?.process || appName || 'unknown')
+  const proc = identity.replace(/[^a-z0-9\u4e00-\u9fff]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'unknown'
   return {
-    // Key on category + window class/process, not the title: switching tabs or
-    // documents must keep hitting the same cached card.
     appKey: `${category}:${proc}`,
     appName,
     category,
     keys: profile.keys,
     text,
   }
+}
+
+const MODIFIERS = ['Ctrl', 'Alt', 'Shift', 'Win', 'Meta']
+const SCANNED_KEY_RE = /^(?:f(?:[1-9]|1[0-9]|2[0-4])|delete|enter|escape|tab|space|backspace|home|end|pageup|pagedown|left|right|up|down|insert|printscreen|capslock|numlock|scrolllock|pause|menu|plus|minus|[a-z0-9,./=\[\]\-;'`\\<>])$/i
+const NAMED_KEYS = {
+  delete: 'Delete', enter: 'Enter', escape: 'Escape', tab: 'Tab', space: 'Space',
+  backspace: 'Backspace', home: 'Home', end: 'End', pageup: 'PageUp', pagedown: 'PageDown',
+  left: 'Left', right: 'Right', up: 'Up', down: 'Down', insert: 'Insert',
+  printscreen: 'PrintScreen', capslock: 'CapsLock', numlock: 'NumLock', scrolllock: 'ScrollLock',
+  pause: 'Pause', menu: 'Menu', plus: 'Plus', minus: 'Minus',
+}
+
+function cleanScannedKeys(raw) {
+  let s = String(raw ?? '')
+    .replace(/\s+/g, ' ')
+    .replace(/\s*\+\s*/g, '+')
+    .replace(/\b(?:control|ctrl)\b/gi, 'Ctrl')
+    .replace(/\bwindows\b/gi, 'Win')
+    .replace(/\bwin\b/gi, 'Win')
+    .replace(/\balt\b/gi, 'Alt')
+    .replace(/\bshift\b/gi, 'Shift')
+    .replace(/\bmeta\b/gi, 'Meta')
+    .trim()
+  // "Ctrl++" is a common accelerator spelling for the plus key.
+  if (s.endsWith('++')) s = `${s.slice(0, -1)}plus`
+  if (!s || s.length > 36) return ''
+  if (/[;\r\n]/.test(s)) return ''
+  const parts = s.split('+')
+  if (parts.some((p) => !p)) return ''
+  if (parts.length === 1) {
+    const only = parts[0]
+    if (/^F(?:[1-9]|1[0-9]|2[0-4])$/i.test(only)) return only.toUpperCase()
+    return ''
+  }
+  const mods = parts.slice(0, -1)
+  const key = parts[parts.length - 1]
+  if (!mods.every((m) => MODIFIERS.includes(m))) return ''
+  if (new Set(mods).size !== mods.length) return ''
+  if (MODIFIERS.includes(key)) return ''
+  if (!SCANNED_KEY_RE.test(key)) return ''
+  const orderedMods = MODIFIERS.filter((m) => mods.includes(m))
+  const finalKey = /^[a-z]$/i.test(key)
+    ? key.toUpperCase()
+    : (/^f(?:[1-9]|1[0-9]|2[0-4])$/i.test(key) ? key.toUpperCase() : (NAMED_KEYS[key.toLowerCase()] ?? key))
+  return [...orderedMods, finalKey].join('+')
+}
+
+function cleanScannedUse(raw) {
+  const s = String(raw ?? '').replace(/\s+/g, ' ').replace(/;/g, ',').trim()
+  return s.length > 72 ? s.slice(0, 72) : s
+}
+
+function keyIdentity(keys) {
+  const parts = String(keys ?? '').toLowerCase().replace(/\s+/g, '').split('+').filter(Boolean)
+    .map((p) => (p === 'control' ? 'ctrl' : p === 'windows' ? 'win' : p))
+  const order = { ctrl: 0, alt: 1, shift: 2, win: 3, meta: 4 }
+  const mods = parts.filter((p) => Object.hasOwn(order, p)).sort((a, b) => order[a] - order[b])
+  const rest = parts.filter((p) => !Object.hasOwn(order, p))
+  return [...mods, ...rest].join('+')
+}
+
+function baseKeyIdentities(keys) {
+  const out = new Set()
+  for (const line of Array.isArray(keys) ? keys : []) {
+    const raw = String(line)
+    // K('Alt+=', use) renders as "Alt+==autosum": the first '=' is part of
+    // the chord, not the keys/description delimiter.
+    const eq = raw.indexOf('==')
+    const left = eq >= 0 ? `${raw.slice(0, eq)}=` : raw.split('=')[0]
+    for (const chord of left.split(' / ')) {
+      const id = keyIdentity(chord)
+      if (id) out.add(id)
+    }
+  }
+  return out
 }
 
 export class AppShortcutCache {
@@ -341,6 +443,10 @@ export class AppShortcutCache {
     this.entries = new Map()
     this.activeRuns = 0
     this.timer = null
+    this.scanning = new Set()
+    this.scanFailures = new Map()
+    this.scanEpoch = 0
+    this.disposed = false
     this.ownerPid = process.pid
     this.load()
     this.onExit = () => this.clear('dsh-exit')
@@ -360,10 +466,35 @@ export class AppShortcutCache {
         this.removeFile()
         return
       }
+      let dropped = false
       for (const e of data.entries) {
-        if (!e?.appKey || !e?.text) continue
-        if (this.now() - (e.lastUsedAt || 0) > this.ttlMs) continue
+        if (!e?.appKey || !e?.text) { dropped = true; continue }
+        if (this.now() - (e.lastUsedAt || 0) > this.ttlMs) { dropped = true; continue }
+        if (!e.baseText) e.baseText = String(e.text).split(' | Live UIA shortcuts: ')[0]
+        if (!Array.isArray(e.dynamic)) e.dynamic = []
+        else {
+          const seen = baseKeyIdentities(e.keys)
+          const cleanDyn = []
+          for (const d of e.dynamic) {
+            const keys = cleanScannedKeys(d?.keys)
+            const use = cleanScannedUse(d?.use)
+            if (!keys || !use) continue
+            const id = keyIdentity(keys)
+            if (!id || seen.has(id)) continue
+            seen.add(id)
+            cleanDyn.push({ keys, use, ...(d?.role ? { role: String(d.role).slice(0, 24) } : {}), source: 'uia' })
+            if (cleanDyn.length >= MAX_DYNAMIC_SHORTCUTS) break
+          }
+          e.dynamic = cleanDyn
+        }
+        e.text = this.composeText(e)
         this.entries.set(e.appKey, e)
+      }
+      // Expired/invalid entries must not linger in the on-disk cache after a
+      // reload: prune them immediately and remove the file when none remain.
+      if (dropped) {
+        if (this.entries.size) this.persist()
+        else this.removeFile()
       }
     } catch {
       this.removeFile()
@@ -371,7 +502,7 @@ export class AppShortcutCache {
   }
 
   persist() {
-    if (!this.file) return
+    if (!this.file || this.disposed) return
     try {
       writeFileSync(this.file, JSON.stringify({ pid: this.ownerPid, version: PROFILES_Version, savedAt: this.now(), entries: [...this.entries.values()] }))
     } catch {}
@@ -382,16 +513,35 @@ export class AppShortcutCache {
     try { rmSync(this.file, { force: true }) } catch {}
   }
 
+  composeText(entry) {
+    const base = entry?.baseText ?? entry?.text ?? ''
+    const dyn = Array.isArray(entry?.dynamic) ? entry.dynamic : []
+    if (!dyn.length) return base
+    return `${base} | Live UIA shortcuts: ${dyn.map((d) => K(d.keys, d.use)).join('; ')}`
+  }
+
   // Build (first time) or reuse (cached for this session) the app's card.
+  // Title changes keep the cached entry and any dynamically scanned shortcuts.
   get(app) {
     const info = describeShortcutCard(app)
+    // A disposed cache (profile reload / DSH exit) is terminal: never
+    // recreate entries or write the cache file from a late live callback.
+    if (this.disposed) return { ...info, baseText: info.text, dynamic: [], dynamicScannedAt: 0, createdAt: 0, lastUsedAt: 0, hits: 0, text: info.text }
     const at = this.now()
     let entry = this.entries.get(info.appKey)
     let created = false
-    if (!entry || entry.category !== info.category || entry.text !== info.text) {
-      entry = { ...info, createdAt: at, lastUsedAt: at, hits: 0 }
+    if (!entry || entry.category !== info.category) {
+      entry = { ...info, baseText: info.text, dynamic: [], dynamicScannedAt: 0, createdAt: at, lastUsedAt: at, hits: 0 }
+      entry.text = this.composeText(entry)
       this.entries.set(info.appKey, entry)
       created = true
+    } else if (entry.baseText !== info.text || entry.appName !== info.appName) {
+      // Title changes (browser tabs, document names) refresh the in-memory label
+      // but must not rewrite the cache file on every live round.
+      entry.appName = info.appName
+      entry.keys = info.keys
+      entry.baseText = info.text
+      entry.text = this.composeText(entry)
     }
     entry.lastUsedAt = at
     entry.hits = (entry.hits || 0) + 1
@@ -399,12 +549,82 @@ export class AppShortcutCache {
     return entry
   }
 
+  // True until a scan attempt has produced a result for this cached app entry.
+  needsDynamicScan(app) {
+    if (this.disposed) return false
+    const info = describeShortcutCard(app)
+    const entry = this.entries.get(info.appKey)
+    return !entry || !entry.dynamicScannedAt
+  }
+
+  // Reserve the one in-flight scan for an app. Returns null when already
+  // scanned, already scanning, backing off, or the cache is disposed.
+  beginDynamicScan(app) {
+    if (this.disposed) return null
+    const info = describeShortcutCard(app)
+    if (this.scanning.has(info.appKey)) return null
+    const entry = this.entries.get(info.appKey)
+    if (entry?.dynamicScannedAt) return null
+    const failedAt = this.scanFailures.get(info.appKey) || 0
+    if (failedAt && this.now() - failedAt < DYNAMIC_SCAN_RETRY_MS) return null
+    this.scanning.add(info.appKey)
+    return { key: info.appKey, app, epoch: this.scanEpoch }
+  }
+
+  endDynamicScan(key, { failed = true, epoch = null } = {}) {
+    if (epoch != null && epoch !== this.scanEpoch) return
+    this.scanning.delete(key)
+    if (failed) this.scanFailures.set(key, this.now())
+  }
+
+  // Merge bounded UIA scan results into the app card: static profile first,
+  // then scanned accelerators de-duplicated by normalized chord. Scanned data
+  // is persisted in the same temporary cache and cleared with it. A late scan
+  // that finishes after clear()/dispose() (or a newer scan reservation) is
+  // dropped instead of resurrecting an expired entry or unlocking the new scan.
+  mergeDynamic(app, shortcuts = [], scan = null) {
+    if (this.disposed) return null
+    const info = describeShortcutCard(app)
+    if (scan?.epoch != null && scan.epoch !== this.scanEpoch) return null
+    if (!this.scanning.has(info.appKey)) return null
+    const entry = this.get(app)
+    const at = this.now()
+    const seen = baseKeyIdentities(entry.keys)
+    const merged = []
+    for (const existing of Array.isArray(entry.dynamic) ? entry.dynamic : []) {
+      const id = keyIdentity(existing?.keys)
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      merged.push(existing)
+    }
+    for (const s of Array.isArray(shortcuts) ? shortcuts : []) {
+      if (merged.length >= MAX_DYNAMIC_SHORTCUTS) break
+      const keys = cleanScannedKeys(s?.keys)
+      const use = cleanScannedUse(s?.use)
+      if (!keys || !use) continue
+      const id = keyIdentity(keys)
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      merged.push({ keys, use, ...(s?.role ? { role: String(s.role).slice(0, 24) } : {}), source: 'uia' })
+    }
+    entry.dynamic = merged
+    entry.dynamicScannedAt = at
+    entry.text = this.composeText(entry)
+    entry.lastUsedAt = at
+    this.scanning.delete(info.appKey)
+    this.scanFailures.delete(info.appKey)
+    this.persist()
+    return entry
+  }
+
   runStarted() {
+    if (this.disposed) return
     this.activeRuns++
     if (this.timer) { clearTimeout(this.timer); this.timer = null }
   }
 
   runEnded() {
+    if (this.disposed) return
     this.activeRuns = Math.max(0, this.activeRuns - 1)
     if (this.activeRuns > 0) return
     if (this.timer) clearTimeout(this.timer)
@@ -413,18 +633,22 @@ export class AppShortcutCache {
   }
 
   clear(reason = 'clear') {
+    this.scanEpoch += 1
     this.lastClearReason = reason
     this.lastClearedAt = this.now()
     this.entries.clear()
+    this.scanning.clear()
+    this.scanFailures.clear()
     if (this.timer) { clearTimeout(this.timer); this.timer = null }
     this.removeFile()
   }
 
   dispose() {
+    this.disposed = true
     this.clear('dsh-exit')
     try { process.removeListener('exit', this.onExit) } catch {}
   }
 }
 
 // Bump when shortcut cards change so an in-session stale cache is rebuilt.
-const PROFILES_Version = '3'
+const PROFILES_Version = '6'

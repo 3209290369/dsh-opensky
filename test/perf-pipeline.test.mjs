@@ -95,6 +95,8 @@ test('unchanged live snapshot reuses the previous attachment and mints a fresh o
   assert.equal(numCalls[1].crop, 'auto')
   assert.equal(numCalls[1].reuse.visualHash, 'v1')
   assert.equal(numCalls[1].reuse.pixelHash, 'p1')
+  assert.equal(numCalls[1].reuse.maxEdge, 900, 'reuse must carry the JPEG edge limit so the host does not reuse mismatched bytes')
+  assert.equal(numCalls[1].reuse.quality, 68, 'reuse must carry the JPEG quality so encoded-size decisions stay valid')
   assert.deepEqual(numCalls[1].prevItems.map((it) => it.id), [4])
   assert.deepEqual(boundsSeen[0], { x: 120, y: 80, width: 800, height: 600 })
   assert.equal(attached.length, 0)

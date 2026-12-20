@@ -10,6 +10,7 @@ import { cost, named, needsHand } from '../cost.js'
 import { virtualKeys } from '../driver.js'
 import { Guard } from '../guard.js'
 import { Engine } from '../engine.js'
+import { askPanel } from '../ui.js'
 import { workflow, isWorkflow, compile } from '../workflows.js'
 import { WorkflowRecorder, saveWorkflowDraft } from '../workflows.js'
 import {
@@ -113,6 +114,26 @@ test('shortcut normalisation', () => {
   assert.equal(normalizeShortcut('win + e'), 'meta+e')
   assert.equal(normalizeShortcut('Ctrl + Ins'), 'ctrl+insert')
   assert.equal(normalizeShortcut('PrtScn'), 'printscreen')
+  // Keys advertised in the resident app shortcut cards must normalize to valid chords.
+  assert.equal(normalizeShortcut('Ctrl + Plus'), 'ctrl+=')
+  assert.equal(normalizeShortcut('Ctrl + Shift + >'), 'ctrl+shift+.')
+  assert.equal(normalizeShortcut('Ctrl + Shift + <'), 'ctrl+shift+,')
+  // Plain symbols need Shift on a US keyboard; Ctrl+> must not drop Shift.
+  assert.equal(normalizeShortcut('>'), 'shift+.')
+  assert.equal(normalizeShortcut('<'), 'shift+,')
+  assert.equal(normalizeShortcut('Ctrl + >'), 'ctrl+shift+.')
+  assert.equal(normalizeShortcut('Ctrl++'), 'ctrl+=')
+  assert.equal(normalizeShortcut('Shift + Shift++'), 'shift+=')
+  assert.equal(normalizeShortcut('greater than'), 'shift+.')
+  assert.equal(normalizeShortcut('less than'), 'shift+,')
+  assert.equal(normalizeShortcut('Ctrl + `'), 'ctrl+`')
+  assert.equal(normalizeShortcut('Ctrl + /'), 'ctrl+/')
+  assert.equal(normalizeShortcut('Ctrl + Minus'), 'ctrl+-')
+  assert.doesNotThrow(() => validate([{ action: 'press', text: 'Ctrl + Plus', effect: 'none' }]))
+  assert.doesNotThrow(() => validate([{ action: 'press', text: 'Ctrl + Shift + >', effect: 'none' }]))
+  assert.doesNotThrow(() => validate([{ action: 'press', text: 'Ctrl + Shift + <', effect: 'none' }]))
+  assert.deepEqual(virtualKeys('ctrl+shift+.'), [0x11, 0x10, 0xbe])
+  assert.deepEqual(virtualKeys('ctrl+shift+,'), [0x11, 0x10, 0xbc])
   // F1–F24, navigation and editing keys are valid chords
   for (const chord of ['f1', 'f5', 'f12', 'f24', 'alt+f4', 'ctrl+shift+escape', 'ctrl+s', 'enter', 'escape', 'insert', 'printscreen', 'capslock', 'ctrl+alt+delete', 'meta+r', 'shift+tab'])
     assert.doesNotThrow(() => validate([{ action: 'press', text: chord, effect: 'none' }]), chord)
@@ -132,6 +153,8 @@ test('validate mirrors Opensky batch rules', () => {
   assert.throws(() => validate([{ action: 'press', effect: 'none', text: 'ctrl+bogus' }]), /shortcut/)
   assert.throws(() => validate([{ action: 'click', effect: 'maybe' }]), /effect/)
   assert.throws(() => validate([{ action: 'click', effect: 'none', text: 'x'.repeat(5001) }]), /text/)
+  assert.throws(() => validate([{ action: 'drag', effect: 'none', w: 100, h: 100 }]), /drag/)
+  assert.doesNotThrow(() => validate([{ action: 'drag', effect: 'none', x: 100, y: 100, w: 300, h: 300 }]))
   const ok = validate([{ action: 'open', effect: 'none', text: 'Google Chrome' }, { action: 'press', effect: 'none', text: 'Ctrl + T' }])
   assert.equal(ok[0].text, 'chrome')
   assert.equal(ok[1].text, 'ctrl+t')
@@ -145,6 +168,9 @@ test('cost classifies sensitive controls and keeps safe ones quiet', () => {
   assert.equal(named('Bookmarks'), null)
   assert.equal(named('Orders'), null)
   assert.equal(cost({ action: 'click', effect: 'none' }, { item: { name: 'Delete project' } }), 'delete')
+  assert.equal(cost({ action: 'click', effect: 'none' }, { item: { name: 'Order history delete' } }), 'delete', 'harmless prefix must not hide an expensive action word')
+  assert.equal(cost({ action: 'click', effect: 'none' }, { item: { name: 'Orders' } }), null)
+  assert.equal(cost({ action: 'click', effect: 'none' }, { item: { name: 'Move up' } }), null)
   assert.equal(cost({ action: 'click', effect: 'none' }, { item: { name: 'Save' } }), null)
   assert.equal(cost({ action: 'click', effect: 'pay' }, { item: { name: 'Save' } }), 'pay')
   assert.equal(cost({ action: 'click', effect: 'none' }, {}), 'unknown')
@@ -201,6 +227,29 @@ test('approval unavailable skips the action', async () => {
     /Approval unavailable/,
   )
   assert.equal(driver.calls.length, 0)
+})
+
+test('approval refocus failure cancels the action instead of clicking a different window', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver({ changed: true })
+  const reviewedFg = driver.fg
+  driver.activate = async (h) => { driver.calls.push(['activate', h]); return false }
+  let liveFg = reviewedFg
+  driver.foreground = async () => liveFg
+  const { engine } = makeEngine({
+    driver,
+    dir,
+    approve: async () => {
+      // The approval panel closed onto another window and focus restoration failed.
+      liveFg = { ...reviewedFg, hwnd: '999', title: 'Other Window' }
+      return 'allowed'
+    },
+  })
+  await assert.rejects(
+    () => engine.runSteps([{ action: 'click', effect: 'delete', x: 400, y: 200 }]),
+    /active window changed while the approval panel was open/,
+  )
+  assert.equal(driver.calls.filter((c) => c[0] === 'click').length, 0, 'no click may reach the unreviewed window')
 })
 
 test('declared effect=delete asks even on a safe-looking control', async () => {
@@ -330,6 +379,17 @@ test('show numbers and click N require approval', async () => {
   assert.equal(approvals.length, 1, 'numbered click is always reviewed')
   assert.equal(clicked.result, 'Clicked 2')
   assert.deepEqual(driver.calls.at(-1), ['click', { x: 440, y: 215, button: 'left', count: 1 }])
+})
+
+test('click N fails closed when the active window changed after show numbers', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver({ changed: true })
+  const { engine } = makeEngine({ driver, dir })
+  await engine.runCommand('show numbers')
+  driver.foreground = async () => ({ hwnd: '999', pid: 99, process: 'Notepad', exe: 'notepad.exe', title: 'OTHER WINDOW', rect: [0, 0, 2000, 1000], dpi: 96 })
+  const clicksBefore = driver.calls.filter((c) => c[0] === 'click').length
+  await assert.rejects(() => engine.runCommand('click 2'), /screen changed/i)
+  assert.equal(driver.calls.filter((c) => c[0] === 'click').length, clicksBefore, 'no click is sent to the new foreground window')
 })
 
 test('number map expires after 20 seconds', async () => {
@@ -538,6 +598,42 @@ test('fast verification path uses in-memory mark/diffMark instead of PNG frames'
   assert.equal(captures, 0)
 })
 
+test('guard.before returns focus metadata and after() compares the focused field region', async () => {
+  const driver = mockDriver()
+  driver.focus = async () => ({
+    hwnd: '100', rect: [0, 0, 1000, 1000],
+    field: { id: 'q', name: 'Search', role: 'edit', rect: [100, 200, 300, 40] },
+  })
+  const seenRects = []
+  driver.compare = async (a, b, rect) => {
+    seenRects.push(rect)
+    return { changed: 0, total: 1000, ratio: 0, mismatch: false }
+  }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  const step = { action: 'type', text: 'hello', effect: 'none' }
+  const light = await guard.before(step, { light: true })
+  assert.equal(light.focus?.field?.rect?.[0], 100, 'light preflight exposes focus to the caller')
+  const before = await guard.before(step)
+  assert.deepEqual(before.focus.field.rect, [100, 200, 300, 40])
+  await guard.after(step, before, { actedAt: performance.now() })
+  assert.deepEqual(seenRects[0], { x: 90, y: 190, w: 320, h: 60 },
+    'pixel verification must target the focused field, not the whole screen')
+})
+
+test('batch reflection redacts sensitive control and focus names', () => {
+  const driver = mockDriver()
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  const controls = guard.controlsFromRaw([
+    { name: 'hunter2-secret', role: 'edit', automationId: 'passwordBox', x: 0, y: 0, w: 200, h: 30 },
+  ])
+  assert.equal(controls.length, 1)
+  assert.doesNotMatch(controls[0].name, /hunter2/)
+  assert.match(controls[0].name, /input blocked/)
+  const focus = guard.focusOf({ field: { name: 'hunter2-secret', role: 'password', id: 'f1' } })
+  assert.doesNotMatch(focus.name, /hunter2/)
+  assert.equal(focus.id, 'f1')
+})
+
 test('fast verification path reports nochange once the settle window ends', async () => {
   const driver = mockDriver()
   driver.captureFrame = async () => { throw Error('PNG capture must not be used') }
@@ -609,6 +705,15 @@ test('scroll passes the target x,y point to the driver so the wheel does not hit
   // A command without x,y (local "scroll down") keeps using the current pointer.
   await engine.runSteps([{ action: 'scroll', dy: 600, effect: 'none' }], { skipReview: true, verify: false })
   assert.equal(scrolls[1].at, undefined)
+  // Borrow mode activates the target window but leaves the user's pointer
+  // elsewhere; anchor an unqualified scroll at the center of the captured
+  // window so the wheel cannot scroll whatever app happens to be under the
+  // user's cursor. BorrowEnd restores the original pointer afterwards.
+  driver.borrowBegin = async () => ({ ok: true })
+  driver.borrowEnd = async () => null
+  const borrowEngine = new Engine({ driver, guard, dataDir: dir, mode: 'borrow', overlay: () => false })
+  await borrowEngine.runSteps([{ action: 'scroll', dy: 600, effect: 'none' }], { skipReview: true, verify: false })
+  assert.deepEqual(scrolls[2].at, { x: 1000, y: 500 })
 })
 
 test('raw x,y click uses hitInvokable when a button has an inner text child', async () => {
@@ -648,6 +753,39 @@ test('InvokePattern failure falls back to a normal mouse click at the control ce
   assert.match(out.result, /Clicked 确定/)
 })
 
+test('stale InvokePattern handle falls back to a normal mouse click', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.items = [{ name: '确定', role: 'button', x: 100, y: 200, w: 120, h: 40, invoke: true, iid: 'stale9' }]
+  driver.uia = async () => driver.items
+  driver.invoke = async () => { throw Error('That control handle is stale.') }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const out = await engine.runSteps([{ action: 'click', text: '确定', effect: 'none' }], { skipReview: true, verify: false })
+  const click = driver.calls.find((c) => c[0] === 'click')
+  assert.ok(click, 'stale InvokePattern handle fell back to driver.click')
+  assert.equal(click[1].x, 160)
+  assert.equal(click[1].y, 220)
+  assert.match(out.result, /Clicked 确定/)
+})
+
+test('ambiguous InvokePattern timeout does not fall back to a second mouse click', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.items = [{ name: '发送', role: 'button', x: 100, y: 200, w: 120, h: 40, invoke: true, iid: 'timeout9' }]
+  driver.uia = async () => driver.items
+  driver.invoke = async () => { throw Error('timed out: invoke') }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  await assert.rejects(
+    () => engine.runSteps([{ action: 'click', text: '发送', effect: 'none' }], { skipReview: true, verify: false }),
+    /timed out: invoke/,
+  )
+  assert.equal(driver.calls.some((c) => c[0] === 'click'), false, 'ambiguous timeout must not click twice')
+})
+
 test('UIA control tree is reused across rounds until invalidated or expired', async () => {
   let clock = 0
   const driver = mockDriver({ now: () => clock })
@@ -666,6 +804,47 @@ test('UIA control tree is reused across rounds until invalidated or expired', as
   clock = 9000
   await guard.refreshItems()
   assert.equal(uiaCalls, 3, 'expired tree is rescanned')
+  // Both old and new foreground window ids missing: must not treat
+  // String(undefined) === String(undefined) as the same window.
+  const realHwnd = driver.fg.hwnd
+  driver.fg.hwnd = null
+  await guard.refreshItems()
+  const beforeMissing = uiaCalls
+  clock += 100
+  await guard.refreshItems()
+  assert.equal(uiaCalls, beforeMissing + 1, 'tree must not be reused without positive window ids')
+  driver.fg.hwnd = realHwnd
+})
+
+test('cached UIA coordinates are rescanned when the window moves or the captured surface changes', async () => {
+  let clock = 0
+  const driver = mockDriver({ now: () => clock })
+  let uiaCalls = 0
+  driver.uia = async () => { uiaCalls++; return driver.items }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0, now: () => clock })
+  const first = await guard.refreshItems()
+  assert.equal(uiaCalls, 1)
+  assert.equal(first.items[0].x, 160)
+  // Same hwnd/title, 1.5s later, but the window was moved/resized and the live
+  // capture surface now follows the smaller window.
+  driver.fg.rect = [100, 0, 800, 600]
+  guard.bounds = { x: 100, y: 0, width: 800, height: 600 }
+  guard.setSurface({ x: 100, y: 0, width: 800, height: 600 })
+  clock = 1500
+  const second = await guard.refreshItems({ newObservation: true })
+  assert.equal(uiaCalls, 2, 'geometry change must not reuse stale grid coordinates')
+  assert.notEqual(second.id, first.id)
+  assert.equal(second.items[0].x, 75)
+})
+
+test('guard.reset clears the cached frame so a new task cannot reuse the old screenshot', () => {
+  const driver = mockDriver()
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.lastFrame = { png: 'old.png', left: 0, top: 0, width: 1000, height: 1000, at: 0 }
+  guard.observation = { id: 'obs_old' }
+  guard.reset()
+  assert.equal(guard.lastFrame, null)
+  assert.equal(guard.observation, null)
 })
 
 test('OCR text fallback: OCR lines become clickable by text and by x,y', async () => {
@@ -683,6 +862,29 @@ test('OCR text fallback: OCR lines become clickable by text and by x,y', async (
   assert.equal(click[1].y, 470)
   assert.equal(driver.calls.some((c) => c[0] === 'invoke'), false)
   assert.match(out.result, /Clicked 确定/)
+})
+
+test('OCR label fallback refuses to click when the observation window is unknown', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.items = []
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  guard.map = async () => {
+    guard.observation = { id: 'obs_x', at: performance.now(), items: [] } // no window id
+    return guard.observation
+  }
+  guard.refreshItems = async () => {}
+  guard.refreshOcr = async () => {
+    guard.ocr = { at: performance.now(), window: '200', title: 'app', lines: [{ name: '确定', role: 'ocr-text', x: 500, y: 500, w: 50, h: 20 }] }
+    return guard.ocr
+  }
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  await assert.rejects(
+    engine.runSteps([{ action: 'click', text: '确定', effect: 'none' }], { skipReview: true, verify: false }),
+    /No control named/,
+  )
+  assert.equal(driver.calls.some((c) => c[0] === 'click'), false, 'must not click coordinates from an unproven OCR window')
 })
 
 test('waitFor validation and click id contract', () => {
@@ -773,6 +975,26 @@ test('waitFor change uses mark/diffMark and returns when the screen changes', as
     { action: 'waitFor', expect: { change: true }, x: 100, y: 100, w: 400, h: 300, timeoutMs: 1500, intervalMs: 50, effect: 'none' },
   ], { skipReview: true, verify: false })
   assert.ok(diffs >= 2)
+  assert.match(out.result, /waitFor satisfied.*screen changed/)
+})
+
+test('waitFor change ignores a partial region missing y instead of passing NaN to diffMark', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  const regions = []
+  driver.markScreen = async () => ({ left: 0, top: 0, width: 1000, height: 1000 })
+  driver.diffMark = async (region) => {
+    regions.push(region)
+    return { changed: 80, total: 1000, ratio: 0.08, mismatch: false }
+  }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const out = await engine.runSteps([
+    { action: 'waitFor', expect: { change: true }, x: 100, w: 400, h: 300, timeoutMs: 800, intervalMs: 50, effect: 'none' },
+  ], { skipReview: true, verify: false })
+  assert.ok(regions.length >= 1)
+  assert.equal(regions[0], undefined, 'partial coordinates must fall back to full-screen diff')
   assert.match(out.result, /waitFor satisfied.*screen changed/)
 })
 
@@ -884,6 +1106,19 @@ test('batch reflection resets the failure streak after a visible change', async 
   const again = await engine.runSteps([step], { verify: false, reflect: true })
   assert.equal(again.reflection.sameActionCount, 1, 'same-action counter resets after progress')
   assert.equal(again.reflection.noChangeStreak, 1, 'global failure streak resets after progress')
+})
+
+test('batch reflection reset starts a fresh task instead of reusing old same-action counts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = reflectDriver({ changed: false })
+  const { engine, guard } = makeEngine({ driver, dir, review: 'never' })
+  const step = { action: 'click', effect: 'none', x: 400, y: 200 }
+  const firstRun = await engine.runSteps([step], { verify: false, reflect: true })
+  assert.equal(firstRun.reflection.sameActionCount, 1)
+  guard.resetReflection()
+  const secondRun = await engine.runSteps([step], { verify: false, reflect: true })
+  assert.equal(secondRun.reflection.sameActionCount, 1, 'old run attempts must not make a new run switch strategy on its first miss')
+  assert.equal(secondRun.reflection.action, 'ObserveAgain')
 })
 
 test('batch reflection classifies WindowChanged when the active window changes', async () => {
@@ -1047,6 +1282,12 @@ test('borrow mode keeps UIA InvokePattern and ValuePattern in the background (no
     /Refusing to set the password/,
   )
   assert.equal(sets.length, 1, 'sensitive field is never set')
+  guard.resolveId = () => ({ id: 9, name: '请输入密码', role: 'custom', settable: true, sensitive: false, iid: 'c9', target: { window: '100' } })
+  await assert.rejects(
+    () => engine.runSteps([{ action: 'setValue', id: 9, text: 'secret', effect: 'none' }], { skipReview: true, verify: false }),
+    /Refusing to set the password/,
+  )
+  assert.equal(sets.length, 1, 'descriptive sensitive label is refused even without the host sensitive flag')
   assert.equal(borrows, 0, 'background UIA actions never borrow foreground or cursor')
 })
 
@@ -1258,6 +1499,15 @@ test('password field detection, redaction and safe navigation keys', () => {
   assert.equal(isSensitiveControl({ role: 'edit', name: 'Password' }), true)
   assert.equal(isSensitiveControl({ role: 'edit', automationId: 'passwordInput' }), true)
   assert.equal(isSensitiveControl({ role: 'edit', name: '搜索' }), false)
+  assert.equal(isSensitiveControl({ role: 'document', name: 'password.txt' }), false, 'a document named password.txt is not a password field')
+  assert.equal(isSensitiveControl({ role: 'edit', name: '请输入密码' }), true)
+  assert.equal(isSensitiveControl({ role: 'combobox', name: '密码' }), true)
+  assert.equal(isSensitiveControl({ role: 'textbox', name: '请输入密码' }), true, 'browser/CDP textbox labels must be recognised without relying on a sensitive flag')
+  assert.equal(isSensitiveControl({ role: 'textbox', name: '搜索' }), false)
+  assert.equal(isSensitiveControl({ role: 'edit', name: '短信验证码' }), true, 'OTP fields are sensitive in the OS lane too')
+  assert.equal(isSensitiveControl({ role: 'textbox', name: 'Card number' }), true, 'card number fields are sensitive in the OS lane too')
+  assert.equal(isSensitiveControl({ role: 'edit', name: '信用卡号' }), true, 'Chinese card-number fields are sensitive')
+  assert.equal(isSensitiveControl({ role: 'edit', automationId: 'otpInput' }), true, 'OTP automation ids are sensitive')
   assert.equal(safeControlName({ role: 'edit', name: '密码' }), '密码 [password field - input blocked]')
   assert.equal(safeControlName({ role: 'edit', name: 'hunter2-real-value', isPassword: true }), 'Password field [password field - input blocked]')
   assert.equal(safeControlName({ role: 'edit', name: '搜索' }), '搜索')
@@ -2132,4 +2382,1000 @@ test('single-variable workflow accepts documented named "with field=value" form 
   assert.equal(types.pop(), 'dogs')
   await workflow('run workflow single-input with a=b', { directory: dir, guard, runStep, check: () => {} })
   assert.equal(types.pop(), 'a=b')
+})
+
+test('replay fails closed when the foreground window identity cannot be verified', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-window-missing-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'window-missing', goal: 'x', windowTitle: '主窗口',
+    steps: [
+      { action: 'click', effect: 'none', windowTitle: '主窗口', windowId: '100', selector: { name: '打开', role: 'button' }, expect: { stable: true } },
+      { action: 'click', effect: 'none', windowTitle: '主窗口', windowId: '100', selector: { name: '确定', role: 'button' }, expect: { stable: true } },
+    ],
+  })
+  const itemOpen = { name: '打开', role: 'button', x: 100, y: 200, w: 40, h: 20, invoke: true, target: { window: '100' } }
+  const itemOk = { name: '确定', role: 'button', x: 300, y: 400, w: 40, h: 20, invoke: true, target: { window: '100' } }
+  let n = 0
+  const guard = {
+    observation: null, ocr: null,
+    async map() {
+      n += 1
+      guard.observation = n === 1
+        ? { window: '100', title: '主窗口', items: [itemOpen, itemOk] }
+        : { window: null, title: '主窗口', items: [itemOpen, itemOk] }
+      return guard.observation
+    },
+    async refreshOcr() { return { lines: [] } },
+  }
+  const calls = []
+  const runStep = async (step) => { calls.push(step); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } }
+  await assert.rejects(
+    () => workflow('run workflow window-missing', { directory: dir, guard, runStep, check: () => {} }),
+    /could not be verified/,
+  )
+  assert.equal(calls.some((c) => c.action === 'click' && c.text === '确定'), false, 'must not click the second control when the window cannot be verified')
+})
+
+test('waitFor title expectation tolerates collapsed whitespace in real window titles', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.foreground = async () => ({ hwnd: '100', title: '我的  文档\t -  记事本', process: 'notepad.exe', pid: 1, rect: [0, 0, 1000, 1000] })
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const t0 = performance.now()
+  const out = await engine.runSteps(
+    [{ action: 'waitFor', expect: { title: '我的 文档 - 记事本' }, timeoutMs: 800, intervalMs: 50, effect: 'none' }],
+    { skipReview: true, verify: false },
+  )
+  assert.match(out.result, /waitFor satisfied.*title matched/)
+  assert.equal(out.notes.length, 0)
+  assert.ok(performance.now() - t0 < 500, 'matched on the first poll instead of timing out')
+})
+
+test('rich replay fuzzy selector prefers a control containing the full recorded name over a smaller partial match', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-fuzzy-order-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'fuzzy-order', goal: 'x', windowTitle: '聊天',
+    steps: [{ action: 'click', effect: 'none', windowTitle: '聊天', windowId: '100', selector: { name: '发送消息', role: 'button' }, expect: { stable: true } }],
+  })
+  const shortBtn = { name: '发送', role: 'button', x: 10, y: 10, w: 20, h: 20, invoke: true, target: { window: '100' } }
+  const longBtn = { name: '发送消息到群', role: 'button', x: 700, y: 800, w: 60, h: 30, invoke: true, target: { window: '100' } }
+  const guard = {
+    observation: null, ocr: null,
+    async map() { guard.observation = { window: '100', title: '聊天', items: [shortBtn, longBtn] }; return guard.observation },
+    async refreshOcr() { return { lines: [] } },
+  }
+  const clicks = []
+  const runStep = async (step) => { if (step.action === 'click') clicks.push(step); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } }
+  const out = await workflow('run workflow fuzzy-order', { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(out, 'Workflow complete')
+  assert.equal(clicks.length, 1)
+  assert.equal(clicks[0].x, 700, 'must click the control whose label contains the full recorded name')
+})
+
+test('rich replay fuzzy selector does not degrade a 4-char label to a shorter 2-char control', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-fuzzy-short-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'fuzzy-short', goal: 'x', windowTitle: '聊天',
+    steps: [{ action: 'click', effect: 'none', windowTitle: '聊天', windowId: '100', selector: { name: '发送消息', role: 'button' }, expect: { stable: true } }],
+  })
+  const shortBtn = { name: '发送', role: 'button', x: 10, y: 10, w: 20, h: 20, invoke: true, target: { window: '100' } }
+  const guard = {
+    observation: null, ocr: null,
+    async map() { guard.observation = { window: '100', title: '聊天', items: [shortBtn] }; return guard.observation },
+    async refreshOcr() { return { lines: [] } },
+  }
+  const clicks = []
+  const runStep = async (step) => { if (step.action === 'click') clicks.push(step); return { result: 'Done' } }
+  await assert.rejects(() => workflow('run workflow fuzzy-short', { directory: dir, guard, runStep, check: () => {} }), /not found|failed/i)
+  assert.equal(clicks.length, 0, 'must not click an unrelated shorter control')
+})
+
+test('rich replay fails closed instead of clicking cached items when the fresh UIA scan fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-map-fail-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'map-fail', goal: 'x', windowTitle: '聊天',
+    steps: [{ action: 'click', effect: 'none', windowTitle: '聊天', windowId: '100', selector: { name: '发送', role: 'button' }, expect: { stable: true } }],
+  })
+  const staleBtn = { name: '发送', role: 'button', x: 10, y: 10, w: 20, h: 20, invoke: true, target: { window: '100' } }
+  const guard = {
+    observation: { window: '100', title: '聊天', items: [staleBtn] }, ocr: null,
+    async map() { throw Error('UIA host unavailable') },
+    async refreshOcr() { guard.ocr = { window: '100', title: '聊天', lines: [] }; return guard.ocr },
+  }
+  const clicks = []
+  const runStep = async (step) => { if (step.action === 'click') clicks.push(step); return { result: 'Done' } }
+  await assert.rejects(() => workflow('run workflow map-fail', { directory: dir, guard, runStep, check: () => {} }), /not found|failed/i)
+  assert.equal(clicks.length, 0, 'must not click cached controls after a failed fresh scan')
+})
+
+test('rich replay OCR fallback verifies the recorded title against a fresh window, not stale UIA title', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-ocr-window-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'ocr-window', goal: 'x', windowTitle: '聊天',
+    steps: [{ action: 'click', effect: 'none', windowTitle: '聊天', selector: { name: '发送', role: 'ocr-text' }, expect: { stable: true } }],
+  })
+  const ocrLine = { name: '发送', role: 'ocr-text', source: 'ocr', x: 500, y: 600, w: 40, h: 20, target: { window: '200' } }
+  const guard = {
+    observation: { window: '100', title: '旧窗口', items: [] }, ocr: null,
+    async map() { return { window: '200', title: '聊天', items: [] } },
+    async refreshOcr() { guard.ocr = { window: '200', lines: [ocrLine] }; return guard.ocr },
+  }
+  const clicks = []
+  const runStep = async (step) => { if (step.action === 'click') clicks.push(step); return { result: 'Done' } }
+  const out = await workflow('run workflow ocr-window', { directory: dir, guard, runStep, check: () => {} })
+  assert.match(out, /^Workflow complete/)
+  assert.equal(clicks.length, 1)
+  assert.equal(clicks[0].x, 500)
+})
+
+test('setValue rechecks the expected window after the fresh control lookup before writing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-setvalue-window-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'setvalue-window', goal: 'x', windowTitle: '主窗口',
+    steps: [{ action: 'setValue', text: 'hello', effect: 'none', windowTitle: '主窗口', windowId: '100', selector: { name: '输入框', role: 'edit' }, expect: { stable: true } }],
+  })
+  const field = { name: '输入框', role: 'edit', x: 100, y: 100, w: 200, h: 30, settable: true, iid: 'iid-1', target: { window: '999' } }
+  let n = 0
+  const guard = {
+    observation: null, ocr: null,
+    async map() {
+      n += 1
+      guard.observation = n === 1
+        ? { window: '100', title: '主窗口', items: [] }
+        : { window: '999', title: '其他窗口', items: [field] }
+      return guard.observation
+    },
+    async refreshOcr() { return { lines: [] } },
+  }
+  const calls = []
+  const runStep = async (step) => { calls.push(step); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } }
+  await assert.rejects(
+    () => workflow('run workflow setvalue-window', { directory: dir, guard, runStep, check: () => {} }),
+    /active window changed/,
+  )
+  assert.equal(calls.some((c) => c.action === 'setValue' || c.action === 'type'), false, 'must not write into a different window')
+})
+
+test('OCR click fallback verifies the OCR window instead of the stale UIA observation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-ocr-window-race-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'ocr-window-race', goal: 'x', windowTitle: '主窗口',
+    steps: [
+      { action: 'click', effect: 'none', windowTitle: '主窗口', windowId: '100', selector: { name: '打开', role: 'button' }, expect: { stable: true } },
+      { action: 'click', effect: 'none', windowTitle: '主窗口', windowId: '100', selector: { name: '确定', role: 'button' }, expect: { stable: true } },
+    ],
+  })
+  const openBtn = { name: '打开', role: 'button', x: 100, y: 100, w: 40, h: 20, invoke: true, target: { window: '100' } }
+  let n = 0
+  const guard = {
+    observation: null, ocr: null,
+    async map() {
+      n += 1
+      guard.observation = n === 1
+        ? { window: '100', title: '主窗口', items: [openBtn] }
+        : { window: '100', title: '主窗口', items: [] }
+      return guard.observation
+    },
+    async refreshOcr() {
+      guard.ocr = { window: '200', title: '其他窗口', lines: [{ name: '确定', role: 'ocr-text', source: 'ocr', x: 500, y: 500, w: 40, h: 20, target: { window: '200' } }] }
+      return guard.ocr
+    },
+  }
+  const calls = []
+  const runStep = async (step) => { if (step.action === 'click') calls.push(step); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } }
+  await assert.rejects(
+    () => workflow('run workflow ocr-window-race', { directory: dir, guard, runStep, check: () => {} }),
+    /active window changed/,
+  )
+  assert.equal(calls.some((c) => c.action === 'click' && c.x === 500), false, 'must not click OCR coordinates from a different window')
+})
+
+test('workflow OCR fallback does not click stale OCR lines when the forced refresh fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-ocr-stale-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'ocr-stale', goal: 'x', windowTitle: '聊天', windowId: '100',
+    steps: [{ action: 'click', effect: 'none', windowTitle: '聊天', windowId: '100', selector: { name: '发送', role: 'ocr-text' }, expect: { stable: true } }],
+  })
+  const guard = {
+    observation: { window: '100', title: '聊天', items: [] },
+    ocr: { at: performance.now(), window: '100', title: '聊天', lines: [{ name: '发送', role: 'ocr-text', source: 'ocr', x: 500, y: 500, w: 40, h: 20, target: { window: '100' } }] },
+    async map() { return { window: '100', title: '聊天', items: [] } },
+    async refreshOcr() { return null },
+  }
+  const clicks = []
+  const runStep = async (step) => { if (step.action === 'click') clicks.push(step); return { result: 'Done' } }
+  await assert.rejects(() => workflow('run workflow ocr-stale', { directory: dir, guard, runStep, check: () => {} }), /not found|failed/i)
+  assert.equal(clicks.length, 0, 'must not click stale OCR coordinates')
+})
+
+test('setValue OCR fallback verifies the OCR window before clicking and typing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-setvalue-ocr-window-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'setvalue-ocr-window', goal: 'x', windowTitle: '主窗口',
+    steps: [{ action: 'setValue', text: 'hello', effect: 'none', windowTitle: '主窗口', windowId: '100', selector: { name: '输入框', role: 'edit' }, expect: { stable: true } }],
+  })
+  const guard = {
+    observation: null, ocr: null,
+    async map() { guard.observation = { window: '100', title: '主窗口', items: [] }; return guard.observation },
+    async refreshOcr() {
+      guard.ocr = { window: '200', title: '其他窗口', lines: [{ name: '输入框', role: 'ocr-text', source: 'ocr', x: 500, y: 500, w: 200, h: 30, target: { window: '200' } }] }
+      return guard.ocr
+    },
+  }
+  const calls = []
+  const runStep = async (step) => { calls.push(step); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } }
+  await assert.rejects(
+    () => workflow('run workflow setvalue-ocr-window', { directory: dir, guard, runStep, check: () => {} }),
+    /active window changed/,
+  )
+  assert.equal(calls.some((c) => c.action === 'click' || c.action === 'type' || c.action === 'setValue'), false, 'must not click or type in a different window')
+})
+
+test('recorder does not attribute UI changes from an unrecorded sensitive action to the last kept step', () => {
+  const rec = new WorkflowRecorder({ goal: 'sensitive tail' })
+  const beforeObs = { window: '1', title: '旧窗口', items: [{ name: '打开', role: 'button', x: 10, y: 10, w: 20, h: 20 }] }
+  const afterObs = { window: '1', title: '新窗口', items: [{ name: '打开', role: 'button', x: 10, y: 10, w: 20, h: 20 }, { name: '输入框', role: 'edit', sensitive: true }] }
+  rec.addCall({
+    beforeObs, afterObs,
+    trace: [
+      { action: 'click', step: { action: 'click', x: 10, y: 10, effect: 'none' }, item: { name: '打开', role: 'button', x: 10, y: 10, w: 20, h: 20 } },
+      { action: 'type', step: { action: 'type', text: 'secret', effect: 'none' }, item: { name: '密码', role: 'edit', isPassword: true } },
+    ],
+  })
+  // The text entry targeted a sensitive field and was not recorded; its
+  // before/after snapshots still show a changed title that replay won't cause.
+  const draft = rec.build()
+  assert.equal(draft.steps.length, 1)
+  assert.deepEqual(draft.steps[0].expect, { stable: true })
+})
+
+test('first step fails closed when its recorded window observation is unavailable', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-window-null-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'window-null', goal: 'x', windowTitle: '主窗口',
+    steps: [{ action: 'type', text: 'hello', effect: 'none', windowTitle: '主窗口', windowId: '100', expect: { stable: true } }],
+  })
+  const guard = { observation: null, ocr: null, async map() { return null }, async refreshOcr() { return { lines: [] } } }
+  const calls = []
+  const runStep = async (step) => { calls.push(step); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } }
+  await assert.rejects(
+    () => workflow('run workflow window-null', { directory: dir, guard, runStep, check: () => {} }),
+    /could not be verified/,
+  )
+  assert.equal(calls.some((c) => c.action === 'type'), false, 'must not type when the recorded window cannot be verified')
+})
+
+test('setValue fallback rechecks the window after its click before typing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-setvalue-click-window-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'setvalue-click-window', goal: 'x', windowTitle: '主窗口',
+    steps: [{ action: 'setValue', text: 'hello', effect: 'none', windowTitle: '主窗口', windowId: '100', selector: { name: '输入框', role: 'edit' }, coords: { x: 100, y: 100 }, expect: { stable: true } }],
+  })
+  let n = 0
+  const guard = {
+    observation: null, ocr: null,
+    async map() {
+      n += 1
+      // Calls 1-4 see the recorded window; the call after the click sees a new window.
+      guard.observation = n >= 5
+        ? { window: '200', title: '其他窗口', items: [] }
+        : { window: '100', title: '主窗口', items: [] }
+      return guard.observation
+    },
+    async refreshOcr() { return { lines: [] } },
+  }
+  const calls = []
+  const runStep = async (step) => { calls.push(step); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } }
+  await assert.rejects(
+    () => workflow('run workflow setvalue-click-window', { directory: dir, guard, runStep, check: () => {} }),
+    /active window changed/,
+  )
+  assert.equal(calls.some((c) => c.action === 'click'), true)
+  assert.equal(calls.some((c) => c.action === 'type'), false, 'must not type after the click if the foreground window changed')
+})
+
+test('approval panel resolves cancelled immediately when the signal is already aborted', async () => {
+  const ac = new AbortController()
+  ac.abort()
+  const out = await askPanel({ title: 'test' }, ac.signal)
+  assert.equal(out, 'cancelled')
+})
+
+test('successful waitFor whose screen text literally says waitFor timed out is not a miss', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-wait-literal-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'wait-literal', goal: 'x', windowTitle: '聊天',
+    steps: [{ action: 'press', effect: 'none', windowTitle: '聊天', text: 'enter', expect: { text: 'waitFor timed out', ocr: true } }],
+  })
+  const guard = { observation: null, ocr: null, async map() { return { window: '100', title: '聊天', items: [] } }, async refreshOcr() { return { lines: [] } } }
+  let waits = 0
+  const runStep = async (step) => {
+    if (step.action === 'waitFor') {
+      waits += 1
+      return { result: 'waitFor satisfied after 120ms (text "waitFor timed out" appear): found "waitFor timed out"', notes: [] }
+    }
+    return { result: 'Done' }
+  }
+  const out = await workflow('run workflow wait-literal', { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(waits, 1)
+  assert.equal(out, 'Workflow complete')
+})
+
+test('variable binding degrades exact one-character expectations from the original input', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-var-onechar-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'onechar', goal: 'x', windowTitle: '搜索',
+    steps: [
+      { action: 'type', text: 'a', field: 'query', effect: 'none', windowTitle: '搜索', windowId: '100', expect: { stable: true } },
+      { action: 'press', text: 'enter', effect: 'send', windowTitle: '搜索', windowId: '100', expect: { text: 'a', ocr: true } },
+    ],
+  })
+  const guard = { observation: null, ocr: null, async map() { guard.observation = { window: '100', title: '搜索', items: [] }; return guard.observation }, async refreshOcr() { return { lines: [] } } }
+  const waits = []
+  const runStep = async (step) => {
+    if (step.action === 'waitFor') waits.push(step.expect)
+    return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' }
+  }
+  const out = await workflow('run workflow onechar with b', { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(out, 'Workflow complete')
+  assert.equal(waits.some((e) => e && e.text === 'a'), false, 'stale one-char expectation must be degraded')
+  assert.ok(waits.some((e) => e && e.stable === true))
+})
+
+test('recorded wait step with null seconds uses the 0.4s default instead of skipping the wait', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-wait-null-'))
+  saveWorkflowDraft(dir, { version: 2, name: 'wait-null', goal: 'x', steps: [{ action: 'wait', seconds: null }] })
+  const guard = { observation: null, ocr: null, async map() { return { window: '1', title: 'app', items: [] } } }
+  const runStep = async (step) => ({ result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' })
+  const t0 = performance.now()
+  const out = await workflow('run workflow wait-null', { directory: dir, guard, runStep, check: () => {} })
+  const took = performance.now() - t0
+  assert.equal(out, 'Workflow complete')
+  assert.ok(took >= 300, `expected default wait around 400ms, got ${Math.round(took)}ms`)
+})
+
+test('recorder prefers exact click target across snapshots over stale shorter beforeObs match', () => {
+  const beforeObs = { window: '1', title: 'app', items: [{ id: 1, name: '发送', role: 'button', x: 10, y: 10, w: 40, h: 20 }] }
+  const afterObs = { window: '1', title: 'app', items: [{ id: 2, name: '发送消息', role: 'button', x: 20, y: 20, w: 60, h: 20 }] }
+  const rec = new WorkflowRecorder({ goal: '发送消息' })
+  rec.addCall({
+    beforeObs, afterObs,
+    trace: [{ action: 'click', step: { action: 'click', text: '发送消息', effect: 'none' }, item: null }],
+  })
+  const step = rec.build().steps[0]
+  assert.deepEqual(step.selector, { name: '发送消息', role: 'button' })
+})
+
+test('recorder keeps input values beyond char 60 in title expectations so variable binding degrades them', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-title-long-'))
+  const beforeObs = { window: '1', title: 'app', items: [] }
+  const title = `${'x'.repeat(62)}cats - 搜索`
+  const afterObs = { window: '1', title, items: [] }
+  const rec = new WorkflowRecorder({ goal: 'search cats' })
+  rec.addCall({
+    beforeObs, afterObs,
+    trace: [{ action: 'type', step: { action: 'type', text: 'cats', effect: 'none' }, item: null }],
+  })
+  const draft = rec.build()
+  assert.equal(draft.steps[0].expect.title, title)
+  const saved = saveWorkflowDraft(dir, draft)
+  await workflow('name workflow ' + saved.name + ' search-title', { directory: dir })
+  await workflow('set workflow search-title input 1 query', { directory: dir })
+  const waits = []
+  const guard = { observation: null, ocr: null, async map() { return { window: '1', title: 'app', items: [] } } }
+  await workflow('run workflow search-title with query=dogs', {
+    directory: dir, guard, check: () => {},
+    runStep: async (step) => { if (step.action === 'waitFor') waits.push(step.expect); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } },
+  })
+  assert.equal(waits.some((e) => e && e.title === title), false, 'old title expectation containing the variable must be degraded')
+  assert.ok(waits.some((e) => e && e.stable === true))
+})
+
+test('waitFor role-mismatched UIA control does not block OCR fallback when ocr:true', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.uia = async () => [{ name: '完成', role: 'text', x: 100, y: 100, w: 80, h: 30 }]
+  driver.ocr = async () => ({ lines: [{ text: '完成', x: 100, y: 100, w: 80, h: 30 }] })
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const out = await engine.runSteps(
+    [{ action: 'waitFor', expect: { text: '完成', role: 'button', ocr: true }, timeoutMs: 800, intervalMs: 50, effect: 'none' }],
+    { skipReview: true, verify: false },
+  )
+  assert.match(out.result, /waitFor satisfied/)
+})
+
+test('waitFor ocr:true does not reuse stale OCR when the forced refresh fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.uia = async () => [{ name: '其他', role: 'text', x: 100, y: 100, w: 80, h: 30 }]
+  driver.ocr = async () => null
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  guard.ocr = {
+    at: performance.now(), window: '999', title: 'other window',
+    lines: [{ name: '完成', role: 'ocr-text', source: 'ocr', x: 100, y: 100, w: 80, h: 30, target: { window: '999' } }],
+  }
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const out = await engine.runSteps(
+    [{ action: 'waitFor', expect: { text: '完成', role: 'button', ocr: true }, timeoutMs: 250, intervalMs: 50, effect: 'none' }],
+    { skipReview: true, verify: false },
+  )
+  assert.match(out.result, /waitFor timed out/)
+})
+
+test('waitFor state=disappear with ocr:true does not succeed on a throttled poll without fresh OCR', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.uia = async () => []
+  driver.ocr = async () => ({ lines: [{ text: '处理中', x: 100, y: 100, w: 80, h: 30 }] })
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const out = await engine.runSteps(
+    [{ action: 'waitFor', expect: { text: '处理中', ocr: true, state: 'disappear' }, timeoutMs: 320, intervalMs: 50, effect: 'none' }],
+    { skipReview: true, verify: false },
+  )
+  assert.match(out.result, /waitFor timed out/, 'throttled polls must not treat skipped OCR as text disappearance')
+})
+
+test('waitFor OCR fallback sees fresh text after the active window changes to a new dialog', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.foreground = async () => ({ hwnd: '200', title: '新对话框', process: 'app.exe', pid: 1, rect: [0, 0, 1000, 1000] })
+  driver.uia = async () => []
+  driver.ocr = async () => ({ lines: [{ text: '完成', x: 100, y: 100, w: 80, h: 30 }] })
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  // The bound observation still describes the previous window while the new
+  // dialog (different hwnd) is now in the foreground.
+  guard.observation = { window: '100', title: '旧窗口', items: [], at: performance.now(), expiresAt: performance.now() + 60000 }
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const out = await engine.runSteps(
+    [{ action: 'waitFor', expect: { text: '完成', ocr: true }, timeoutMs: 700, intervalMs: 50, effect: 'none' }],
+    { skipReview: true, verify: false },
+  )
+  assert.match(out.result, /waitFor satisfied/)
+  assert.equal(out.notes.length, 0)
+})
+
+test('double_click and right_click by label keep their action instead of degrading to single click', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  await engine.runSteps([{ action: 'double_click', text: 'Save', effect: 'none' }], { skipReview: true, verify: false })
+  await engine.runSteps([{ action: 'right_click', text: 'Save', effect: 'none' }], { skipReview: true, verify: false })
+  const clicks = driver.calls.filter((c) => c[0] === 'click').map((c) => c[1])
+  assert.equal(clicks.length, 2)
+  assert.equal(clicks[0].button, 'left')
+  assert.equal(clicks[0].count, 2, 'double_click should send a left double-click')
+  assert.equal(clicks[1].button, 'right')
+  assert.equal(clicks[1].count, 1, 'right_click should send a right click')
+})
+
+test('click by name does not use stale OCR coordinates when the forced refresh fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.uia = async () => [{ name: '其他', role: 'button', x: 100, y: 100, w: 80, h: 30 }]
+  driver.ocr = async () => null
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  guard.ocr = {
+    at: performance.now(), window: '100', title: 'Test Window',
+    lines: [{ name: '旧按钮', role: 'ocr-text', source: 'ocr', x: 500, y: 500, w: 80, h: 30, target: { window: '100' } }],
+  }
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  await assert.rejects(
+    () => engine.runSteps([{ action: 'click', text: '旧按钮', effect: 'none' }], { skipReview: true, verify: false }),
+    /No control named/,
+  )
+  assert.equal(driver.calls.some((c) => c[0] === 'click'), false, 'must not click stale OCR coordinates')
+})
+
+test('recorder keeps final expectation stable when a skipped sensitive action ran and mutated the UI', () => {
+  const beforeObs = { window: '1', title: '登录', items: [] }
+  const afterObs = { window: '1', title: '已提交登录', items: [] }
+  const rec = new WorkflowRecorder({ goal: 'login flow' })
+  rec.addCall({
+    beforeObs, afterObs,
+    trace: [
+      { action: 'click', step: { action: 'click', x: 10, y: 10, effect: 'none' }, item: { name: '密码', role: 'edit', isPassword: true }, result: 'Clicked', mutated: true },
+      { action: 'press', step: { action: 'press', text: 'enter', effect: 'none' }, item: null, result: 'Pressed', mutated: true },
+    ],
+  })
+  const step = rec.build().steps[0]
+  assert.equal(step.action, 'press')
+  assert.deepEqual(step.expect, { stable: true }, 'live skipped sensitive change must not leak into the derived title expectation')
+})
+
+test('classic replay compares window ids as strings between UIA target and foreground snapshot', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-classic-window-type-'))
+  await workflow('save workflow classic-type ["click 发送","click 发送"]', { directory: dir })
+  const calls = []
+  const guard = {
+    observation: null,
+    async map() { return { window: '100', title: 'app', items: [] } },
+    findLabel() { return { name: '发送', x: 10, y: 20, target: { window: 100 } } },
+  }
+  const out = await workflow('run workflow classic-type', {
+    directory: dir, guard, check: () => {},
+    runStep: async (step) => { calls.push(step); return 'Invoked' },
+  })
+  assert.equal(out, 'Workflow complete')
+  assert.equal(calls.filter((c) => c.action === 'click').length, 2)
+})
+
+test('rich replay pre-wait omits CDP selector role so UIA fallback is not blocked by role-name mismatch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-cdp-role-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'cdp-role', draft: false, goal: 'click search',
+    steps: [{ action: 'click', effect: 'none', windowTitle: 'app', windowId: '1',
+      selector: { name: '搜索', role: 'textbox', source: 'cdp' },
+      expect: { stable: true } }],
+  })
+  const waits = []
+  const calls = []
+  const guard = {
+    observation: { window: '1', title: 'app', items: [{ name: '搜索', role: 'edit', x: 10, y: 20, w: 40, h: 20, target: { window: '1' } }] },
+    ocr: null,
+    async map() { return { window: '1', title: 'app', items: [{ name: '搜索', role: 'edit', x: 10, y: 20, w: 40, h: 20, target: { window: '1' } }] } },
+  }
+  await workflow('run workflow cdp-role', {
+    directory: dir, guard, check: () => {},
+    runStep: async (step) => {
+      if (step.action === 'waitFor') waits.push(step.expect)
+      else calls.push(step)
+      return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' }
+    },
+  })
+  assert.ok(waits.some((e) => e && e.text === '搜索' && e.role === undefined), 'pre-wait should not carry CDP role into UIA waitFor')
+  assert.ok(calls.some((c) => c.action === 'click'))
+})
+
+test('recorder keeps setValue on a normal control even when the focused field is sensitive', () => {
+  const beforeObs = { window: '1', title: '表单', items: [], focus: { field: { name: '密码', role: 'edit', sensitive: true } } }
+  const afterObs = { window: '1', title: '表单', items: [{ id: 2, name: '搜索框', role: 'edit', x: 10, y: 20, w: 100, h: 30 }] }
+  const rec = new WorkflowRecorder({ goal: 'fill search' })
+  rec.addCall({
+    beforeObs, afterObs,
+    trace: [{ action: 'setValue', step: { action: 'setValue', text: 'hello', effect: 'none' }, item: { name: '搜索框', role: 'edit', settable: true } }],
+  })
+  const draft = rec.build()
+  assert.equal(draft.steps.length, 1)
+  assert.equal(draft.steps[0].action, 'setValue')
+  assert.equal(draft.steps[0].text, 'hello')
+  assert.deepEqual(draft.steps[0].selector, { name: '搜索框', role: 'edit' })
+})
+
+test('first step with only windowId fails closed when live observation has no window identity', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-window-null-id-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'window-id-null', goal: 'x',
+    steps: [{ action: 'click', coords: { x: 120, y: 240 }, windowId: '200', effect: 'none', expect: { stable: true } }],
+  })
+  const calls = []
+  const guard = {
+    observation: null, ocr: null,
+    async map() { guard.observation = { window: null, title: 'app', items: [] }; return guard.observation },
+  }
+  await assert.rejects(
+    () => workflow('run workflow window-id-null', { directory: dir, guard, check: () => {}, runStep: async (step) => { calls.push(step); return { result: 'Done' } } }),
+    /could not be verified/,
+  )
+  assert.equal(calls.length, 0, 'must not click when live window identity is missing')
+})
+
+test('waitFor falls back to UIA when browser page DOM lacks the text (e.g. browser chrome controls)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.uia = async () => [{ name: '返回', role: 'button', x: 20, y: 20, w: 40, h: 30 }]
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const browser = { enabled: true, async attachForForeground() { return {} }, async hasText() { return false } }
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false, browser })
+  const out = await engine.runSteps(
+    [{ action: 'waitFor', expect: { text: '返回', role: 'button' }, timeoutMs: 900, intervalMs: 50, effect: 'none' }],
+    { skipReview: true, verify: false },
+  )
+  assert.match(out.result, /waitFor satisfied/)
+})
+
+test('waitFor state=disappear does not report success when DOM is gone but UIA still shows the text', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.uia = async () => [{ name: '返回', role: 'button', x: 20, y: 20, w: 40, h: 30 }]
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const browser = { enabled: true, async attachForForeground() { return {} }, async hasText() { return true } }
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false, browser })
+  const out = await engine.runSteps(
+    [{ action: 'waitFor', expect: { text: '返回', role: 'button', state: 'disappear' }, timeoutMs: 450, intervalMs: 60, effect: 'none' }],
+    { skipReview: true, verify: false },
+  )
+  assert.match(out.result, /waitFor timed out/)
+})
+
+test('variable binding degrades a longer expectation containing a single-char original input as a token', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-var-onechar-token-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'onechar-token', draft: false, goal: 'x',
+    steps: [
+      { action: 'type', text: 'a', field: 'query', effect: 'none', expect: { stable: true } },
+      { action: 'press', text: 'enter', effect: 'none', expect: { text: '搜索 a', ocr: true } },
+    ],
+  })
+  const waits = []
+  const guard = { observation: null, ocr: null, async map() { return { window: '1', title: 'app', items: [] } } }
+  await workflow('run workflow onechar-token with query=b', {
+    directory: dir, guard, check: () => {},
+    runStep: async (step) => { if (step.action === 'waitFor') waits.push(step.expect); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } },
+  })
+  assert.equal(waits.some((e) => e && e.text === '搜索 a'), false, 'token containing old one-char input must degrade')
+  assert.ok(waits.some((e) => e && e.stable === true))
+})
+
+test('variable binding does not degrade unrelated text that merely contains a single-char original input', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-var-onechar-unrelated-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'onechar-unrelated', draft: false, goal: 'x',
+    steps: [
+      { action: 'type', text: 'a', field: 'query', effect: 'none', expect: { stable: true } },
+      { action: 'press', text: 'enter', effect: 'none', expect: { text: 'data', ocr: true } },
+    ],
+  })
+  const waits = []
+  const guard = { observation: null, ocr: null, async map() { return { window: '1', title: 'app', items: [] } } }
+  await workflow('run workflow onechar-unrelated with query=b', {
+    directory: dir, guard, check: () => {},
+    runStep: async (step) => { if (step.action === 'waitFor') waits.push(step.expect); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } },
+  })
+  assert.ok(waits.some((e) => e && e.text === 'data'), 'unrelated text expectation should stay active')
+})
+
+test('recorder drops setValue without a resolved non-sensitive target and does not persist its text', () => {
+  const beforeObs = { window: '1', title: 'login', items: [] }
+  const afterObs = { window: '1', title: 'login', items: [{ id: 1, name: '密码', role: 'edit', sensitive: true, isPassword: true }] }
+  const rec = new WorkflowRecorder({ goal: 'set secret' })
+  rec.addCall({
+    beforeObs, afterObs,
+    trace: [{ action: 'setValue', step: { action: 'setValue', text: 's3cr3t', effect: 'none' }, item: null, mutated: true, result: 'Set value' }],
+  })
+  const draft = rec.build()
+  assert.equal(draft, null, 'unresolved sensitive setValue should leave no draft step')
+})
+
+test('rich replay hands a recorded CDP-only click to the engine text click when UIA/OCR miss', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-cdp-replay-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'cdp-only', draft: false, goal: 'click cdp button',
+    steps: [{ action: 'click', effect: 'none', windowTitle: 'app', windowId: '1',
+      selector: { name: '提交订单', role: 'button', source: 'cdp' },
+      expect: { stable: true } }],
+  })
+  const clicks = []
+  const guard = { observation: null, ocr: null, async map() { guard.observation = { window: '1', title: 'app', items: [] }; return guard.observation }, async refreshOcr() { guard.ocr = { lines: [], window: '1', title: 'app' }; return guard.ocr } }
+  const out = await workflow('run workflow cdp-only', {
+    directory: dir, guard, check: () => {},
+    runStep: async (step) => {
+      if (step.action === 'click') clicks.push(step)
+      return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Browser DOM clicked "提交订单"' }
+    },
+  })
+  assert.equal(out, 'Workflow complete')
+  assert.equal(clicks.length, 1)
+  assert.equal(clicks[0].text, '提交订单')
+  assert.equal(clicks[0].x, undefined, 'must let the engine resolve the DOM ref fresh instead of using stale coords')
+})
+
+test('browser DOM text lane supports double_click and right_click as well as click', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.uia = async () => []
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const browserClicks = []
+  const browser = {
+    enabled: true,
+    async attachForForeground() { return {} },
+    current() { return { observationId: 'obs1' } },
+    async observe() { return { observationId: 'obs1' } },
+    findRefByText(text) { return text === '项目' ? { ref: 'b1_1', name: '项目', role: 'button' } : null },
+    resolveRef(ref) { return { item: { ref, name: '项目', role: 'button' } } },
+    async clickRef(ref, opts) { browserClicks.push({ ref, ...opts }) },
+  }
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false, browser })
+  await engine.runSteps([{ action: 'double_click', text: '项目', effect: 'none' }], { skipReview: true, verify: false })
+  await engine.runSteps([{ action: 'right_click', text: '项目', effect: 'none' }], { skipReview: true, verify: false })
+  assert.deepEqual(browserClicks.map((c) => [c.button, c.count]), [['left', 2], ['right', 1]])
+  assert.equal(driver.calls.some((c) => c[0] === 'click' || c[0] === 'double_click' || c[0] === 'right_click'), false, 'must not fall back to OS mouse when CDP text lane matched')
+})
+
+test('browser_ref sensitive flag is preserved in execution trace and skipped by recording', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.uia = async () => []
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  let clicked = 0
+  const browser = {
+    enabled: true,
+    async attachForForeground() { return {} },
+    current() { return { observationId: 'obs1' } },
+    async observe() { return { observationId: 'obs1' } },
+    resolveRef(ref) { return { item: { ref, name: '[password field]', role: 'edit', sensitive: true } } },
+    async clickRef() { clicked += 1 },
+  }
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false, browser })
+  const out = await engine.runSteps([{ action: 'click', browser_ref: 'b1_1', effect: 'none' }], { skipReview: true, verify: false })
+  assert.equal(clicked, 1)
+  assert.equal(out.trace?.[0]?.item?.sensitive, true)
+  const rec = new WorkflowRecorder({ goal: 'focus password' })
+  rec.addCall({
+    trace: out.trace,
+    beforeObs: { title: 'app', window: '1', items: [] },
+    afterObs: { title: 'app', window: '1', items: [] },
+  })
+  assert.equal(rec.steps.length, 0, 'sensitive browser targets must never be recorded')
+})
+
+test('browser click-by-text preserves sensitive flag in trace and skips recording', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.uia = async () => []
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  let clicked = 0
+  const browser = {
+    enabled: true,
+    async attachForForeground() { return {} },
+    current() { return { observationId: 'obs1' } },
+    async observe() { return { observationId: 'obs1' } },
+    findRefByText(text) {
+      return text === '[password field]' ? { ref: 'b1_1', name: '[password field]', role: 'edit', sensitive: true } : null
+    },
+    async clickRef() { clicked += 1 },
+  }
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false, browser })
+  const out = await engine.runSteps([{ action: 'click', text: '[password field]', effect: 'none' }], { skipReview: true, verify: false })
+  assert.equal(clicked, 1)
+  assert.equal(out.trace?.[0]?.item?.sensitive, true)
+  const rec = new WorkflowRecorder({ goal: 'focus password' })
+  rec.addCall({
+    trace: out.trace,
+    beforeObs: { title: 'app', window: '1', items: [] },
+    afterObs: { title: 'app', window: '1', items: [] },
+  })
+  assert.equal(rec.steps.length, 0, 'sensitive browser text targets must never be recorded')
+})
+
+test('WorkflowRecorder skips sensitive-looking controls even without a sensitive flag', () => {
+  const rec = new WorkflowRecorder({ goal: 'sign in' })
+  rec.addCall({
+    trace: [{
+      action: 'click',
+      step: { action: 'click', effect: 'none' },
+      item: { name: 'Password', role: 'edit', automationId: 'passwordInput', x: 120, y: 240, w: 40, h: 20, target: { window: '1' } },
+      result: 'Clicked Password', mutated: true, windowTitle: 'app', windowId: '1',
+    }],
+    beforeObs: { title: 'app', window: '1', items: [] },
+    afterObs: { title: 'app', window: '1', items: [] },
+  })
+  assert.equal(rec.steps.length, 0, 'sensitive control names/automationIds must never enter a workflow draft')
+})
+
+test('recording a setValue keeps non-sensitive target coordinates for replay fallback', () => {
+  const rec = new WorkflowRecorder({ goal: 'fill field' })
+  rec.addCall({
+    beforeObs: { title: 'app', window: '1', items: [] },
+    afterObs: { title: 'app', window: '1', items: [] },
+    trace: [{
+      action: 'setValue',
+      step: { action: 'setValue', text: 'hello', effect: 'none' },
+      item: { name: '输入框', role: 'edit', x: 120, y: 240, w: 40, h: 20, target: { window: '1' } },
+      result: 'Done', mutated: true, windowTitle: 'app', windowId: '1',
+    }],
+  })
+  assert.equal(rec.steps.length, 1)
+  assert.equal(rec.steps[0].selector.name, '输入框')
+  assert.deepEqual(rec.steps[0].coords, { x: 120, y: 240 })
+})
+
+test('regionPx treats numeric string coordinates as numbers instead of string concatenation', () => {
+  const guard = new Guard({ driver: mockDriver(), bounds: BOUNDS, review: 'never', settle: 0 })
+  const rect = guard.regionPx({ action: 'box', x: '100', y: '200', w: '300', h: '400' })
+  assert.deepEqual(rect, { x: 100, y: 200, w: 300, h: 400 })
+})
+
+test('variable binding keeps an earlier stale expectation match after checking later unrelated inputs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-var-multi-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'multi-input', draft: false, goal: 'x',
+    steps: [
+      { action: 'type', text: 'a', field: 'one', effect: 'none', windowTitle: 'app', windowId: '1', expect: { stable: true } },
+      { action: 'type', text: 'zz', field: 'two', effect: 'none', windowTitle: 'app', windowId: '1', expect: { stable: true } },
+      { action: 'press', text: 'enter', effect: 'none', windowTitle: 'app', windowId: '1', expect: { text: '搜索 a', ocr: true } },
+    ],
+  })
+  const waits = []
+  const guard = {
+    observation: { window: '1', title: 'app', items: [] }, ocr: null,
+    async map() { return guard.observation },
+    async refreshOcr() { return { lines: [] } },
+  }
+  await workflow('run workflow multi-input {"one":"x","two":"y"}', {
+    directory: dir, guard, check: () => {},
+    runStep: async (step) => {
+      if (step.action === 'waitFor') waits.push(step.expect)
+      return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' }
+    },
+  })
+  assert.equal(waits.some((e) => e && e.text === '搜索 a'), false, 'stale expectation must stay degraded despite later unrelated input')
+  assert.ok(waits.some((e) => e && e.stable === true))
+})
+
+test('recording a setValue with empty text keeps the clear-field step', () => {
+  const rec = new WorkflowRecorder({ goal: 'clear field' })
+  rec.addCall({
+    beforeObs: { title: 'app', window: '1', items: [] },
+    afterObs: { title: 'app', window: '1', items: [] },
+    trace: [{
+      action: 'setValue',
+      step: { action: 'setValue', text: '', effect: 'none' },
+      item: { name: '输入框', role: 'edit', x: 120, y: 240, w: 40, h: 20, target: { window: '1' } },
+      result: 'Set value', mutated: true, windowTitle: 'app', windowId: '1',
+    }],
+  })
+  assert.equal(rec.steps.length, 1)
+  assert.equal(rec.steps[0].action, 'setValue')
+  assert.equal(rec.steps[0].text, '')
+})
+
+test('regionPx rejects a partial drag region instead of returning NaN coordinates', () => {
+  const guard = new Guard({ driver: mockDriver(), bounds: BOUNDS, review: 'never', settle: 0 })
+  assert.equal(guard.regionPx({ action: 'drag', x: 100, w: 200 }), null)
+})
+
+test('regionPx rejects partial click coordinates instead of returning NaN coordinates', () => {
+  const guard = new Guard({ driver: mockDriver(), bounds: BOUNDS, review: 'never', settle: 0 })
+  assert.equal(guard.regionPx({ action: 'click', x: 100 }), null)
+  assert.equal(guard.regionPx({ action: 'click', x: 100, y: 'bad' }), null)
+})
+
+test('setValue fallback for an empty value selects all and deletes instead of typing empty text', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-setvalue-clear-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'setvalue-clear', goal: 'x', windowTitle: '主窗口',
+    steps: [{ action: 'setValue', text: '', effect: 'none', windowTitle: '主窗口', windowId: '100', selector: { name: '输入框', role: 'edit' }, coords: { x: 100, y: 100 }, expect: { stable: true } }],
+  })
+  const guard = {
+    observation: { window: '100', title: '主窗口', items: [] }, ocr: null,
+    async map() { return guard.observation },
+    async refreshOcr() { return { lines: [] } },
+  }
+  const calls = []
+  const runStep = async (step) => { calls.push(step); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } }
+  await workflow('run workflow setvalue-clear', { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(calls.some((c) => c.action === 'type'), false, 'must not type empty text')
+  assert.deepEqual(calls.filter((c) => c.action === 'press').map((c) => c.text), ['ctrl+a', 'delete'])
+})
+
+test('single-variable named input keeps commas and equals signs in the literal value', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-single-comma-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'single-comma', goal: 'x',
+    steps: [{ action: 'type', text: 'cats', field: 'query', effect: 'none', windowTitle: 'app', windowId: '1', expect: { stable: true } }],
+  })
+  const types = []
+  const guard = { observation: { window: '1', title: 'app', items: [] }, ocr: null, async map() { return guard.observation }, async refreshOcr() { return { lines: [] } } }
+  const runStep = async (step) => { if (step.action === 'type') types.push(step.text); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } }
+  await workflow('run workflow single-comma with query=hello, b=2', { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(types.pop(), 'hello, b=2')
+})
+
+test('live preflight clears stale focus when the focus probe fails', async () => {
+  const driver = mockDriver()
+  driver.foreground = async () => ({ hwnd: '100', title: 'app', process: 'app' })
+  let failFocus = false
+  driver.focus = async () => {
+    if (failFocus) throw Error('focus probe failed')
+    return { hwnd: '100', rect: [0, 0, 1000, 1000], field: { name: '密码', role: 'edit', sensitive: true, rect: [10, 10, 200, 30] } }
+  }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  await guard.before({ action: 'press', text: 'tab', effect: 'none' }, { light: true })
+  assert.equal(guard.focusBefore?.field?.sensitive, true)
+  failFocus = true
+  await guard.before({ action: 'type', text: 'hello', effect: 'none' }, { light: true })
+  assert.equal(guard.focusBefore, null, 'light live path must not keep a stale sensitive focus')
+  guard.focusBefore = { hwnd: '100', field: { name: '旧密码', sensitive: true } }
+  await guard.assertAllowed({ action: 'type', text: 'hello', effect: 'none' })
+  assert.equal(guard.focusBefore, null, 'local fast path must not keep a stale focus')
+})
+
+test('multi-variable named input keeps unknown name=value text inside a field value', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-multi-named-comma-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'multi-named-comma', goal: 'x',
+    steps: [
+      { action: 'type', text: 'cats', field: 'one', effect: 'none', windowTitle: 'app', windowId: '1', expect: { stable: true } },
+      { action: 'type', text: 'dogs', field: 'two', effect: 'none', windowTitle: 'app', windowId: '1', expect: { stable: true } },
+    ],
+  })
+  const types = []
+  const guard = { observation: { window: '1', title: 'app', items: [] }, ocr: null, async map() { return guard.observation }, async refreshOcr() { return { lines: [] } } }
+  const runStep = async (step) => { if (step.action === 'type') types.push(step.text); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } }
+  await workflow('run workflow multi-named-comma with one=hello, note=1, two=world', { directory: dir, guard, runStep, check: () => {} })
+  assert.deepEqual(types, ['hello, note=1', 'world'])
+})
+
+test('an executed but unrecordable action marks the previous recorded step as visually stable only', () => {
+  const rec = new WorkflowRecorder({ goal: 'x' })
+  rec.addCall({
+    beforeObs: { title: 'app', window: '1', items: [{ name: '打开', role: 'button', x: 10, y: 10 }] },
+    afterObs: { title: 'app', window: '1', items: [{ name: '打开', role: 'button', x: 10, y: 10 }, { name: '新控件', role: 'text', x: 20, y: 20 }] },
+    trace: [
+      { action: 'click', step: { action: 'click', text: '打开', x: 10, y: 10, effect: 'none' }, item: { name: '打开', role: 'button', x: 10, y: 10 }, result: 'Clicked', mutated: true, windowTitle: 'app', windowId: '1' },
+      { action: 'drag', step: { action: 'drag', x: 1, y: 2, w: 'bad', h: 4, effect: 'none' }, item: null, result: 'Dragged', mutated: true, windowTitle: 'app', windowId: '1' },
+    ],
+  })
+  assert.equal(rec.steps.length, 1)
+  assert.deepEqual(rec.steps[0].expect, { stable: true })
+})
+
+test('regionPx rejects non-numeric drag coordinates instead of returning NaN', () => {
+  const guard = new Guard({ driver: mockDriver(), bounds: BOUNDS, review: 'never', settle: 0 })
+  assert.equal(guard.regionPx({ action: 'drag', x: 'bad', y: 10, w: 20, h: 30 }), null)
+})
+
+test('findLabel accepts OCR lines when window handle type differs from the observation', () => {
+  const guard = new Guard({ driver: mockDriver(), bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.ocr = { window: '100', at: Date.now(), lines: [{ name: '确定', role: 'ocr-text', x: 10, y: 20, w: 40, h: 20 }] }
+  const hit = guard.findLabel('确定', { window: 100, items: [] })
+  assert.equal(hit?.name, '确定')
+})
+
+test('OCR cache reuses and hints entries when window handles differ only by type', async () => {
+  const driver = mockDriver()
+  let ocrCalls = 0
+  driver.foreground = async () => ({ hwnd: 100, title: 'app' })
+  driver.ocr = async () => { ocrCalls += 1; return { lines: [] } }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  const cached = { window: '100', screenKey: '0,0,1000,1000', at: Date.now(), lines: [{ name: '确定' }] }
+  guard.ocr = cached
+  assert.equal(await guard.refreshOcr(), cached, 'fresh cache for the same hwnd should be reused')
+  assert.equal(ocrCalls, 0)
+  guard.observation = { window: 100, title: 'app', items: [] }
+  assert.equal(guard.ocrHint(), cached, 'ocrHint should accept the same hwnd across string/number types')
+  guard.observation = null
+  assert.equal(guard.ocrHint(), null, 'ocrHint must fail closed when there is no current observation')
+  driver.foreground = async () => ({ title: 'app' }) // no hwnd available
+  delete cached.window
+  guard.ocr = cached
+  const refreshed = await guard.refreshOcr()
+  assert.equal(ocrCalls, 1, 'OCR cache must not be reused when both window ids are missing')
+  assert.notEqual(refreshed, cached)
+})
+
+test('waitFor change ignores a region with non-numeric coordinates', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  const regions = []
+  driver.markScreen = async () => ({ left: 0, top: 0, width: 1000, height: 1000 })
+  driver.diffMark = async (region) => {
+    regions.push(region)
+    return { changed: 80, total: 1000, ratio: 0.08, mismatch: false }
+  }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const out = await engine.runSteps([
+    { action: 'waitFor', expect: { change: true }, x: 'bad', y: 100, w: 400, h: 300, timeoutMs: 800, intervalMs: 50, effect: 'none' },
+  ], { skipReview: true, verify: false })
+  assert.ok(regions.length >= 1)
+  assert.equal(regions[0], undefined, 'invalid region coordinates must fall back to full-screen diff')
+  assert.match(out.result, /waitFor satisfied.*screen changed/)
 })

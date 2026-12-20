@@ -483,7 +483,14 @@ if ($data.selftest) {
 if (Test-Path -LiteralPath $pidFile) {
   try {
     $old = [int](Get-Content -LiteralPath $pidFile -Raw -ErrorAction SilentlyContinue)
-    if ($old -gt 0 -and $old -ne $PID) { Stop-Process -Id $old -Force -ErrorAction SilentlyContinue }
+    if ($old -gt 0 -and $old -ne $PID) {
+      # Only replace a process that is still this takeover helper: a stale pid
+      # file after a crash may point at an unrelated recycled PID.
+      $oldProc = Get-CimInstance Win32_Process -Filter "ProcessId=$old" -ErrorAction SilentlyContinue
+      if ($oldProc -and ([string]$oldProc.CommandLine -match 'takeover\.ps1')) {
+        Stop-Process -Id $old -Force -ErrorAction SilentlyContinue
+      }
+    }
   } catch {}
 }
 [System.IO.File]::WriteAllText($pidFile, [string]$PID, (New-Object System.Text.UTF8Encoding($false)))

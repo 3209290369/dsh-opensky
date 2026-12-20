@@ -150,8 +150,13 @@ if ($data.selftest) {
 $pidFile = Join-Path $env:TEMP 'dsh-opensky-overlay.pid'
 if (Test-Path $pidFile) {
   try {
-    $old = [int](Get-Content $pidFile -ErrorAction SilentlyContinue)
-    if ($old -gt 0 -and $old -ne $PID) { Stop-Process -Id $old -Force -ErrorAction SilentlyContinue }
+    $old = [int](Get-Content -LiteralPath $pidFile -ErrorAction SilentlyContinue)
+    if ($old -gt 0 -and $old -ne $PID) {
+      $oldProc = Get-CimInstance Win32_Process -Filter "ProcessId=$old" -ErrorAction SilentlyContinue
+      if ($oldProc -and ([string]$oldProc.CommandLine -match 'overlay\.ps1')) {
+        Stop-Process -Id $old -Force -ErrorAction SilentlyContinue
+      }
+    }
   } catch {}
 }
 Set-Content -Path $pidFile -Value $PID -ErrorAction SilentlyContinue

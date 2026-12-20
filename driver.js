@@ -65,21 +65,33 @@ const winApps = {
   },
 }
 
-function folderPath(name) {
-  const home = process.env.USERPROFILE || ''
-  const map = {
-    desktop: join(home, 'Desktop'),
-    downloads: join(home, 'Downloads'),
-    documents: join(home, 'Documents'),
-    pictures: join(home, 'Pictures'),
-    videos: join(home, 'Videos'),
-  }
-  return map[name]
+const SHELL_FOLDERS = {
+  desktop: 'shell:Desktop',
+  downloads: 'shell:Downloads',
+  documents: 'shell:Personal',
+  pictures: 'shell:My Pictures',
+  videos: 'shell:My Video',
 }
 
-function spawnDetached(file, args) {
+function folderPath(name) {
+  const home = process.env.USERPROFILE || ''
+  const oneDrive = process.env.OneDrive || join(home, 'OneDrive')
+  const map = {
+    desktop: 'Desktop',
+    downloads: 'Downloads',
+    documents: 'Documents',
+    pictures: 'Pictures',
+    videos: 'Videos',
+  }
+  const label = map[name]
+  if (!label) return ''
+  const candidates = [join(home, label), join(oneDrive, label)]
+  return candidates.find((p) => p && existsSync(p)) || candidates[0]
+}
+
+function spawnDetached(file, args, spawnImpl = spawn, options = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(file, args, { detached: true, stdio: 'ignore', windowsHide: true, shell: false })
+    const child = spawnImpl(file, args, { detached: true, stdio: 'ignore', windowsHide: true, shell: false, ...options })
     child.once('error', reject)
     child.once('spawn', () => {
       child.unref()
@@ -128,6 +140,16 @@ export class WindowsDriver {
     this.cancelled = false
     this.cancelReason = null
     this.suppressBorrow = false
+    this.shortcutScan = null
+  }
+
+  // Kill and settle a one-shot background shortcut scan (if any).
+  cancelShortcutScan() {
+    const scan = this.shortcutScan
+    if (!scan) return
+    this.shortcutScan = null
+    try { scan.child?.kill() } catch {}
+    try { scan.finish(null) } catch {}
   }
 
   async start() {
@@ -205,8 +227,12 @@ export class WindowsDriver {
   }
 
   stop() {
+    this.cancelShortcutScan()
     const child = this.child
     this.child = null
+    // A restarted helper must re-read monitor layout/DPI: never serve the
+    // dead helper's 4-second info cache after stop/abort.
+    this.infoCache = null
     // A direct stop (dispose / restart) must also mark the driver dead;
     // otherwise ensureDriver() keeps reusing the cached bounds with no helper.
     // abortHost() already set its own reason/cancelled flag before calling us.
@@ -225,10 +251,8 @@ export class WindowsDriver {
         try { waiter.reject(err) } catch {}
       }
     }
-    try {
-      child?.stdin?.end()
-      child?.kill()
-    } catch {}
+    try { child?.stdin?.end() } catch {}
+    try { child?.kill() } catch {}
   }
 
   // Mark the current PowerShell host dead, kill it immediately and fail every
@@ -251,17 +275,24 @@ export class WindowsDriver {
   // alive or chain further actions).
   cancelPending(reason = 'Cancelled') {
     const msg = String(reason || 'Cancelled')
+    this.cancelShortcutScan()
     const err = Error(msg)
     const waiters = [...this.pending.values()]
     this.pending.clear()
-    this.suppressBorrow = true
     // The PowerShell host is single-threaded: cancelling while any RPC is in
     // flight may leave it stuck on that request (InvokePattern, UIA, ...).
     // Mark it for restart so the next call gets a fresh helper instead of
-    // hanging until the next RPC timeout.
+    // hanging until the next RPC timeout. Only suppress borrow cleanup when a
+    // host RPC was actually cancelled; with no in-flight call the host is still
+    // healthy and the active withBorrow() finally block must be allowed to
+    // release the pointer/foreground it borrowed.
     if (waiters.length) {
-      this.cancelled = true
-      this.cancelReason = msg
+      this.suppressBorrow = true
+      // The helper is single-threaded: if it was stuck inside the cancelled
+      // RPC it would otherwise stay alive as an orphaned PowerShell process
+      // until the next cold start or plugin dispose. Kill it immediately so
+      // the next call starts clean and no process is left holding UIA/COM state.
+      this.abortHost(msg)
     }
     for (const waiter of waiters) {
       try { waiter.reject(err) } catch {}
@@ -303,6 +334,7 @@ export class WindowsDriver {
   }
 
   async info({ fresh = false } = {}) {
+    if (this.cancelled) throw Error(this.cancelReason || 'desktop helper stopped')
     if (!fresh && this.infoCache && Date.now() - this.infoCache.at < 4000) return this.infoCache.value
     const value = await this.call('info')
     this.infoCache = { at: Date.now(), value }
@@ -347,13 +379,17 @@ export class WindowsDriver {
 
   // After launching an app/URL, wait until a different window (or a new title)
   // comes to the foreground, up to timeoutMs. Returns the new foreground or null.
-  async waitForForegroundChange(prev, timeoutMs = 5000) {
+  async waitForForegroundChange(prev, timeoutMs = 5000, check = null) {
     const until = performance.now() + timeoutMs
     while (performance.now() < until) {
-      await delay(150)
+      check?.()
       let fg = null
       try { fg = await this.foreground() } catch {}
-      if (fg && fg.hwnd && (!prev || fg.hwnd !== prev.hwnd || fg.title !== prev.title)) return fg
+      if (fg && fg.hwnd && (!prev || String(fg.hwnd) !== String(prev.hwnd) || fg.title !== prev.title)) return fg
+      check?.()
+      const left = until - performance.now()
+      if (left <= 0) break
+      await delay(Math.min(120, left))
     }
     return null
   }
@@ -365,6 +401,86 @@ export class WindowsDriver {
   async uia({ maxItems = 48, maxNodes = 400, hwnd } = {}) {
     const out = await this.call('uia', { maxItems, maxNodes, ...(hwnd ? { hwnd: String(hwnd) } : {}) })
     return Array.isArray(out?.items) ? out.items : out?.items ? [out.items] : []
+  }
+
+  // Bounded UIA menu/ribbon accelerator scan for the foreground window. Runs in
+  // its own one-shot PowerShell process: expanding menus can take up to 1.5s and
+  // must never sit in front of snapshots/input in the single-threaded RPC host.
+  // Resolves null on failure/cancellation so callers keep the static card.
+  shortcuts({ maxItems = 160, maxNodes = 600, maxMs = 1500, hwnd } = {}) {
+    if (this.cancelled) return Promise.resolve(null)
+    const clamp = (v, lo, hi, fallback) => {
+      const n = Number(v)
+      return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : fallback
+    }
+    const scanMs = clamp(maxMs, 100, 5000, 1500)
+    this.cancelShortcutScan()
+    return new Promise((resolve) => {
+      let settled = false
+      let outBuf = ''
+      let timer = null
+      let child = null
+      const finish = (value) => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        if (this.shortcutScan?.finish === finish) this.shortcutScan = null
+        resolve(value)
+      }
+      try {
+        child = this.spawnImpl(
+          powershellPath(),
+          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', hostScript, '-Shortcuts'],
+          { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+        )
+      } catch {
+        finish(null)
+        return
+      }
+      if (!child) { finish(null); return }
+      this.shortcutScan = { child, finish }
+      timer = setTimeout(() => {
+        try { child.kill() } catch {}
+        finish(null)
+      }, Math.max(5000, scanMs + 3500))
+      timer.unref?.()
+      child.stdout?.on?.('data', (chunk) => {
+        outBuf = (outBuf + chunk.toString()).slice(-200000)
+      })
+      child.stderr?.on?.('data', () => {})
+      child.stdin?.on?.('error', () => {})
+      child.on?.('error', () => finish(null))
+      child.on?.('close', () => {
+        const lines = outBuf.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).reverse()
+        let out = null
+        for (const line of lines) {
+          if (!line.startsWith('{')) continue
+          try { out = JSON.parse(line); break } catch {}
+        }
+        if (!out) { finish(null); return }
+        const shortcuts = Array.isArray(out.shortcuts) ? out.shortcuts : out.shortcuts ? [out.shortcuts] : []
+        finish({
+          shortcuts,
+          scanned: Number(out.scanned) || 0,
+          expanded: Number(out.expanded) || 0,
+          truncated: out.truncated === true,
+          stale: out.stale === true,
+          ms: Number(out.ms) || 0,
+        })
+      })
+      try {
+        child.stdin?.write(JSON.stringify({
+          maxItems: clamp(maxItems, 1, 500, 160),
+          maxNodes: clamp(maxNodes, 20, 2000, 600),
+          maxMs: scanMs,
+          ...(hwnd ? { hwnd: String(hwnd) } : {}),
+        }) + '\n')
+        child.stdin?.end()
+      } catch {
+        try { child.kill() } catch {}
+        finish(null)
+      }
+    })
   }
 
   // Trigger a button/hyperlink/tab directly through UI Automation InvokePattern
@@ -381,10 +497,15 @@ export class WindowsDriver {
         ...(targetHwnd ? { targetHwnd: String(targetHwnd) } : {}),
       }, 8000)) === true
     } catch (e) {
+      const msg = String(e?.message || '')
       // Timeout means the app may still be processing the invoke: do NOT let
       // the caller fall back to a mouse click (that could double-activate).
-      if (/timed out/i.test(String(e?.message || ''))) return null
-      return false
+      if (/timed out/i.test(msg)) return null
+      // Only failures that prove the pattern never ran are safe to downgrade
+      // to a normal mouse click. Transport / helper / cancellation errors are
+      // ambiguous and must propagate so the engine never clicks twice.
+      if (/that control handle is stale|no InvokePattern|no longer exists|not available|element.*gone/i.test(msg)) return false
+      throw e
     }
   }
 
@@ -405,7 +526,11 @@ export class WindowsDriver {
       const msg = String(e?.message || '')
       if (/timed out/i.test(msg)) return null
       if (/password|sensitive/i.test(msg)) throw Error(msg)
-      return false
+      // A stale handle or removed element definitely did not receive a value;
+      // other thrown errors (helper closed, write failed, cancelled) are
+      // ambiguous after a possible SetValue and must not invite a retype.
+      if (/that control handle is stale|no ValuePattern|no longer exists|not available|element.*gone/i.test(msg)) return false
+      throw e
     }
   }
 
@@ -581,17 +706,18 @@ export class WindowsDriver {
   }
 
   async type(text) {
-    if (!text) return
+    const value = text == null ? '' : String(text)
+    if (!value) return
     // Send in bounded chunks so a huge string never overflows the helper pipe
     // line. Never cut a UTF-16 surrogate pair across chunk boundaries.
-    for (let i = 0; i < text.length;) {
-      let end = Math.min(i + 4000, text.length)
-      if (end < text.length) {
-        const code = text.charCodeAt(end - 1)
+    for (let i = 0; i < value.length;) {
+      let end = Math.min(i + 4000, value.length)
+      if (end < value.length) {
+        const code = value.charCodeAt(end - 1)
         if (code >= 0xd800 && code <= 0xdbff) end -= 1
       }
-      if (end <= i) end = Math.min(i + 4002, text.length)
-      await this.call('type', { text: text.slice(i, end) }, 60000)
+      if (end <= i) end = Math.min(i + 4002, value.length)
+      await this.call('type', { text: value.slice(i, end) }, 60000)
       i = end
     }
   }
@@ -645,43 +771,74 @@ export class WindowsDriver {
   }
 
   async openProgram(name) {
+    const launch = (file, args) => spawnDetached(file, args, this.spawnImpl)
+    // Pass the target through an environment variable instead of embedding it
+    // in the `cmd /c` text. cmd expands `%VAR%` inside quotes, and Node's CRT
+    // argument quoting mangles manual quotes around `&`/spaces; keeping the
+    // command line constant and reading the value from the environment makes
+    // URLs such as `?a=1&b=2` and `%20` / `%PATH%` survive verbatim.
+    const shellOpen = (target) => spawnDetached(
+      'cmd.exe',
+      ['/d', '/v:off', '/c', 'start "" "%DSH_OPENSKY_OPEN_TARGET%"'],
+      this.spawnImpl,
+      {
+        windowsVerbatimArguments: true,
+        env: { ...process.env, DSH_OPENSKY_OPEN_TARGET: target },
+      },
+    )
     // URLs and absolute paths are opened directly.
     if (/^https?:\/\//i.test(name)) {
-      // Defense in depth: this goes through `cmd /c start "" "<url>"`.
+      // Defense in depth: this goes through the shell as a quoted argument.
       if (/[\u0000-\u001f\u007f"]/.test(name)) throw Error('Refusing to open a URL containing quotes or control characters.')
-      await spawnDetached('cmd.exe', ['/c', 'start', '', `"${name}"`])
+      await shellOpen(name)
       return
     }
     if (/^[a-zA-Z]:[\\/]|^\\\\/.test(name)) {
+      if (/[\u0000-\u001f\u007f"]/.test(name)) throw Error('Refusing to open a path containing quotes or control characters.')
       if (!existsSync(name)) throw Error('That path does not exist: ' + name)
-      await spawnDetached(name, [])
+      let isDir = false
+      let stat = null
+      try { stat = statSync(name); isDir = stat.isDirectory() } catch {}
+      // CreateProcess can only launch executables directly. Launching a folder,
+      // document (.txt/.pdf/.docx/...) or shortcut with spawn(file) fails with
+      // ENOENT/EINVAL, so hand those to the shell exactly like a double-click.
+      if (!isDir && stat?.isFile() && /\.(?:exe|com)$/i.test(name)) await launch(name, [])
+      else if (isDir) await launch('explorer.exe', [name])
+      else await shellOpen(name)
       return
     }
     if (name === 'browser') {
-      await spawnDetached('cmd.exe', ['/c', 'start', '', 'https://www.google.com'])
+      await shellOpen('https://www.google.com')
       return
     }
     if (name === 'doubao') {
       const exe = process.env.DOUBAO_PATH || doubaoPath()
       if (!exe) throw Error('豆包 (Doubao) was not found on this computer. Open https://www.doubao.com/chat/ in the browser instead.')
-      if (exe.toLowerCase().endsWith('.lnk')) await spawnDetached('cmd.exe', ['/c', 'start', '', `"${exe}"`])
-      else await spawnDetached(exe, [])
+      if (exe.toLowerCase().endsWith('.lnk')) {
+        if (/[\u0000-\u001f\u007f"]/.test(exe)) throw Error('Refusing to open a shortcut path containing quotes or control characters.')
+        await shellOpen(exe)
+      }
+      else await launch(exe, [])
       return
     }
     if (folders.includes(name)) {
       const dir = folderPath(name)
-      if (!dir || !existsSync(dir)) throw Error('Could not open the ' + name + ' folder.')
-      await spawnDetached('explorer.exe', [dir])
+      // OneDrive / policy-redirected known folders (Desktop, Documents…) may
+      // not live under %USERPROFILE%\<Name>. Fall back to the Explorer shell
+      // namespace so "open desktop/documents" still works instead of failing.
+      if (dir && existsSync(dir)) await launch('explorer.exe', [dir])
+      else if (SHELL_FOLDERS[name]) await launch('explorer.exe', [SHELL_FOLDERS[name]])
+      else throw Error('Could not open the ' + name + ' folder.')
       return
     }
     if (windowsApps.includes(name)) {
       const app = winApps[name]
       if (app.start) {
-        await spawnDetached('cmd.exe', ['/c', 'start', '', app.start])
+        await shellOpen(app.start)
         return
       }
       if (app.appId) {
-        await spawnDetached('explorer.exe', ['shell:AppsFolder\\' + app.appId])
+        await launch('explorer.exe', ['shell:AppsFolder\\' + app.appId])
         return
       }
       const roots = new Set([process.env.ProgramFiles, process.env.ProgramW6432, process.env['ProgramFiles(x86)']].filter(Boolean))
@@ -690,16 +847,16 @@ export class WindowsDriver {
       if (app.user && process.env.LOCALAPPDATA) candidates.push(join(process.env.LOCALAPPDATA, ...app.user.split('/')))
       const file = candidates.find((p) => existsSync(p))
       if (!file) throw Error(name[0].toUpperCase() + name.slice(1) + ' was not found in a standard Windows installation.')
-      await spawnDetached(file, [])
+      await launch(file, [])
       return
     }
     const target = programs[name]?.[1]
     if (!target) throw Error('Unsupported app')
     if (/^[a-z]+:/i.test(target) && !target.endsWith('.exe')) {
-      await spawnDetached('cmd.exe', ['/c', 'start', '', target])
+      await shellOpen(target)
       return
     }
-    await spawnDetached('cmd.exe', ['/c', 'start', '', target])
+    await shellOpen(target)
   }
 
   async pause(ms) {

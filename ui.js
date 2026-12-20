@@ -70,6 +70,8 @@ export function askPanel(payload, signal) {
       try { child?.kill() } catch {}
       done('cancelled')
     }
+    // Do not flash an approval window when the caller has already cancelled.
+    if (signal?.aborted) { done('cancelled'); return }
     try {
       child = spawn(powershellPath(), psArgs('approval.ps1', encode(payload)), {
         stdio: 'ignore',
@@ -79,7 +81,6 @@ export function askPanel(payload, signal) {
       done('error')
       return
     }
-    if (signal?.aborted) return onAbort()
     try { signal?.addEventListener?.('abort', onAbort, { once: true }) } catch {}
     child.on('error', () => done('error'))
     child.on('exit', (code) => {

@@ -13,6 +13,7 @@ import { validate, maxSteps, appNames } from './commands.js'
 import { effects } from './cost.js'
 import { RESIDENT_SHORTCUTS } from './app-shortcuts.js'
 import { WorkflowRecorder, saveWorkflowDraft } from './workflows.js'
+import { isSensitiveControl, safeControlName } from './policy.js'
 
 export const desktopParameters = {
   type: 'object',
@@ -207,7 +208,9 @@ export function extractGoalConstraints(goal) {
   return out
 }
 
-function compactStepLabel(s) {
+// Memory summaries are kept on disk and replayed to the model later; record
+// only the shape of typed/setValue input, never the raw characters.
+export function compactStepLabel(s) {
   if (!s || typeof s !== 'object') return '?'
   const a = s.action || '?'
   if (a === 'click') {
@@ -222,8 +225,8 @@ function compactStepLabel(s) {
     if (s.id != null) return `${a} #${s.id}`
     return `${a} (${s.x ?? '-'},${s.y ?? '-'})`
   }
-  if (a === 'type') return `type "${clipText(s.text, 56)}"`
-  if (a === 'setValue') return `setValue #${s.id ?? '?'} "${clipText(s.text, 48)}"`
+  if (a === 'type') return `type ${String(s.text ?? '').length} chars`
+  if (a === 'setValue') return `setValue #${s.id ?? '?'} ${String(s.text ?? '').length} chars`
   if (a === 'press') return `press ${s.text}${s.repeat ? ` x${s.repeat}` : ''}`
   if (a === 'scroll') return `scroll ${s.dy ?? ''}`.trim()
   if (a === 'wait') return `wait ${s.seconds ?? 0.4}s`
@@ -281,8 +284,10 @@ export class LiveRunner {
     this.fastStream = fastStream
     this.transport = transport || (fastStream ? 'direct' : 'dsh')
     // Screenshot bytes by attachment ref so the direct transport can inline
-    // them without DSH's attachment re-encoding step.
-    this.imageData = new WeakMap()
+    // them without DSH's attachment re-encoding step. Map (not WeakMap): DSH
+    // refs may be objects or strings; a WeakMap silently throws on a string ref
+    // (the catch below would drop the image from every direct-transport call).
+    this.imageData = new Map()
     this.baseline = null
     this.busy = false // true while our own desktop call is executing (watcher must not see our own input as takeover)
     this.currentObsId = null
@@ -629,20 +634,43 @@ export class LiveRunner {
   formatControls(items, limit = 30, maxChars = 1100) {
     if (!Array.isArray(items) || !items.length) return ''
     const seen = new Set()
+    // Reserve every explicit positive id before filling gaps, matching
+    // Guard.adoptSnapshot() so the printed #N cannot collide with/swallow an
+    // id that appears later in the item list.
+    const reservedIds = new Set()
+    for (const it of items) {
+      const rawId = it?.id
+      const idNum = typeof rawId === 'number'
+        ? rawId
+        : (typeof rawId === 'string' && /^[1-9]\d*$/.test(rawId.trim()) ? Number(rawId) : NaN)
+      const raw = Number.isInteger(idNum) && idNum > 0 ? idNum : null
+      if (raw != null) reservedIds.add(raw)
+    }
+    const usedIds = new Set()
     const out = []
     let focusLine = ''
     for (let i = 0; i < items.length; i++) {
       const it = items[i]
-      const name = String(it?.name ?? '').replace(/\s+/g, ' ').trim()
+      const rawName = String(it?.name ?? '').replace(/\s+/g, ' ').trim()
+      const role = String(it?.role ?? '').toLowerCase()
+      // Enforce sensitive-field redaction here too: items can come from older
+      // host helpers or tests that omit the isPassword/sensitive flag, and raw
+      // control names must never reach the model or the focus hint.
+      const secObj = {
+        name: rawName, role,
+        automationId: it?.automationId || '',
+        sensitive: it?.sensitive === true,
+        isPassword: it?.isPassword === true,
+      }
+      const sensitive = isSensitiveControl(secObj)
+      const name = sensitive ? safeControlName(secObj) : rawName
       if (!name || name.length > 48) continue
       const w = Number(it.w) || 0
       const h = Number(it.h) || 0
       if (w < 3 || h < 3 || w * h > 800000) continue
       const x = Math.round(Number(it.x) || 0)
       const y = Math.round(Number(it.y) || 0)
-      const role = String(it?.role ?? '').toLowerCase()
       const editable = role === 'edit' || role === 'document' || role === 'combobox'
-      const sensitive = it?.sensitive === true
       const settable = it?.settable === true
       const focused = it?.focused === true
       if (focused && editable && !focusLine) {
@@ -653,7 +681,16 @@ export class LiveRunner {
       const key = `${name.toLowerCase()}@${Math.round(x / 15)},${Math.round(y / 15)}`
       if (seen.has(key)) continue
       seen.add(key)
-      const id = Number.isInteger(Number(it?.id)) && Number(it.id) > 0 ? Number(it.id) : out.length + 1
+      const rawId = it?.id
+      const idNum2 = typeof rawId === 'number'
+        ? rawId
+        : (typeof rawId === 'string' && /^[1-9]\d*$/.test(rawId.trim()) ? Number(rawId) : NaN)
+      let id = Number.isInteger(idNum2) && idNum2 > 0 && !usedIds.has(idNum2) ? idNum2 : null
+      if (id == null) {
+        id = 1
+        while (reservedIds.has(id) || usedIds.has(id)) id++
+      }
+      usedIds.add(id)
       const token = typeof it?.token === 'string' && it.token ? ` {${it.token}}` : ''
       const tag = sensitive
         ? (focused ? ' ·已聚焦' : '') + '[密码框·禁止自动输入]'
@@ -727,6 +764,7 @@ export class LiveRunner {
     const monPref = monitor != null && String(monitor).trim() ? String(monitor).trim() : (this.monitor || 'auto')
     const opts = { maxEdge: this.snapMaxEdge, quality: this.snapQuality, monitor: monPref }
     const prev = this.lastSnap
+    const prevObservation = guard?.observation || null
     let img = null
     if (this.som && typeof this.driver?.snap === 'function') {
       const req = { ...opts, numbers: true, crop: this.snapCrop, monitor: monPref }
@@ -739,6 +777,8 @@ export class LiveRunner {
           visualHash: prev.visualHash,
           pixelHash: prev.pixelHash,
           itemsSig: prev.itemsSig,
+          maxEdge: this.snapMaxEdge,
+          quality: this.snapQuality,
           ...(prev.monitor?.index != null ? { monitorIndex: prev.monitor.index } : {}),
         }
       }
@@ -761,14 +801,29 @@ export class LiveRunner {
       ref = refs[0]
       try { this.imageData.set(ref, Buffer.from(img.jpeg).toString('base64')) } catch {}
     }
-    const capture = img.capture && Number.isFinite(Number(img.capture.x)) && Number(img.capture.w) > 0 && Number(img.capture.h) > 0
-      ? { x: Number(img.capture.x), y: Number(img.capture.y), w: Number(img.capture.w), h: Number(img.capture.h), ...(img.capture.mode ? { mode: String(img.capture.mode) } : {}) }
-      : null
+    const num = (v) => (v == null || typeof v === 'boolean' || (typeof v === 'string' && v.trim() === '') ? NaN : Number(v))
+    const capX = num(img.capture?.x), capY = num(img.capture?.y), capW = num(img.capture?.w), capH = num(img.capture?.h)
+    const capture = img.capture && [capX, capY, capW, capH].every(Number.isFinite) && capW > 0 && capH > 0
+      ? { x: capX, y: capY, w: capW, h: capH, ...(img.capture.mode ? { mode: String(img.capture.mode) } : {}) }
+      : (reused && prev?.capture ? { ...prev.capture } : null)
     if (guard && capture) {
       guard.bounds = { x: capture.x, y: capture.y, width: capture.w, height: capture.h }
       if (typeof guard.setSurface === 'function') {
         guard.setSurface({ x: capture.x, y: capture.y, width: capture.w, height: capture.h }, { monitor: img.monitor || prev?.monitor || null })
       }
+    } else if (guard && !reused) {
+      // Fresh frame without a window-crop rect: never keep the previous crop as
+      // the active 0-1000 grid. Fall back to the full monitor/desktop rect.
+      const sc = img.screen || {}
+      const sx = num(sc.x ?? sc.left), sy = num(sc.y ?? sc.top)
+      const swScreen = num(sc.width), shScreen = num(sc.height)
+      const full = [sx, sy, swScreen, shScreen].every(Number.isFinite) && swScreen > 0 && shScreen > 0
+        ? { x: sx, y: sy, width: swScreen, height: shScreen }
+        : (this.screenBounds ? { ...this.screenBounds } : null)
+      if (full) {
+        guard.bounds = full
+        if (typeof guard.setSurface === 'function') guard.setSurface(full, { monitor: img.monitor || null })
+      } else if (typeof guard.clearSurface === 'function') guard.clearSurface()
     }
     const screen = img.screen || {}
     const sw = capture ? capture.w : (img.width ?? screen.width ?? null)
@@ -805,10 +860,17 @@ export class LiveRunner {
         const obs = guard.adoptSnapshot(img.items, fg, { at: performance.now() })
         if (typeof guard.attachSnapshot === 'function') guard.attachSnapshot(obs.id, meta)
         obsId = obs.id || null
-        observedItems = Array.isArray(img.items) ? img.items : (Array.isArray(obs.items) ? obs.items : [])
+        // Keep the sanitized items produced by Guard.adoptSnapshot (masked
+        // sensitive names, stable ids/tokens) instead of the raw host rows.
+        observedItems = Array.isArray(obs?.items) ? obs.items : (Array.isArray(img.items) ? img.items : [])
         controls = this.formatControls(obs.items, 30, 1100)
         controls = this.withOcrHint(controls, obs.items.length, guard)
-      } catch { controls = '' }
+      } catch {
+        // Never let the old frame's observation authorize actions on this new
+        // screenshot; drop it so controlsHint() must scan fresh UIA or stay empty.
+        try { guard.observation = null } catch {}
+        controls = ''
+      }
     } else if (guard && typeof guard.refreshItems === 'function') {
       // No Set-of-Mark items (e.g. SOM disabled or host fallback): still mint a
       // fresh observation bound to this screenshot so observation_id/tokens work.
@@ -819,32 +881,50 @@ export class LiveRunner {
         observedItems = Array.isArray(obs?.items) ? obs.items : []
         controls = this.formatControls(obs?.items || [], 30, 1100)
         controls = this.withOcrHint(controls, (obs?.items || []).length, guard)
-      } catch {}
+      } catch {
+        try { guard.observation = null } catch {}
+      }
     }
     if (!controls) {
       controls = await this.controlsHint(30, 1100).catch(() => '')
       if (!obsId && guard?.observation?.id) {
-        obsId = guard.observation.id
-        if (typeof guard.attachSnapshot === 'function') guard.attachSnapshot(obsId, meta)
+        // On a fresh (non-reused) screenshot the observation id/tokens must be
+        // minted for THIS frame. If controlsHint() installed a new observation,
+        // use it; if it only sees the pre-existing object from an earlier frame,
+        // drop that observation instead of attaching new pixels to stale ids.
+        const freshObservation = reused || guard.observation !== prevObservation
+        if (freshObservation) {
+          obsId = guard.observation.id
+          if (typeof guard.attachSnapshot === 'function') guard.attachSnapshot(obsId, meta)
+        } else {
+          guard.observation = null
+        }
       }
     }
+    // Defensive fail-closed: a fresh screenshot must never remain bound to the
+    // previous frame's observation if every observation-creation path failed.
+    if (!obsId && guard && !reused && guard.observation === prevObservation) guard.observation = null
     // Use the current snapshot's UIA scan (host items or guard.refreshItems).
     // Never fall back to the previous screen's controls: after a fallback to a
     // plain screenshot or an empty screen, stale items/ids would leak forward.
-    const currentItems = Array.isArray(img.items)
-      ? img.items
-      : (Array.isArray(observedItems) ? observedItems : [])
+    const currentItems = Array.isArray(observedItems)
+      ? observedItems
+      : (Array.isArray(img.items) ? img.items : [])
     const lastItems = currentItems.map((it) => ({ id: it.id, name: it.name, role: it.role, x: it.x, y: it.y, w: it.w, h: it.h }))
     const fullItems = currentItems
-    const monInfo = img.monitor || prev?.monitor || null
-    const monCount = Array.isArray(img.monitors) ? img.monitors.length : (prev?.monitorCount ?? null)
+    // A fresh frame without monitor metadata must not inherit the previous
+    // frame's monitor/count: after moving to another display that would show a
+    // stale monitor label in the next prompt. Only an unchanged/reused capture
+    // may carry last round's monitor forward.
+    const monInfo = img.monitor || (reused ? prev?.monitor : null) || null
+    const monCount = Array.isArray(img.monitors) ? img.monitors.length : (reused ? (prev?.monitorCount ?? null) : null)
     this.lastSnap = {
       ref, meta, fg, capture,
       monitor: monInfo ? { ...monInfo, ...(monCount ? { count: monCount } : {}) } : null,
       monitorCount: monCount,
-      visualHash: img.visualHash || null,
-      pixelHash: img.pixelHash || null,
-      itemsSig: img.itemsSig || null,
+      visualHash: img.visualHash || (reused ? prev?.visualHash || null : null),
+      pixelHash: img.pixelHash || (reused ? prev?.pixelHash || null : null),
+      itemsSig: img.itemsSig || (reused ? prev?.itemsSig || null : null),
       items: lastItems,
       fullItems,
     }
@@ -933,6 +1013,7 @@ export class LiveRunner {
           if (cx < b.x || cy < b.y || cx > b.x + b.width || cy > b.y + b.height) continue
           items.push({
             name: it.name, role: it.role, focused: it.focused === true,
+            ...(it.automationId ? { automationId: String(it.automationId).slice(0, 96) } : {}),
             x: Math.round(((cx - b.x) / b.width) * 1000),
             y: Math.round(((cy - b.y) / b.height) * 1000),
             w: Math.round((w / b.width) * 1000), h: Math.round((h / b.height) * 1000),
@@ -966,7 +1047,7 @@ export class LiveRunner {
     while (performance.now() - t0 < maxMs) {
       let buf = null
       try {
-        const img = await this.driver.snap({ maxEdge: 400, quality: 28 })
+        const img = await this.driver.snap({ maxEdge: 400, quality: 28, monitor: this.monitor || 'auto' })
         buf = img?.jpeg ? Buffer.from(img.jpeg) : null
       } catch {}
       if (!buf) break
@@ -998,6 +1079,68 @@ export class LiveRunner {
     try { return this.shortcutCache?.get(app)?.text || '' } catch { return '' }
   }
 
+  // Kick off the bounded UIA menu/ribbon shortcut scan in the background. It
+  // merges into the app's temporary cache card and is picked up by later rounds;
+  // failures are logged and silently fall back to the static category card.
+  scheduleShortcutScan(app, signal = null) {
+    try {
+      if (!app || typeof this.driver?.shortcuts !== 'function' || !this.shortcutCache?.beginDynamicScan) return
+      const req = this.shortcutCache.beginDynamicScan(app)
+      if (!req) return
+      this.diag({ type: 'shortcut-scan-start', appKey: req.key })
+      Promise.resolve()
+        .then(() => {
+          if (signal?.aborted) {
+            try { this.shortcutCache.endDynamicScan?.(req.key, { failed: false, epoch: req.epoch }) } catch {}
+            return null
+          }
+          return this.driver.shortcuts({
+            maxNodes: 600, maxItems: 160, maxMs: 1500,
+            ...(app?.hwnd ? { hwnd: app.hwnd } : {}),
+          })
+        })
+        .then((out) => {
+          if (!out) {
+            // A driver/RPC can return null without throwing. Always release the
+            // reservation so this app can be scanned again on a later round.
+            try { this.shortcutCache.endDynamicScan?.(req.key, { failed: false, epoch: req.epoch }) } catch {}
+            return
+          }
+          if (signal?.aborted) {
+            try { this.shortcutCache.endDynamicScan?.(req.key, { failed: false, epoch: req.epoch }) } catch {}
+            return
+          }
+          if (out.stale) {
+            // The foreground window changed before/during the scan, so these
+            // accelerators may belong to another app. Drop them and allow a
+            // later round to scan the requested app cleanly (no failure cooldown).
+            try { this.shortcutCache.endDynamicScan?.(req.key, { failed: false, epoch: req.epoch }) } catch {}
+            this.diag({ type: 'shortcut-scan-stale', appKey: req.key })
+            return
+          }
+          try {
+            const entry = this.shortcutCache.mergeDynamic(app, out?.shortcuts || [], req)
+            this.diag({
+              type: 'shortcut-scan-done', appKey: req.key,
+              dynamic: Array.isArray(entry?.dynamic) ? entry.dynamic.length : 0,
+              scanned: out?.scanned ?? 0, expanded: out?.expanded ?? 0,
+              ms: out?.ms ?? 0, truncated: out?.truncated === true,
+            })
+          } catch (err) {
+            try { this.shortcutCache.endDynamicScan?.(req.key, { failed: true, epoch: req.epoch }) } catch {}
+            this.diag({ type: 'shortcut-scan-error', appKey: req.key, error: String(err?.message || err).slice(0, 160) })
+          }
+        }, (err) => {
+          const aborted = signal?.aborted || /cancel|abort/i.test(String(err?.message || err))
+          try { this.shortcutCache.endDynamicScan?.(req.key, { failed: !aborted, epoch: req.epoch }) } catch {}
+          this.diag({ type: 'shortcut-scan-error', appKey: req.key, error: String(err?.message || err).slice(0, 160) })
+        })
+        .catch((err) => {
+          try { this.diag({ type: 'shortcut-scan-error', appKey: req.key, error: String(err?.message || err).slice(0, 160) }) } catch {}
+        })
+    } catch {}
+  }
+
   // Compact snapshot of the current UIA observation for workflow recording
   // (selectors + before/after diffing); never includes sensitive field names.
   observationSnapshot() {
@@ -1007,23 +1150,38 @@ export class LiveRunner {
       id: obs.id || null,
       window: obs.window ?? null,
       title: obs.title ?? '',
-      items: (Array.isArray(obs.items) ? obs.items : []).map((it) => ({
-        id: it.id, token: it.token, name: it.name, role: it.role,
-        ...(it.automationId ? { automationId: it.automationId } : {}),
-        x: it.x, y: it.y, w: it.w, h: it.h,
-        source: it.source || 'uia',
-        sensitive: it.sensitive === true || it.isPassword === true,
-      })),
+      items: (Array.isArray(obs.items) ? obs.items : []).map((it) => {
+        const secObj = {
+          name: it.name, role: it.role, automationId: it.automationId || '',
+          sensitive: it.sensitive === true, isPassword: it.isPassword === true,
+        }
+        const sensitive = isSensitiveControl(secObj)
+        return {
+          id: it.id, token: it.token,
+          name: sensitive ? safeControlName(secObj) : it.name,
+          role: it.role,
+          // Never persist identifiers of sensitive fields in the snapshot.
+          ...(it.automationId && !sensitive ? { automationId: it.automationId } : {}),
+          x: it.x, y: it.y, w: it.w, h: it.h,
+          source: it.source || 'uia',
+          sensitive,
+        }
+      }),
       app: obs.app ? { title: obs.app.title || '', exe: obs.app.exe || '', pid: obs.app.pid ?? null } : null,
       focus: (() => {
         const f = this.engine?.guard?.focusBefore?.field || null
         if (!f || typeof f !== 'object') return null
+        const secObj = {
+          name: f.name || '', role: f.role || '', automationId: f.automationId || '',
+          sensitive: f.sensitive === true, isPassword: f.isPassword === true,
+        }
+        const sensitive = isSensitiveControl(secObj)
         return {
           field: {
-            name: String(f.name || '').slice(0, 64),
+            name: sensitive ? safeControlName(secObj) : String(f.name || '').slice(0, 64),
             role: String(f.role || '').slice(0, 32),
             type: String(f.type || f.inputType || '').slice(0, 24),
-            sensitive: f.sensitive === true || f.isPassword === true,
+            sensitive,
             isPassword: f.isPassword === true,
           },
         }
@@ -1034,6 +1192,7 @@ export class LiveRunner {
   // Run one desktop tool call: steps through the Opensky guard/engine, snapshot after.
   startCall(block, steps, signal) {
     const call = { ...block, steps, done: false }
+    let appForShortcutScan = null
     call.promise = (async () => {
       // Suspend the barge-in watcher while our own input is on the wire: our own
       // click resets the system idle counter, which would otherwise look like the
@@ -1059,7 +1218,11 @@ export class LiveRunner {
             check: () => signal.throwIfAborted(),
             verify: this.stepVerify,
             reflect: !this.stepVerify,
-            ...(boundObsId ? { observationId: boundObsId, requireObservation: true } : {}),
+            // Always bind to a screenshot observation. If snapshot/observation
+            // creation failed, fail closed as StaleObservation instead of
+            // executing blind coordinates with no staleness checks.
+            requireObservation: true,
+            ...(boundObsId ? { observationId: boundObsId } : {}),
           })
           if (signal?.aborted) throw signal.reason || Error('Cancelled')
           let zoomRef = null
@@ -1121,17 +1284,25 @@ export class LiveRunner {
           try {
             fgApp = this.engine?.guard?.observation?.app || (await this.driver.foreground())
             appCard = this.shortcutCardFor(fgApp)
+            appForShortcutScan = fgApp
           } catch {}
           const afterObs = this.observationSnapshot()
           if (signal?.aborted) throw signal.reason || Error('Cancelled')
           return { res, ref, snapError, controls, appCard, obsId, browser, zoomRef, zoomMeta, fg: fgApp, beforeObs, afterObs, monitor: monInfo, capture: this.lastSnap?.capture || null }
         })
         if (out.obsId) this.currentObsId = out.obsId
+        else if (!out.snapError && !out.readOnly) this.currentObsId = null
         call.done = true
         return out
       } finally {
-        if (!signal?.aborted) await this.takeBaseline()
-        this.busy = false
+        try {
+          if (!signal?.aborted) await this.takeBaseline()
+        } finally {
+          this.busy = false
+        }
+        // Start the scan only after takeBaseline() so the single-threaded
+        // helper finishes our activity RPC before the longer menu scan.
+        if (!signal?.aborted && appForShortcutScan) this.scheduleShortcutScan(appForShortcutScan, signal)
       }
     })()
     return call
@@ -1145,8 +1316,13 @@ export class LiveRunner {
     const text = norm(goal)
     if (!text) throw Error('goal is required')
     if (text.length > MAX_GOAL) throw Error(`goal is too long (max ${MAX_GOAL} characters)`)
-    maxSeconds = Number.isFinite(maxSeconds) ? Math.min(120, Math.max(5, maxSeconds)) : 90
-    maxRounds = Number.isFinite(maxRounds) ? Math.min(20, Math.max(1, Math.floor(maxRounds))) : 20
+    const numArg = (v, fallback) => {
+      if (v == null || (typeof v === 'string' && v.trim() === '')) return fallback
+      const n = Number(v)
+      return Number.isFinite(n) ? n : fallback
+    }
+    maxSeconds = Math.min(120, Math.max(5, numArg(maxSeconds, 90)))
+    maxRounds = Math.min(20, Math.max(1, Math.floor(numArg(maxRounds, 20))))
     const recordRequested = record === true || (typeof workflowName === 'string' && workflowName.trim().length > 0)
     let recorder = null
     if (recordRequested) {
@@ -1189,12 +1365,13 @@ export class LiveRunner {
 
     // User takeover while the model is thinking (barge-in analog).
     let ticking = false
+    let ended = false
     const watchTimer = setInterval(async () => {
-      if (ticking || live.signal.aborted || this.busy) return
+      if (ticking || ended || live.signal.aborted || this.busy) return
       ticking = true
       try {
         const took = await this.tookOver()
-        if (took && !this.busy && !live.signal.aborted) pause('Paused · You took control')
+        if (took && !ended && !this.busy && !live.signal.aborted) pause('Paused · You took control')
       } catch {} finally { ticking = false }
     }, 120)
     watchTimer.unref?.()
@@ -1215,9 +1392,10 @@ export class LiveRunner {
     const messages = [
       { id: randomUUID(), role: 'system', content: [{ type: 'text', text: liveInstructions }] },
     ]
-    this.shortcutCache?.runStarted?.()
+    try { this.shortcutCache?.runStarted?.() } catch {}
     let initialCard = ''
-    try { initialCard = this.shortcutCardFor(await this.driver.foreground()) } catch {}
+    let initialApp = null
+    try { initialApp = await this.driver.foreground(); initialCard = this.shortcutCardFor(initialApp) } catch {}
 
     try {
       const first = await this.annotatedSnap()
@@ -1245,6 +1423,9 @@ export class LiveRunner {
         memory.baseUserText = baseUserText
         this.memory = memory
       }
+      // Start the one bounded shortcut scan after the initial snapshot is
+      // ready, so it runs while the first model response is streaming.
+      this.scheduleShortcutScan(first.fg || initialApp, live.signal)
 
       for (let round = 1; round <= maxRounds; round++) {
         if (live.signal.aborted) break
@@ -1293,13 +1474,19 @@ export class LiveRunner {
         else live.signal.addEventListener?.('abort', onLiveAbort, { once: true })
 
         const tryEarlyStart = (b) => {
-          if (early || !inStream || b.type !== 'tool-call' || b.name !== 'desktop') return
+          if (early || !inStream || live.signal.aborted || b.type !== 'tool-call' || b.name !== 'desktop') return
           const args = parseArgs(b.args)
           if (!args) return
           let steps
           try { steps = tryValidate(args) } catch { return } // let end-of-stream validation report it
           b.steps = steps
           early = this.startCall(b, steps, live.signal)
+          // If the run is paused/aborted while this early action is still in
+          // flight, the results loop below is skipped and nobody awaits its
+          // promise; mark it handled so a rejected RPC cannot surface as an
+          // unhandled rejection (process-level warning/crash). Later `await
+          // call.promise` still receives the original rejection.
+          early.promise.catch(() => {})
           b.started = early
           this.onProgress?.({ type: 'call-start', round, id: b.id, steps: steps.map((s) => s.action) })
           abortedForAction = true
@@ -1328,7 +1515,7 @@ export class LiveRunner {
             : this.llm.stream(streamOptions)
           const tStream = performance.now()
           for await (const chunk of stream) {
-            if (abortedForAction) break
+            if (abortedForAction || live.signal.aborted) break
             if (ttfcMs === null) ttfcMs = Math.round(performance.now() - tStream)
             if (!chunk || typeof chunk !== 'object') continue
             switch (chunk.type) {
@@ -1475,15 +1662,57 @@ export class LiveRunner {
             out = await call.promise
           } catch (e) {
             const msg = e?.message || String(e)
-            if (/^(?:No control named|Expected one matching control|Unknown control id|Numbered observation)/.test(msg)) {
+            if (/^(?:No control named|Expected one matching control|Unknown control id|Numbered observation|StaleObservation)/.test(msg)) {
               // Recoverable: click-by-label/click-by-id missed or the numbered
               // observation went stale. Return it to the model as a tool error
-              // instead of ending the whole live run.
+              // instead of ending the whole live run. A StaleObservation means
+              // the screen/window changed, so capture a fresh screenshot and
+              // observation now; otherwise the model would be told to retry
+              // using a screenshot that is known to be outdated.
+              let recovery = null
+              if (/^StaleObservation/.test(msg)) {
+                try {
+                  await this.waitScreenSettled()
+                  const snap = await this.annotatedSnap()
+                  let appCard = ''
+                  try { appCard = this.shortcutCardFor(snap.fg || this.engine?.guard?.observation?.app || null) } catch {}
+                  const browser = await this.browserHint(snap.obsId, snap.fg).catch(() => '')
+                  if (snap.obsId) this.currentObsId = snap.obsId
+                  if (snap.ref) lastImage = snap.ref
+                  recovery = {
+                    ref: snap.ref || null,
+                    obsId: snap.obsId || null,
+                    controls: snap.controls || '',
+                    browser,
+                    appCard,
+                    monitor: snap.monitor || null,
+                    capture: this.lastSnap?.capture || null,
+                  }
+                } catch (snapErr) {
+                  recovery = { snapError: snapErr }
+                }
+              }
+              const stale = /^StaleObservation/.test(msg)
+              const lead = stale
+                ? 'The call stopped at a stale observation; any earlier steps in the same call may already have executed — check the fresh screenshot before retrying and do not repeat actions that are already visible as done.'
+                : 'Nothing was executed for this call.'
+              const note = recovery?.ref
+                ? `${lead} A fresh screenshot${recovery.obsId ? ` and Observation ID ${recovery.obsId}` : ''} is attached; old coordinates, ids and tokens are stale — retry from it.`
+                : recovery?.snapError
+                  ? `${lead} A fresh screenshot could not be taken: ${recovery.snapError?.message || recovery.snapError}`
+                  : `${lead} Use a numbered id from the latest screenshot, pixel x,y, or an exact name from the Controls list.`
               results.push({
                 block: b,
                 out: {
-                  res: { result: msg, notes: ['Nothing was executed for this call. Use a numbered id from the latest screenshot, pixel x,y, or an exact name from the Controls list.'], marks: [] },
-                  ref: null, snapError: null, controls: '',
+                  res: { result: msg, notes: [note], marks: [] },
+                  ref: recovery?.ref || null,
+                  snapError: recovery?.snapError || null,
+                  controls: recovery?.controls || '',
+                  obsId: recovery?.obsId || null,
+                  browser: recovery?.browser || '',
+                  appCard: recovery?.appCard || '',
+                  monitor: recovery?.monitor || null,
+                  capture: recovery?.capture || null,
                 },
               })
               continue
@@ -1630,6 +1859,7 @@ export class LiveRunner {
       if (live.signal.aborted) reason = pauseReason || 'cancelled'
       else { reason = 'error'; error = err?.message || String(err) }
     } finally {
+      ended = true
       clearInterval(watchTimer)
       clearTimeout(deadlineTimer)
       signal?.removeEventListener?.('abort', onAbort)

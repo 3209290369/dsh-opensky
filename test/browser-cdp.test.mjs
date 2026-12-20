@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { BrowserCDP, matchPageTarget, browserTitleHint, isBrowserChromeChord, buildKeyDef } from '../browser-cdp.js'
+import net from 'node:net'
+import { readFileSync } from 'node:fs'
+import { BrowserCDP, matchPageTarget, browserTitleHint, isBrowserChromeChord, buildKeyDef, openWebSocket } from '../browser-cdp.js'
 import { validate } from '../commands.js'
 import { Guard } from '../guard.js'
 import { Engine } from '../engine.js'
@@ -99,7 +101,22 @@ test('browser-cdp: page-level shortcuts use CDP, browser chrome shortcuts stay o
   assert.equal(browser.supportsShortcut('alt+left'), false)
   assert.equal(browser.supportsShortcut('f5'), false)
   assert.equal(browser.supportsShortcut('win+r'), false)
+  assert.equal(browser.supportsShortcut('ctrl+='), false, 'browser zoom-in stays on the OS lane')
+  assert.equal(browser.supportsShortcut('ctrl+-'), false, 'browser zoom-out stays on the OS lane')
+  assert.equal(browser.supportsShortcut('ctrl+shift+='), false, 'browser zoom-in (+) stays on the OS lane')
+  for (const chord of [
+    'alt+f', 'alt+e', 'alt+v', 'alt+space', 'alt+shift+tab', 'alt+home',
+    'ctrl+pageup', 'ctrl+pagedown', 'ctrl+shift+pageup', 'ctrl+shift+pagedown', 'ctrl+f4', 'ctrl+shift+escape',
+    'f1', 'f3', 'f7', 'f10',
+  ]) {
+    assert.equal(browser.supportsShortcut(chord), false, `${chord} is a browser/window shortcut and must stay on the OS lane`)
+  }
+  assert.equal(browser.supportsShortcut('ctrl+c'), true, 'in-page copy still uses CDP')
+  assert.equal(browser.supportsShortcut('ctrl+v'), true, 'in-page paste still uses CDP')
   assert.equal(isBrowserChromeChord('primary+t'), true)
+  assert.equal(isBrowserChromeChord('primary+='), true)
+  assert.equal(isBrowserChromeChord('primary+-'), true)
+  assert.equal(isBrowserChromeChord('primary+shift+='), true)
   assert.deepEqual(buildKeyDef('ctrl+a'), { key: 'a', code: 'KeyA', vk: 65, text: 'a', modifiers: 2 })
 })
 
@@ -115,6 +132,15 @@ test('browser-cdp: observe binds DOM refs to the screenshot observation, clicks 
   assert.equal(browser.current(fgChrome).screenObsId, 'obs_1')
   assert.equal(browser.findRefByText('发送')?.ref, 'b1_1')
   assert.equal(browser.findRefByText('不存在的按钮'), null)
+  const button = { ref: 'b9_1', role: 'button', tag: 'button', name: '搜索' }
+  const field = { ref: 'b9_2', role: 'textbox', tag: 'input', type: 'text', name: '搜索' }
+  const savedObs = browser.obs
+  browser.obs = { refs: new Map([[button.ref, button], [field.ref, field]]), page: { elements: [button, field] } }
+  assert.equal(browser.findRefByText('搜索')?.ref, 'b9_1', 'click-by-text prefers buttons')
+  assert.equal(browser.findRefByText('搜索', { editableOnly: true })?.ref, 'b9_2', 'replay typing must resolve the editable field, not a same-named button')
+  browser.obs = savedObs
+  const cachedPage = await browser.observe(fgChrome, { fresh: false })
+  assert.equal(cachedPage.obsId, page.obsId, 'cached observe result keeps the same observation id')
 
   await browser.clickRef('b1_1', { screenObsId: 'obs_1' })
   const mouse = fake.methods.filter((m) => m.method === 'Input.dispatchMouseEvent')
@@ -122,19 +148,184 @@ test('browser-cdp: observe binds DOM refs to the screenshot observation, clicks 
   assert.equal(mouse[1].params.x, 101)
   assert.equal(mouse[1].params.y, 202)
 
+  const beforeDouble = fake.methods.length
+  await browser.clickRef('b1_1', { count: 2, screenObsId: 'obs_1' })
+  const dbl = fake.methods.slice(beforeDouble).filter((m) => m.method === 'Input.dispatchMouseEvent')
+  assert.deepEqual(dbl.map((m) => m.params.type), ['mouseMoved', 'mousePressed', 'mouseReleased', 'mousePressed', 'mouseReleased'])
+  assert.deepEqual(dbl.filter((m) => m.params.type === 'mousePressed').map((m) => m.params.clickCount), [1, 2])
+
   const before = fake.methods.length
   await assert.rejects(() => browser.clickRef('b1_1', { screenObsId: 'obs_OLD' }), /StaleObservation/)
   assert.equal(fake.methods.length, before, 'stale observation must not dispatch any input')
 
+  const mouseBeforeStale = fake.methods.filter((m) => m.method === 'Input.dispatchMouseEvent').length
   // A new observation removes old refs; using an old ref must fail closed.
   const page2 = await browser.observe(fgChrome, { observationId: 'obs_2' })
   assert.equal(page2.elements[0].ref, 'b2_1')
   await assert.rejects(() => browser.clickRef('b1_1', { screenObsId: 'obs_2' }), /StaleObservation/)
   const afterStale = fake.methods.filter((m) => m.method === 'Input.dispatchMouseEvent').length
-  assert.equal(afterStale, 3, 'old DOM ref after re-observe must not dispatch mouse events')
+  assert.equal(afterStale, mouseBeforeStale, 'old DOM ref after re-observe must not dispatch mouse events')
+
+  const page3 = await browser.observe(fgChrome, { fresh: false, observationId: 'obs_3' })
+  assert.notEqual(page3.obsId, page2.obsId, 'a new screenshot observation must force a fresh DOM observation')
+  assert.equal(browser.current(fgChrome).screenObsId, 'obs_3')
+  assert.equal(page3.elements[0].ref, 'b3_1')
+  await assert.rejects(() => browser.clickRef('b2_1', { screenObsId: 'obs_3' }), /StaleObservation/)
 
   assert.equal(await browser.hasText('你好'), true)
   assert.equal(await browser.hasText('不存在'), false)
+})
+
+test('browser-cdp: failed page text read is not mistaken for text disappearance', async () => {
+  const browser = Object.create(BrowserCDP.prototype)
+  browser.pageText = async () => { throw Error('CDP timeout: Runtime.evaluate') }
+  await assert.rejects(() => browser.hasText('重要提示', { state: 'disappear' }), /CDP timeout/)
+  await assert.rejects(() => browser.hasText('重要提示', { state: 'appear' }), /CDP timeout/)
+})
+
+test('browser-cdp: switching to another same-title Chrome window re-attaches to that window target', async () => {
+  const fgA = { ...fgChrome, hwnd: '101', rect: [0, 0, 1200, 900] }
+  const fgB = { ...fgChrome, hwnd: '202', rect: [2000, 0, 1200, 900] }
+  const pages = [
+    { id: 'page-a', type: 'page', title: '豆包', url: 'https://www.doubao.com/chat/', webSocketDebuggerUrl: 'ws://a' },
+    { id: 'page-b', type: 'page', title: '豆包', url: 'https://www.doubao.com/chat/', webSocketDebuggerUrl: 'ws://b' },
+  ]
+  const opened = []
+  const openSocket = async (url) => {
+    opened.push(url)
+    const socket = {
+      onmessage: null, onclose: null, onerror: null, closed: false,
+      send(raw) {
+        const msg = JSON.parse(raw)
+        let value = { ok: true }
+        if (msg.method === 'Runtime.evaluate') {
+          const expr = String(msg.params?.expression || '')
+          if (expr.includes('window.screenX')) value = url === 'ws://a' ? { sx: 0, sy: 0, ow: 1200, oh: 900 } : { sx: 2000, sy: 0, ow: 1200, oh: 900 }
+        }
+        queueMicrotask(() => {
+          if (!socket.closed) socket.onmessage?.({ data: JSON.stringify({ id: msg.id, result: { result: { type: 'object', value } } }) })
+        })
+      },
+      close() { socket.closed = true; socket.onclose?.() },
+    }
+    return socket
+  }
+  const browser = new BrowserCDP({
+    disabled: false, now: () => 100000,
+    fetchImpl: async () => ({ ok: true, async json() { return pages } }),
+    openSocket, log: () => {},
+  })
+  const attA = await browser.attachForForeground(fgA)
+  assert.equal(attA.id, 'page-a')
+  const attB = await browser.attachForForeground(fgB)
+  assert.equal(attB.id, 'page-b')
+  assert.equal(String(attB.hwnd), '202')
+  assert.deepEqual(opened, ['ws://a', 'ws://b'])
+})
+
+test('browser-cdp: same-title tabs prefer the visible one', async () => {
+  const fg = { ...fgChrome, hwnd: '101', rect: [0, 0, 1200, 900] }
+  const pages = [
+    { id: 'page-hidden', type: 'page', title: '豆包', url: 'https://www.doubao.com/chat/', webSocketDebuggerUrl: 'ws://hidden' },
+    { id: 'page-visible', type: 'page', title: '豆包', url: 'https://www.doubao.com/chat/', webSocketDebuggerUrl: 'ws://visible' },
+  ]
+  const opened = []
+  const openSocket = async (url) => {
+    opened.push(url)
+    const socket = {
+      onmessage: null, onclose: null, onerror: null, closed: false,
+      send(raw) {
+        const msg = JSON.parse(raw)
+        queueMicrotask(() => {
+          if (socket.closed) return
+          const vis = url === 'ws://hidden' ? 'hidden' : 'visible'
+          socket.onmessage?.({ data: JSON.stringify({ id: msg.id, result: { result: { type: 'object', value: { sx: 0, sy: 0, ow: 1200, oh: 900, vis } } } }) })
+        })
+      },
+      close() { socket.closed = true; socket.onclose?.() },
+    }
+    return socket
+  }
+  const browser = new BrowserCDP({
+    disabled: false, now: () => 100000,
+    fetchImpl: async () => ({ ok: true, async json() { return pages } }),
+    openSocket, log: () => {},
+  })
+  const att = await browser.attachForForeground(fg)
+  assert.equal(att.id, 'page-visible')
+  assert.deepEqual(opened, ['ws://hidden', 'ws://visible'])
+})
+
+test('browser-cdp: ambiguous same-title candidates fail closed without foreground geometry', async () => {
+  const fg = { ...fgChrome, hwnd: '101' }
+  delete fg.rect
+  const pages = [
+    { id: 'page-a', type: 'page', title: '豆包', url: 'https://www.doubao.com/chat/', webSocketDebuggerUrl: 'ws://a' },
+    { id: 'page-b', type: 'page', title: '豆包', url: 'https://www.doubao.com/chat/', webSocketDebuggerUrl: 'ws://b' },
+  ]
+  const browser = new BrowserCDP({
+    disabled: false, now: () => 100000,
+    fetchImpl: async () => ({ ok: true, async json() { return pages } }),
+    openSocket: async () => ({
+      onmessage: null, onclose: null, onerror: null, closed: false,
+      send(raw) {
+        const msg = JSON.parse(raw)
+        queueMicrotask(() => {
+          if (!this.closed) {
+            this.onmessage?.({ data: JSON.stringify({ id: msg.id, result: { result: { type: 'object', value: { sx: 0, sy: 0, ow: 1200, oh: 900, vis: 'visible' } } } }) })
+          }
+        })
+      },
+      close() { this.closed = true; this.onclose?.() },
+    }),
+    log: () => {},
+  })
+  assert.equal(await browser.attachForForeground(fg), null)
+})
+
+test('browser-cdp: a failed fresh disambiguation drops the previous attachment instead of reusing it', async () => {
+  const fg = { ...fgChrome, hwnd: '101', rect: [0, 0, 1200, 900] }
+  const pageA = { id: 'page-a', type: 'page', title: '豆包', url: 'https://www.doubao.com/chat/', webSocketDebuggerUrl: 'ws://a' }
+  const pageB = { id: 'page-b', type: 'page', title: '豆包', url: 'https://www.doubao.com/chat/', webSocketDebuggerUrl: 'ws://b' }
+  let pages = [pageA]
+  let closedCount = 0
+  const openSocket = async (url) => {
+    const socket = {
+      url, onmessage: null, onclose: null, onerror: null, closed: false,
+      send(raw) {
+        const msg = JSON.parse(raw)
+        queueMicrotask(() => {
+          if (socket.closed) return
+          socket.onmessage?.({ data: JSON.stringify({ id: msg.id, result: { result: { type: 'object', value: { sx: 5000, sy: 5000, ow: 1200, oh: 900, vis: 'visible' } } } }) })
+        })
+      },
+      close() { if (!socket.closed) closedCount += 1; socket.closed = true; socket.onclose?.() },
+    }
+    return socket
+  }
+  const browser = new BrowserCDP({
+    disabled: false, now: () => 100000,
+    fetchImpl: async () => ({ ok: true, async json() { return pages } }),
+    openSocket, log: () => {},
+  })
+  const first = await browser.attachForForeground(fg)
+  assert.equal(first.id, 'page-a')
+  pages = [pageA, pageB]
+  assert.equal(await browser.attachForForeground(fg, { fresh: true }), null)
+  assert.equal(browser.active, false, 'rejected disambiguation must not leave an active attachment')
+  assert.equal(browser.conn, null, 'rejected candidate socket must be closed')
+  assert.equal(closedCount >= 1, true)
+  assert.equal(await browser.attachForForeground(fg), null, 'next call must not reuse the stale page-a attachment')
+})
+
+test('browser-cdp: an unbound DOM observation cannot be reused for a later screenshot observation', async () => {
+  const fake = makeFakeCdp()
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  const page = await browser.observe(fgChrome, { observationId: null })
+  const before = fake.methods.length
+  await assert.rejects(() => browser.clickRef(page.elements[0].ref, { screenObsId: 'obs_new' }), /StaleObservation/)
+  await assert.rejects(() => browser.typeRef(page.elements[0].ref, 'hi', { screenObsId: 'obs_new' }), /StaleObservation/)
+  assert.equal(fake.methods.length, before, 'unbound ref must not dispatch CDP input for another observation')
 })
 
 test('browser-cdp: typing into a password field is refused before any CDP input is sent', async () => {
@@ -142,8 +333,59 @@ test('browser-cdp: typing into a password field is refused before any CDP input 
   const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
   const page = await browser.observe(fgChrome, { observationId: 'obs_pw' })
   const ref = page.elements[0].ref
-  await assert.rejects(() => browser.typeRef(ref, 'secret', { screenObsId: 'obs_pw' }), /Refused: password field/)
+  let refusal = null
+  try { await browser.typeRef(ref, 'secret', { screenObsId: 'obs_pw' }) } catch (e) { refusal = e }
+  assert.ok(refusal, 'password field typing must be refused')
+  assert.equal(refusal.code, 'SENSITIVE_FIELD_REFUSED')
+  assert.match(refusal.message, /^SensitiveFieldRefused: password field/)
   assert.equal(fake.methods.some((m) => m.method === 'Input.insertText'), false)
+})
+
+test('browser-cdp: non-navigation pressShortcut keys cannot bypass the active sensitive-field guard', async () => {
+  const fake = makeFakeCdp({ password: true })
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  await browser.observe(fgChrome, { observationId: 'obs_pw' })
+  const pressRefusal = await browser.pressShortcut('shift+a').then(() => null, (e) => e)
+  assert.ok(pressRefusal, 'printable key into password box must be refused')
+  assert.equal(pressRefusal.code, 'SENSITIVE_FIELD_REFUSED')
+  assert.match(pressRefusal.message, /^SensitiveFieldRefused: /)
+  await assert.rejects(() => browser.pressShortcut('space'), /Refused: password field/, 'space is text input too')
+  await assert.rejects(() => browser.pressShortcut('enter'), /Refused: password field/, 'Enter submit key must be refused')
+  await assert.rejects(() => browser.pressShortcut('ctrl+a'), /Refused: password field/, 'editing shortcuts must be refused')
+  assert.equal(fake.methods.some((m) => m.method === 'Input.dispatchKeyEvent'), false, 'no key may reach the page before refusal')
+  await browser.pressShortcut('tab')
+  assert.equal(fake.methods.filter((m) => m.method === 'Input.dispatchKeyEvent').length >= 2, true, 'harmless navigation keys stay usable in a password field')
+
+  const failing = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  await failing.observe(fgChrome, { observationId: 'obs_fail' })
+  failing.rawEvaluate = async () => { throw Error('CDP evaluate timeout') }
+  await assert.rejects(() => failing.pressShortcut('a'), /could not verify the active page field/, 'failed sensitive probe must fail closed')
+  await assert.rejects(() => failing.pressShortcut('enter'), /could not verify the active page field/, 'failed probe also fails closed for submit keys')
+})
+
+test('engine: a browser sensitive press refusal is never retried on the OS keyboard lane', async () => {
+  const fake = makeFakeCdp({ password: true })
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  const fg = { ...fgChrome }
+  let osPress = 0
+  const driver = {
+    slow: false,
+    async foreground() { return fg },
+    async focus() { return { hwnd: fg.hwnd, field: null } },
+    async uia() { return [] },
+    async activity() { return { idle: 999999 } },
+    async press() { osPress++ },
+    async move() {},
+    async click() {},
+  }
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 1200, height: 900 }, review: 'never', settle: 0, platform: 'win32' })
+  const engine = new Engine({ driver, guard, platform: 'win32', dataDir: 'C:/Temp/dsh-opensky-test', browser, overlay: () => true })
+  await browser.observe(fg, { observationId: null })
+  await assert.rejects(
+    () => engine.runSteps([{ action: 'press', text: 'shift+a', effect: 'none' }], { skipReview: true, verify: false }),
+    /Refused: password field/,
+  )
+  assert.equal(osPress, 0, 'the OS keyboard fallback must not receive the refused character')
 })
 
 test('browser-cdp: text-type sensitive fields (OTP / shown password) are detected in observe, focus and active typing', async () => {
@@ -183,6 +425,158 @@ test('browser-cdp: text-type sensitive fields (OTP / shown password) are detecte
   await browser.typeActive('654321')
   const activeExpr = fake.methods.filter((m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('document.activeElement')).pop()?.params.expression
   assert.equal(run(activeExpr).sensitive, true, 'active typing must refuse a sensitive text field')
+})
+
+test('browser-cdp: active password input inside an open shadow root is detected for typing and shortcuts', async () => {
+  const attrs = { role: '', name: 'user_password', 'aria-label': 'Password' }
+  const inner = {
+    tagName: 'INPUT', type: 'password', isConnected: true, isContentEditable: false, value: 'old', className: '',
+    getAttribute(n) { return Object.hasOwn(attrs, n) ? attrs[n] : null },
+    getRootNode() { return shadowRoot },
+  }
+  const shadowRoot = { activeElement: inner, getElementById() { return null } }
+  const host = { tagName: 'MY-LOGIN', shadowRoot }
+  const doc = {
+    activeElement: host, body: {}, documentElement: {}, title: 'Test',
+    getElementById() { return null },
+  }
+  const run = (expr) => new Function(
+    'document', 'getComputedStyle', 'innerWidth', 'innerHeight', 'devicePixelRatio', 'scrollX', 'scrollY', 'location',
+    `return ${expr}`,
+  )(doc, () => ({ display: 'block', visibility: 'visible', opacity: '1' }), 1000, 800, 1, 0, 0, { href: 'https://example.com/' })
+  const browser = Object.create(BrowserCDP.prototype)
+  browser.rawEvaluate = async (expr) => run(expr)
+  const dispatched = []
+  browser.cdp = async (method, params) => { dispatched.push({ method, params }) }
+  await assert.rejects(
+    () => browser.typeActive('hunter2'),
+    (e) => e?.code === 'SENSITIVE_FIELD_REFUSED',
+    'typeActive must follow shadowRoot.activeElement and refuse password input',
+  )
+  assert.deepEqual(dispatched, [], 'no Input.insertText may be dispatched')
+  await assert.rejects(
+    () => browser.pressShortcut('enter'),
+    (e) => e?.code === 'SENSITIVE_FIELD_REFUSED',
+    'pressShortcut must probe the deep active element and refuse password submit',
+  )
+  assert.deepEqual(dispatched, [], 'no key events may be dispatched')
+  const focus = await browser.activeFocus()
+  assert.equal(focus.sensitive, true)
+  assert.equal(focus.label, '')
+})
+
+test('browser-cdp: external label text and user_pw-style names mark text inputs sensitive', () => {
+  const makeRun = (attrs, labels, byId = {}) => {
+    const el = {
+      tagName: 'INPUT', type: 'text', id: attrs.id || '', isConnected: true, isContentEditable: false, value: 'x',
+      labels,
+      getAttribute(n) { return Object.hasOwn(attrs, n) ? attrs[n] : null },
+      setAttribute(n, v) { attrs[n] = String(v) },
+      removeAttribute(n) { delete attrs[n] },
+      getBoundingClientRect() { return { left: 10, top: 10, right: 110, bottom: 40, width: 100, height: 30 } },
+      scrollIntoView() {}, focus() {}, select() {},
+    }
+    const doc = {
+      querySelector(sel) { return String(sel).includes('data-dsh-ref') ? el : null },
+      querySelectorAll(sel) { return String(sel) === '[data-dsh-ref]' ? [] : [el] },
+      getElementById(id) { return byId[id] || null }, activeElement: el, title: 'Test', body: { innerText: 'ok' },
+    }
+    return (expr) => new Function(
+      'document', 'getComputedStyle', 'innerWidth', 'innerHeight', 'devicePixelRatio', 'scrollX', 'scrollY', 'location',
+      `return ${expr}`,
+    )(doc, () => ({ display: 'block', visibility: 'visible', opacity: '1' }), 1000, 800, 1, 0, 0, { href: 'https://example.com/' })
+  }
+  const fake = makeFakeCdp()
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  return (async () => {
+    await browser.observe(fgChrome, { observationId: 'obs_label' })
+    const observeExpr = fake.methods.filter((m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('data-dsh-ref') && String(m.params?.expression || '').includes('const prefix')).pop()?.params.expression
+    const byLabel = makeRun({ id: 'field-x' }, [{ innerText: '密码' }])(observeExpr)
+    assert.equal(byLabel.elements[0].sensitive, true, 'text input named by an external 密码 label must be sensitive')
+    assert.equal(byLabel.elements[0].value, '', 'its value must be cleared')
+    const byAria = makeRun({ 'aria-describedby': 'hint' }, null, { hint: { textContent: '请输入验证码' } })(observeExpr)
+    assert.equal(byAria.elements[0].sensitive, true, 'aria-describedby text must be considered')
+    const byName = makeRun({ name: 'user_pw' }, null)(observeExpr)
+    assert.equal(byName.elements[0].sensitive, true, 'user_pw field name must be sensitive')
+    const normal = makeRun({ name: 'username', placeholder: '昵称' }, null)(observeExpr)
+    assert.equal(normal.elements[0].sensitive, false, 'ordinary nickname input stays editable')
+    const card = makeRun({ name: 'card', placeholder: 'Card number' }, null)(observeExpr)
+    assert.equal(card.elements[0].sensitive, true, 'card-number inputs must be treated as sensitive even without autocomplete hints')
+    const cnCard = makeRun({ 'aria-label': '请填写银行卡号' }, null)(observeExpr)
+    assert.equal(cnCard.elements[0].sensitive, true, 'Chinese card-number labels must be treated as sensitive')
+  })()
+})
+
+test('browser-cdp: _focusRef clears value when input.select() is unsupported', async () => {
+  const attrs = { 'aria-label': '数量', role: '' }
+  const el = {
+    tagName: 'INPUT', type: 'number', isConnected: true, isContentEditable: false, value: '42',
+    getAttribute(n) { return Object.hasOwn(attrs, n) ? attrs[n] : null },
+    setAttribute(n, v) { attrs[n] = String(v) },
+    getBoundingClientRect() { return { left: 10, top: 10, right: 110, bottom: 40, width: 100, height: 30 } },
+    scrollIntoView() {}, focus() {},
+    select() { throw Error('InvalidStateError') },
+    dispatchEvent() { return true },
+  }
+  const doc = {
+    querySelector(sel) { return String(sel).includes('data-dsh-ref') ? el : null },
+    querySelectorAll() { return [] }, getElementById() { return null },
+    activeElement: el, title: 'Test', body: { innerText: 'ok' },
+  }
+  const run = (expr) => new Function(
+    'document', 'getComputedStyle', 'innerWidth', 'innerHeight', 'devicePixelRatio', 'scrollX', 'scrollY', 'location',
+    `return ${expr}`,
+  )(doc, () => ({ display: 'block', visibility: 'visible', opacity: '1' }), 1000, 800, 1, 0, 0, { href: 'https://example.com/' })
+  const fake = makeFakeCdp()
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  await browser.observe(fgChrome, { observationId: 'obs_num' })
+  await browser._focusRef('b1_1').catch(() => {})
+  const focusExpr = fake.methods.filter((m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('data-dsh-ref') && String(m.params?.expression || '').includes('querySelector')).pop()?.params.expression
+  const res = run(focusExpr)
+  assert.equal(res.ok, true)
+  assert.equal(res.cleared, true)
+  assert.equal(el.value, '', 'unsupported select() must still clear the value before typing')
+})
+
+test('browser-cdp: _focusRef rejects non-text input types such as checkbox without mutating them', async () => {
+  const attrs = { 'aria-label': '同意', role: '' }
+  let focused = 0
+  let dispatched = 0
+  const el = {
+    tagName: 'INPUT', type: 'checkbox', isConnected: true, isContentEditable: false, value: 'on',
+    getAttribute(n) { return Object.hasOwn(attrs, n) ? attrs[n] : null },
+    setAttribute(n, v) { attrs[n] = String(v) },
+    getBoundingClientRect() { return { left: 10, top: 10, right: 110, bottom: 40, width: 100, height: 30 } },
+    scrollIntoView() {}, focus() { focused++ }, select() {},
+    dispatchEvent() { dispatched++; return true },
+  }
+  const doc = {
+    querySelector(sel) { return String(sel).includes('data-dsh-ref') ? el : null },
+    querySelectorAll() { return [] }, getElementById() { return null },
+    activeElement: el, title: 'Test', body: { innerText: 'ok' },
+  }
+  const run = (expr) => new Function(
+    'document', 'getComputedStyle', 'innerWidth', 'innerHeight', 'devicePixelRatio', 'scrollX', 'scrollY', 'location',
+    `return ${expr}`,
+  )(doc, () => ({ display: 'block', visibility: 'visible', opacity: '1' }), 1000, 800, 1, 0, 0, { href: 'https://example.com/' })
+  const fake = makeFakeCdp()
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  await browser.observe(fgChrome, { observationId: 'obs_checkbox' })
+  await browser._focusRef('b1_1').catch(() => {})
+  const focusExpr = fake.methods.filter((m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('data-dsh-ref') && String(m.params?.expression || '').includes('querySelector')).pop()?.params.expression
+  const res = run(focusExpr)
+  assert.equal(res.ok, true)
+  assert.equal(res.editable, false, 'checkbox must not be treated as an editable text field')
+  assert.equal(el.value, 'on', 'refusing a checkbox must not clear its value')
+  assert.equal(focused, 0, 'refusing a checkbox must not move focus')
+  assert.equal(dispatched, 0, 'refusing a checkbox must not fire an input event')
+})
+
+test('browser-cdp: clear-value fallback writes through the native value setter for framework-controlled inputs', () => {
+  const src = readFileSync(new URL('../browser-cdp.js', import.meta.url), 'utf8')
+  assert.match(src, /Object\.getOwnPropertyDescriptor\(proto, 'value'\)/)
+  assert.match(src, /desc\.set\.call\(el, ''\)/)
+  assert.match(src, /typeof HTMLInputElement !== 'undefined'/)
 })
 
 test('browser-cdp: activeFocus returns DOM focus details and compiles inside the page', async () => {
@@ -289,4 +683,176 @@ test('engine: click by label prefers the live Browser DOM lane over UIA/mouse wh
   assert.match(out.result, /Browser DOM clicked "发送"/)
   assert.equal(calls.some((c) => c[0] === 'click' || c[0] === 'move'), false, 'CDP click must not use the OS mouse')
   assert.equal(fake.methods.filter((m) => m.method === 'Input.dispatchMouseEvent' && m.params.type === 'mousePressed').length, 1)
+})
+
+test('browser-cdp: close during a pending WebSocket attach closes the late socket instead of leaking it', async () => {
+  const fake = makeFakeCdp()
+  let enteredResolve
+  let release
+  const entered = new Promise((resolve) => { enteredResolve = resolve })
+  const gate = new Promise((resolve) => { release = resolve })
+  const browser = new BrowserCDP({
+    disabled: false,
+    fetchImpl: fake.fetchImpl,
+    openSocket: async () => {
+      enteredResolve()
+      await gate
+      return fake.socket
+    },
+    log: () => {},
+  })
+  const pending = browser.attachForForeground(fgChrome)
+  await entered
+  browser.close()
+  release()
+  assert.equal(await pending, null)
+  assert.equal(fake.socket.closed, true, 'late socket must be closed after browser.close()')
+  assert.equal(browser.conn, null)
+  assert.equal(browser.attached, null)
+})
+
+test('openWebSocket rejects promptly when a native WebSocket closes before opening', async () => {
+  const prev = globalThis.WebSocket
+  class ClosingSocket {
+    constructor() {
+      this.readyState = 0
+      setTimeout(() => { this.readyState = 3; this.onclose?.({}) }, 5)
+    }
+    close() {}
+    send() {}
+  }
+  globalThis.WebSocket = ClosingSocket
+  try {
+    const opened = openWebSocket('ws://127.0.0.1:1/devtools/page/x', 5000)
+    const verdict = await Promise.race([
+      opened.then(() => 'resolved', (e) => `rejected:${e.message}`),
+      new Promise((r) => setTimeout(() => r('hung'), 300)),
+    ])
+    assert.match(verdict, /^rejected:.*closed before open/)
+  } finally {
+    globalThis.WebSocket = prev
+  }
+})
+
+test('openWebSocket rejects promptly when the raw fallback socket closes before the upgrade', async () => {
+  const prev = globalThis.WebSocket
+  globalThis.WebSocket = undefined
+  const server = net.createServer((socket) => { socket.destroy() })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  try {
+    const opened = openWebSocket(`ws://127.0.0.1:${port}/devtools/page/x`, 5000)
+    const verdict = await Promise.race([
+      opened.then(() => 'resolved', (e) => `rejected:${e.message}`),
+      new Promise((r) => setTimeout(() => r('hung'), 500)),
+    ])
+    assert.match(verdict, /^rejected:/)
+  } finally {
+    globalThis.WebSocket = prev
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test('browser-cdp: a failed fresh observation invalidates the old DOM snapshot', async () => {
+  const fake = makeFakeCdp()
+  const browser = new BrowserCDP({
+    disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {},
+  })
+  const first = await browser.observe(fgChrome, { fresh: true, observationId: 'obs_1' })
+  assert.ok(first?.elements?.length)
+  assert.ok(browser.current(fgChrome))
+  browser.rawEvaluate = async () => ({ ok: false })
+  const second = await browser.observe(fgChrome, { fresh: true, observationId: 'obs_2' })
+  assert.equal(second, null)
+  assert.equal(browser.current(fgChrome), null, 'old DOM refs must not survive a failed re-observation')
+  assert.equal(await browser.ensureObserved(fgChrome), null)
+  assert.equal(browser.findRefByText('发送'), null)
+})
+
+test('browser-cdp: same-title foreground switch invalidates cached DOM and shifted keys keep their real text', async () => {
+  const fake = makeFakeCdp()
+  const browser = new BrowserCDP({
+    disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {},
+  })
+  await browser.observe(fgChrome, { observationId: 'obs_1' })
+  assert.ok(browser.current(fgChrome))
+  assert.equal(browser.current({ ...fgChrome, hwnd: 'other-chrome-window' }), null)
+  assert.equal(buildKeyDef('shift+a').text, 'A')
+  assert.equal(buildKeyDef('shift+1').text, '!')
+  assert.equal(buildKeyDef('shift+1').key, '!')
+  assert.equal(buildKeyDef('shift+1').code, 'Digit1')
+  assert.equal(buildKeyDef('shift+/').key, '?')
+  assert.equal(buildKeyDef('ctrl+shift+1').key, '!')
+  await browser.pressShortcut('ctrl+a')
+  await browser.pressShortcut('shift+a')
+  await browser.pressShortcut('enter')
+  const keys = fake.methods.filter((m) => m.method === 'Input.dispatchKeyEvent').map((m) => m.params)
+  assert.equal(keys[0].type, 'rawKeyDown', 'ctrl shortcut must not generate a stray character')
+  assert.equal(keys[0].text, undefined)
+  assert.equal(keys[2].type, 'keyDown')
+  assert.equal(keys[2].text, 'A')
+  assert.equal(keys[4].type, 'keyDown')
+  assert.equal(keys[4].text, '\r', 'Enter keeps its newline character for forms and editable fields')
+})
+
+test('browser-cdp: programmatic scrolling is instant so smooth-scroll pages cannot shift click coordinates mid-animation', () => {
+  const src = readFileSync(new URL('../browser-cdp.js', import.meta.url), 'utf8')
+  const scrolls = src.match(/scrollIntoView\(\{[^}]*\}\)/g) || []
+  assert.ok(scrolls.length >= 2)
+  for (const call of scrolls) assert.match(call, /behavior:\s*'instant'/, `scrollIntoView must bypass CSS smooth scroll: ${call}`)
+})
+
+test('browser-cdp: ref clicks scroll partially visible elements and aim at the visible intersection centre', () => {
+  const src = readFileSync(new URL('../browser-cdp.js', import.meta.url), 'utf8')
+  assert.match(src, /r\.left < 0 \|\| r\.top < 0 \|\| r\.right > innerWidth \|\| r\.bottom > innerHeight/)
+  assert.match(src, /const vx0 = Math\.max\(0, r\.left\), vy0 = Math\.max\(0, r\.top\)/)
+  assert.match(src, /x: \(vx0 \+ vx1\) \/ 2, y: \(vy0 \+ vy1\) \/ 2/)
+})
+
+test('browser-cdp: password-word buttons stay normal controls instead of sensitive fields', async () => {
+  const attrs = { id: 'toggle-password', 'aria-label': '显示密码', title: 'Show password' }
+  const el = {
+    tagName: 'BUTTON', type: 'button', id: 'toggle-password', isContentEditable: false, value: '', innerText: '显示密码',
+    getAttribute(n) { return Object.hasOwn(attrs, n) ? attrs[n] : null },
+    setAttribute(n, v) { attrs[n] = String(v) }, removeAttribute(n) { delete attrs[n] },
+    getBoundingClientRect() { return { left: 10, top: 10, right: 110, bottom: 40, width: 100, height: 30 } },
+  }
+  const doc = {
+    querySelector() { return null },
+    querySelectorAll(sel) { return String(sel) === '[data-dsh-ref]' ? [] : [el] },
+    getElementById() { return null }, activeElement: el, title: 'Login', body: { innerText: 'Show password' },
+  }
+  const run = (expr) => new Function(
+    'document', 'getComputedStyle', 'innerWidth', 'innerHeight', 'devicePixelRatio', 'scrollX', 'scrollY', 'location',
+    `return ${expr}`,
+  )(doc, () => ({ display: 'block', visibility: 'visible', opacity: '1' }), 1000, 800, 1, 0, 0, { href: 'https://example.com/' })
+  const fake = makeFakeCdp()
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  await browser.observe(fgChrome, { observationId: 'obs_btn' })
+  const observeExpr = fake.methods.filter((m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('const prefix')).pop()?.params.expression
+  const page = run(observeExpr)
+  assert.equal(page.elements[0].sensitive, false, 'a button mentioning password is not a password field')
+  assert.equal(page.elements[0].name, '显示密码', 'button label must not be replaced with [password field]')
+
+  const probe = new BrowserCDP({ disabled: false })
+  probe.rawEvaluate = async (expr) => run(expr)
+  probe.cdp = async () => ({})
+  await probe.pressShortcut('enter')
+  assert.equal(await probe.typeActive('x'), false, 'active button is not an editable field')
+})
+
+test('browser-cdp: malformed shortcut chords with empty components are rejected', () => {
+  const browser = new BrowserCDP({ disabled: false })
+  assert.equal(browser.supportsShortcut('ctrl+a'), true)
+  for (const bad of ['ctrl++a', '+delete', 'ctrl+enter+', 'ctrl+++a']) {
+    assert.equal(browser.supportsShortcut(bad), false, `malformed chord must be rejected: ${bad}`)
+  }
+})
+
+test('browser-cdp: hasText searches past the 60000-character page text truncation', async () => {
+  const browser = new BrowserCDP({ disabled: false })
+  const long = 'a'.repeat(70000) + ' needle ' + 'b'.repeat(10)
+  browser.pageText = async (max) => String(long).slice(0, max)
+  assert.equal(await browser.hasText('needle'), true, 'text past char 60000 must still be found')
+  assert.equal(await browser.hasText('needle', { state: 'disappear' }), false, 'present text past the cutoff must not look disappeared')
 })

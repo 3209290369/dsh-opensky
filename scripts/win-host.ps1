@@ -2,6 +2,7 @@
 # Long-lived PowerShell (5.1+) helper driven by driver.js over stdin/stdout JSON lines.
 # Provides: DPI-aware screen capture, JPEG resize, pixel diff, mouse/keyboard input,
 # foreground-window info, clipboard image copy and a UI Automation control snapshot.
+param([switch]$Shortcuts)
 $ErrorActionPreference = 'Stop'
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -629,7 +630,7 @@ public static class OSK {
   }
 
   static bool Extended(ushort vk) {
-    return (vk >= 0x21 && vk <= 0x28) || vk == 0x2D || vk == 0x2E || (vk >= 0x5B && vk <= 0x5D);
+    return (vk >= 0x21 && vk <= 0x28) || vk == 0x2C || vk == 0x2D || vk == 0x2E || vk == 0x90 || (vk >= 0x5B && vk <= 0x5D);
   }
   static void KeyEvent(ushort vk, bool down) {
     INPUT[] a = new INPUT[1];
@@ -655,10 +656,18 @@ public static class OSK {
     SendInput(1, a, Marshal.SizeOf(typeof(INPUT)));
   }
   public static void TypeText(string s) {
-    foreach (char c in s) {
-      if (c == '\r') continue;
-      if (c == '\n') { KeyEvent(0x0D, true); KeyEvent(0x0D, false); }
-      else { UnicodeChar((ushort)c, true); UnicodeChar((ushort)c, false); }
+    for (int i = 0; i < s.Length; i++) {
+      char c = s[i];
+      if (c == '\r') {
+        // CRLF is one newline; a lone CR (common in Windows clipboard text)
+        // must still produce Enter instead of being silently dropped.
+        if (i + 1 < s.Length && s[i + 1] == '\n') i++;
+        KeyEvent(0x0D, true); KeyEvent(0x0D, false);
+      } else if (c == '\n') {
+        KeyEvent(0x0D, true); KeyEvent(0x0D, false);
+      } else {
+        UnicodeChar((ushort)c, true); UnicodeChar((ushort)c, false);
+      }
       System.Threading.Thread.Sleep(2);
     }
   }
@@ -1007,6 +1016,16 @@ Add-Type -TypeDefinition $cs -ReferencedAssemblies System.Drawing, System.Window
 $script:uiaSeq = 0
 $script:uiaEls = @{}
 
+# Shared sensitive-field heuristic for UIA items and focused-field reports.
+# Kept in sync with policy.js: passwords, PINs, OTP/verification codes, CVV and
+# card numbers must never be returned as plain names, exposed as editable
+# ValuePattern targets, or auto-filled by the host.
+function Test-SensitiveField([string]$aid, [string]$label) {
+  if ($aid -and $aid -match '(?i)pass(?:word|wd|code)|\bpwd\b|\u5bc6\u7801|\u5bc6\u78bc|otp|onetime|one[- ]?time|verification|securitycode|cvv|cvc|cardnum|cardnumber|creditcard|\u9a8c\u8bc1\u7801') { return $true }
+  if ($label -and $label -match '(?i)password|passwd|\bpwd\b|passcode|\bpin\b|\u5bc6\u7801|\u5bc6\u78bc|\u53e3\u4ee4|\u9a8c\u8bc1\u7801|\u6821\u9a8c\u7801|\u52a8\u6001\u7801|\u5b89\u5168\u7801|\botp\b|\bcvv\b|\bcvc\b|one[- ]?time|(?:verification|security)[- ]?code|card\s*number|credit\s*card|\u94f6\u884c\u5361|\u4fe1\u7528\u5361|\u5361\u53f7') { return $true }
+  return $false
+}
+
 function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd) {
   $result = New-Object System.Collections.ArrayList
   # Drop handles older than 60 s so the helper never accumulates stale elements.
@@ -1043,9 +1062,8 @@ function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd) {
           $editable = ($role -eq 'edit' -or $role -eq 'document' -or $role -eq 'combobox')
           $sensitive = $false
           try { $sensitive = [bool]$cur.IsPassword } catch {}
-          if (-not $sensitive -and ($role -eq 'edit' -or $role -eq 'document')) {
-            if ($autoId -match '(?i)pass(?:word|wd|code)?|pwd|\u5bc6\u7801|\u5bc6\u78bc') { $sensitive = $true }
-            elseif ($name -and $name -match '(?i)^\s*(?:password|passwd|pwd|\u5bc6\u7801|\u5bc6\u78bc|\u53e3\u4ee4|passcode|pin)\s*$') { $sensitive = $true }
+          if (-not $sensitive -and ($role -eq 'edit' -or $role -eq 'combobox')) {
+            if (Test-SensitiveField $autoId $name) { $sensitive = $true }
           }
           if (-not $name -or $name.Trim().Length -eq 0) {
             if ($editable) {
@@ -1099,7 +1117,7 @@ function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd) {
               x = [int][Math]::Round($r.X); y = [int][Math]::Round($r.Y);
               w = [int][Math]::Round($r.Width); h = [int][Math]::Round($r.Height);
               invoke = $canInvoke; settable = $canSet; sensitive = $sensitive; isPassword = $sensitive; iid = $iid;
-              automationId = $autoId
+              automationId = $(if ($sensitive) { '' } else { $autoId })
             })
           }
         }
@@ -1111,11 +1129,251 @@ function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd) {
   return $result
 }
 
+function Normalize-AccelText([string]$raw) {
+  if (-not $raw) { return '' }
+  $s = ($raw -replace '\s+', ' ').Trim().Trim('(', ')')
+  $s = $s -replace '\s*\+\s*', '+'
+  if ($s.EndsWith('++')) { $s = $s.Substring(0, $s.Length - 1) + 'plus' }
+  if ($s.Length -lt 1 -or $s.Length -gt 48) { return '' }
+  if ($s -notmatch '(?i)^(?:(?:ctrl|control|alt|shift|win|windows|meta)\+)*(?:[a-z0-9,./=\[\]\-;''`\\<>]|f(?:[1-9]|1[0-9]|2[0-4])|delete|enter|escape|tab|space|backspace|home|end|pageup|pagedown|left|right|up|down|insert|printscreen|capslock|numlock|scrolllock|pause|menu|plus|minus)$') { return '' }
+  $s = $s -replace '(?i)\b(?:control|ctrl)\b', 'Ctrl'
+  $s = $s -replace '(?i)\bwindows\b', 'Win'
+  $s = $s -replace '(?i)\bwin\b', 'Win'
+  $s = $s -replace '(?i)\balt\b', 'Alt'
+  $s = $s -replace '(?i)\bshift\b', 'Shift'
+  $s = $s -replace '(?i)\bmeta\b', 'Meta'
+  return $s
+}
+
+function Get-OpenMenuElements([object]$rootEl, [int]$procId, [long]$fgHwnd, [hashtable]$known) {
+  $menus = New-Object System.Collections.ArrayList
+  try {
+    $cond = New-Object System.Windows.Automation.PropertyCondition(
+      [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+      [System.Windows.Automation.ControlType]::Menu)
+    $addRoot = {
+      param($scopeEl)
+      try {
+        $first = $scopeEl.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+        if ($null -eq $first) { return }
+        $firstOff = $false
+        try { $firstOff = [bool]$first.Current.IsOffscreen } catch {}
+        $frid = ''
+        try { $frid = ($first.GetRuntimeId() -join '.') } catch {}
+        if ((-not $firstOff) -and $frid -and (-not $known.ContainsKey($frid))) {
+          $known[$frid] = $true
+          [void]$menus.Add($first)
+          return
+        }
+        # First match is hidden/known (e.g. a parent menu): look for an onscreen
+        # newly opened nested submenu as well.
+        foreach ($m in $scopeEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) {
+          $off = $false
+          try { $off = [bool]$m.Current.IsOffscreen } catch {}
+          if ($off) { continue }
+          $rid = ''
+          try { $rid = ($m.GetRuntimeId() -join '.') } catch {}
+          if ($rid -and $known.ContainsKey($rid)) { continue }
+          if ($rid) { $known[$rid] = $true }
+          [void]$menus.Add($m)
+        }
+      } catch {}
+    }
+    & $addRoot $rootEl
+    try {
+      $pc = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $procId)
+      foreach ($w in [System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $pc)) {
+        $wh = 0
+        try { $wh = [long]$w.Current.NativeWindowHandle } catch {}
+        if ($wh -eq $fgHwnd) { continue }
+        try {
+          $wr = ($w.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower()
+          if ($wr -eq 'menu') {
+            $off = $false
+            try { $off = [bool]$w.Current.IsOffscreen } catch {}
+            if (-not $off) {
+              $rid = ''
+              try { $rid = ($w.GetRuntimeId() -join '.') } catch {}
+              if ((-not $rid) -or (-not $known.ContainsKey($rid))) {
+                if ($rid) { $known[$rid] = $true }
+                [void]$menus.Add($w)
+              }
+            }
+          } else {
+            & $addRoot $w
+          }
+        } catch {}
+      }
+    } catch {}
+  } catch {}
+  return $menus
+}
+
+function Walk-UiaShortcuts([object]$el, [int]$depth, [hashtable]$ctx) {
+  if ($depth -gt 8) { return }
+  $child = $null
+  try { $child = $ctx.walker.GetFirstChild($el) } catch {}
+  while ($null -ne $child) {
+    if ($ctx.scanned -ge $ctx.maxNodes -or $ctx.sw.ElapsedMilliseconds -ge $ctx.maxMs) { $ctx.truncated = $true; return }
+    if ([long][OSK]::ForegroundLong() -ne $ctx.fgHwnd) { $ctx.truncated = $true; $ctx.stale = $true; return }
+    $rid = ''
+    try { $rid = ($child.GetRuntimeId() -join '.') } catch {}
+    if ($rid -and $ctx.visited.ContainsKey($rid)) {
+      try { $child = $ctx.walker.GetNextSibling($child) } catch { $child = $null }
+      continue
+    }
+    if ($rid) { $ctx.visited[$rid] = $true }
+    $ctx.scanned = $ctx.scanned + 1
+    $role = ''
+    $expandedHere = $false
+    try {
+      $cur = $child.Current
+      try { $role = ($cur.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower() } catch {}
+      $name = ''
+      try { $name = [string]$cur.Name } catch {}
+      $help = ''
+      try { $help = [string]$cur.HelpText } catch {}
+      $accel = ''
+      try { $accel = [string]$cur.AcceleratorKey } catch {}
+      $access = ''
+      try { $access = [string]$cur.AccessKey } catch {}
+      $display = ($name -replace '\s+', ' ').Trim()
+      $keys = Normalize-AccelText $accel
+      if (-not $keys -and $name) {
+        $rawName = $name
+        if ($rawName -match '^(.*?)\t+([^\t]+)$') {
+          $k = Normalize-AccelText $Matches[2]
+          if ($k) { $keys = $k; $display = ($Matches[1] -replace '\s+', ' ').Trim() }
+        }
+        if (-not $keys -and $rawName -match '^(.*?)\s*\(([^()]{2,40})\)\s*$') {
+          $k = Normalize-AccelText $Matches[2]
+          if ($k) { $keys = $k; $display = ($Matches[1] -replace '\s+', ' ').Trim() }
+        }
+      }
+      if (-not $keys -and $help) {
+        $h = ($help -replace '\s+', ' ').Trim()
+        if ($h -match '^(?:[A-Za-z0-9]+\+)+[A-Za-z0-9]+$|^F(?:[1-9]|1[0-9]|2[0-4])$') { $keys = Normalize-AccelText $h }
+      }
+      if ($keys -and $role -match '^(menuitem|button|splitbutton|tabitem|listitem)$') {
+        $use = $display
+        if (-not $use) { $use = ($help -replace '\s+', ' ').Trim() }
+        if (-not $use -and $access) { $use = 'menu ' + $access }
+        if ($use) {
+          if ($use.Length -gt 72) { $use = $use.Substring(0, 72) }
+          if ($keys.Length -gt 36) { $keys = $keys.Substring(0, 36) }
+          $dedupe = ($keys.ToLowerInvariant() + '|' + $use.ToLowerInvariant())
+          if (-not $ctx.seen.ContainsKey($dedupe) -and $ctx.out.Count -lt $ctx.maxItems) {
+            $ctx.seen[$dedupe] = $true
+            [void]$ctx.out.Add([pscustomobject]@{ keys = $keys; use = $use; role = $role; source = 'uia' })
+          } elseif ($ctx.out.Count -ge $ctx.maxItems) {
+            $ctx.truncated = $true
+          }
+        }
+      }
+      $canExpand = ($role -eq 'menuitem' -or $role -eq 'splitbutton' -or ($role -eq 'button' -and $depth -le 2 -and $access))
+      if ($canExpand -and $depth -lt 7 -and $ctx.expanded.Count -lt 24) {
+        try {
+          $ecp = $child.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+          if ($null -ne $ecp) {
+            $st = [string]$ecp.Current.ExpandCollapseState
+            if ($st -eq 'Collapsed') {
+              $ecp.Expand()
+              [void]$ctx.expanded.Add($child)
+              $expandedHere = $true
+              try {
+                Start-Sleep -Milliseconds 50
+                # Popup menus may be attached outside the expanded item's subtree
+                # (e.g. XAML flyouts); scan every newly opened menu right now,
+                # while it is still open, then collapse this item again. Also
+                # check the item's own subtree while open for providers that
+                # attach submenu children directly to the MenuItem.
+                foreach ($m in (Get-OpenMenuElements $ctx.rootEl $ctx.fgPid $ctx.fgHwnd $ctx.menus)) {
+                  if ($ctx.sw.ElapsedMilliseconds -lt $ctx.maxMs -and $ctx.scanned -lt $ctx.maxNodes) {
+                    Walk-UiaShortcuts $m 0 $ctx
+                  }
+                }
+                if ($ctx.sw.ElapsedMilliseconds -lt $ctx.maxMs -and $ctx.scanned -lt $ctx.maxNodes) {
+                  Walk-UiaShortcuts $child 0 $ctx
+                }
+              } finally {
+                try { $ecp.Collapse() } catch {}
+              }
+            }
+          }
+        } catch {}
+      }
+    } catch {}
+    $recurse = ($role -match '^(menu|menubar|toolbar|ribbon|tab|tabitem|splitbutton)$') -or
+               (($depth -le 2) -and ($role -match '^(pane|group|window|custom)$'))
+    if (-not $expandedHere -and $recurse) {
+      if ($ctx.sw.ElapsedMilliseconds -lt $ctx.maxMs -and $ctx.scanned -lt $ctx.maxNodes) {
+        Walk-UiaShortcuts $child ($depth + 1) $ctx
+      }
+    }
+    try { $child = $ctx.walker.GetNextSibling($child) } catch { $child = $null }
+  }
+}
+
+# Enumerate visible UIA menu/ribbon accelerators for the foreground (or given)
+# window. Collapsed menu items are expanded via ExpandCollapsePattern (never
+# via mouse/keyboard) and collapsed again promptly and in finally, under strict
+# node/time caps so it cannot stall the live loop.
+function Uia-MenuShortcuts([int]$maxNodes, [int]$maxItems, [int]$maxMs, [long]$hwnd) {
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $empty = [pscustomobject]@{ shortcuts = @(); scanned = 0; expanded = 0; truncated = $false; stale = $false; ms = 0; _menus = 0 }
+  $fgNow = [long]0
+  try { $fgNow = [long][OSK]::ForegroundLong() } catch {}
+  if ($hwnd -eq 0) { $hwnd = $fgNow }
+  if ($hwnd -eq 0) { return $empty }
+  if ($fgNow -ne $hwnd) {
+    # Only scan the foreground window; expanding menus of another app in the
+    # background could mix its accelerators into the requested app's card.
+    $empty.stale = $true
+    $empty.truncated = $true
+    $empty.ms = [int]$sw.ElapsedMilliseconds
+    return $empty
+  }
+  $fgHwnd = $hwnd
+  $fgPid = 0
+  try { $fgPid = [OSK]::WindowPid($fgHwnd) } catch {}
+  $rootEl = $null
+  try { $rootEl = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd) } catch {}
+  if ($null -eq $rootEl) { $empty.ms = [int]$sw.ElapsedMilliseconds; return $empty }
+  if ($fgPid -le 0) { try { $fgPid = [int]$rootEl.Current.ProcessId } catch {} }
+  $ctx = @{
+    out = (New-Object System.Collections.ArrayList); seen = @{}; visited = @{}; menus = @{};
+    expanded = (New-Object System.Collections.ArrayList);
+    scanned = 0; truncated = $false; stale = $false; sw = $sw;
+    maxNodes = $maxNodes; maxItems = $maxItems; maxMs = $maxMs;
+    fgHwnd = $fgHwnd; fgPid = $fgPid; rootEl = $rootEl;
+    walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+  }
+  try {
+    Walk-UiaShortcuts $rootEl 0 $ctx
+  } finally {
+    for ($i = $ctx.expanded.Count - 1; $i -ge 0; $i--) {
+      try {
+        $e = $ctx.expanded[$i]
+        $p = $e.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+        if ($null -ne $p -and [string]$p.Current.ExpandCollapseState -ne 'Collapsed') { $p.Collapse() }
+      } catch {}
+    }
+  }
+  return [pscustomobject]@{
+    shortcuts = @($ctx.out); scanned = $ctx.scanned; expanded = $ctx.expanded.Count;
+    truncated = $ctx.truncated; stale = $ctx.stale; ms = [int]$sw.ElapsedMilliseconds
+  }
+}
+
 # Build the numbered Set-of-Mark list for a live snapshot: named, reasonable-size
 # controls inside the captured area, de-duplicated by label + coarse position,
 # preferring InvokePattern-capable controls.
-function Get-NumberedItems([int]$maxItems, $cap = $null) {
-  $raw = Uia-Items 300 64 0
+function Get-NumberedItems([int]$maxItems, $cap = $null, [long]$hwnd = 0) {
+  # Bind the UIA scan to the same foreground window that produced the capture
+  # rect; resolving the foreground again here could mix another window's items
+  # into this screenshot if focus changes between measurement and scan.
+  $raw = Uia-Items 300 64 $hwnd
   $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
   $bx = [int]$b.X; $by = [int]$b.Y; $bw = [int]$b.Width; $bh = [int]$b.Height
   if ($null -ne $cap) { $bx = [int]$cap.x; $by = [int]$cap.y; $bw = [int]$cap.w; $bh = [int]$cap.h }
@@ -1481,7 +1739,7 @@ function Get-ForegroundInfo {
   }
 }
 
-function Get-FocusedFieldInfo {
+function Get-FocusedFieldInfo([long]$HwndHint = 0) {
   $field = $null
   try {
     $el = $null
@@ -1489,10 +1747,20 @@ function Get-FocusedFieldInfo {
     $fh = 0
     $fgHwnd = 0
     $fgClass = ''
-    try { $fgHwnd = [long][OSK]::ForegroundLong() } catch {}
+    if ($HwndHint -gt 0) { $fgHwnd = $HwndHint } else { try { $fgHwnd = [long][OSK]::ForegroundLong() } catch {} }
     try { if ($fgHwnd -ne 0) { $fgClass = [string][OSK]::WindowClass($fgHwnd) } } catch {}
     $chromiumFg = ($fgClass -match '(?i)Chrome_WidgetWin|Electron')
     try { $fh = [long][OSK]::FocusedHwnd() } catch {}
+    if ($HwndHint -gt 0 -and $fh -ne 0) {
+      # Focus is global, not scoped to the foreground window. If the caller
+      # already measured the foreground and the keyboard focus now belongs to
+      # another process, fail closed instead of reporting that other app's
+      # (possibly non-password) field as this window's focus.
+      $fgPid = 0; $fhPid = 0
+      try { if ($fgHwnd -ne 0) { $fgPid = [OSK]::WindowPid($fgHwnd) } } catch {}
+      try { $fhPid = [OSK]::WindowPid($fh) } catch {}
+      if ($fgPid -gt 0 -and $fhPid -gt 0 -and $fgPid -ne $fhPid) { return $null }
+    }
     if ($fh -ne 0) {
       $useHandle = ($null -eq $el) -or ($fh -ne $fgHwnd)
       if ($useHandle) {
@@ -1557,9 +1825,8 @@ function Get-FocusedFieldInfo {
         try { $nh = [long]$el.Current.NativeWindowHandle } catch {}
         $isPass = $false
         try { $isPass = [bool]$el.Current.IsPassword } catch {}
-        if (-not $isPass -and ($role -eq 'edit' -or $role -eq 'document')) {
-          if ($aid -match '(?i)pass(?:word|wd|code)?|pwd|\u5bc6\u7801|\u5bc6\u78bc') { $isPass = $true }
-          elseif ($name -match '(?i)^\s*(?:password|passwd|pwd|\u5bc6\u7801|\u5bc6\u78bc|\u53e3\u4ee4|passcode|pin)\s*$') { $isPass = $true }
+        if (-not $isPass -and ($role -eq 'edit' -or $role -eq 'combobox')) {
+          if (Test-SensitiveField $aid $name) { $isPass = $true }
         }
         $editableByClass = ($klass -match '(?i)Edit|RichEdit|ProseMirror|tiptap|CodeMirror|monaco|Scintilla|contenteditable')
         $chromiumContainer = ($klass -match '(?i)Chrome_RenderWidgetHostHWND|Chrome_WidgetWin|Intermediate D3D Window')
@@ -1576,7 +1843,7 @@ function Get-FocusedFieldInfo {
           if ($display.Length -gt 96) { $display = $display.Substring(0, 96) }
         }
         $field = [pscustomobject]@{
-          id = $rid; name = $display; role = $role; className = $klass; automationId = $aid;
+          id = $rid; name = $display; role = $role; className = $klass; automationId = $(if ($isPass) { '' } else { $aid });
           sensitive = $isPass; isPassword = $isPass; editable = $editable; containerOnly = $container;
           isKeyboardFocusable = $kfocus; hasKeyboardFocus = $hfocus; nativeHwnd = "$nh";
           rect = @([int][Math]::Round($r.X), [int][Math]::Round($r.Y), [int][Math]::Round($r.Width), [int][Math]::Round($r.Height))
@@ -1761,13 +2028,18 @@ function Handle-Request($req) {
         }
         $mk = [pscustomobject]@{ left = $m[0]; top = $m[1]; width = $m[2]; height = $m[3] }
       }
-      $hwnd = [OSK]::ForegroundLong()
+      # Read the foreground once and scan UIA against that exact HWND: reading
+      # fg and then scanning the unnamed foreground could pair one window's
+      # geometry/title with another window's controls if focus changes between
+      # the two calls.
       $fg = Get-ForegroundInfo
-      $field = Get-FocusedFieldInfo
+      $hwnd = 0
+      try { $hwnd = [long]$fg.hwnd } catch {}
+      $field = Get-FocusedFieldInfo $hwnd
       $maxNodes = 320; if ($req.maxNodes) { $maxNodes = [int]$req.maxNodes }
       $maxItems = 64; if ($req.maxItems) { $maxItems = [int]$req.maxItems }
       $items = @()
-      if ($withUia) { $items = @(Uia-Items $maxNodes $maxItems 0) }
+      if ($withUia) { $items = @(Uia-Items $maxNodes $maxItems $hwnd) }
       return [pscustomobject]@{
         foreground = $fg
         focus = [pscustomobject]@{ hwnd = "$hwnd"; rect = [OSK]::WindowRect($hwnd); field = $field }
@@ -1854,7 +2126,7 @@ function Handle-Request($req) {
         $reuse = $req.reuse
         # Always rescan UIA so focus/name/enabled changes are not missed by the
         # screenshot reuse check; reuse now only skips JPEG rendering/attachment.
-        $items = @(Get-NumberedItems 30 $cap)
+        $items = @(Get-NumberedItems 30 $cap ([long]$fgSnap.hwnd))
         $items = @(Assign-StableIds $items $prevList)
         $vis = ''
         try { $vis = [OSK]::SnapPendingHash() } catch {}
@@ -1874,6 +2146,7 @@ function Handle-Request($req) {
           if ($null -ne $rc -and [int]$rc.x -eq [int]$cap.x -and [int]$rc.y -eq [int]$cap.y -and [int]$rc.w -eq [int]$cap.w -and [int]$rc.h -eq [int]$cap.h -and
               $pixelHash -and (-not $pixelHash.StartsWith('err:')) -and [string]$reuse.pixelHash -eq $pixelHash -and
               [string]$reuse.visualHash -eq $vis -and [string]$reuse.itemsSig -eq $itemsSig -and
+              ([string]$reuse.maxEdge -eq "$maxEdge") -and ([string]$reuse.quality -eq "$quality") -and
               [string]$reuse.hwnd -eq "$($fgSnap.hwnd)" -and [string]$reuse.title -eq [string]$fgSnap.title -and
               ([string]$reuse.monitorIndex -eq '' -or [int]$reuse.monitorIndex -eq [int]$mon.index)) {
             $unchanged = $true
@@ -1947,6 +2220,16 @@ function Handle-Request($req) {
       $items = Uia-Items $maxNodes $maxItems $hwnd
       return [pscustomobject]@{ items = @($items) }
     }
+    'shortcuts' {
+      $maxNodes = 600; if ($req.maxNodes) { $maxNodes = [int]$req.maxNodes }
+      $maxItems = 160; if ($req.maxItems) { $maxItems = [int]$req.maxItems }
+      $maxMs = 1500; if ($req.maxMs) { $maxMs = [int]$req.maxMs }
+      if ($maxNodes -lt 20) { $maxNodes = 20 }; if ($maxNodes -gt 2000) { $maxNodes = 2000 }
+      if ($maxItems -lt 1) { $maxItems = 1 }; if ($maxItems -gt 500) { $maxItems = 500 }
+      if ($maxMs -lt 100) { $maxMs = 100 }; if ($maxMs -gt 5000) { $maxMs = 5000 }
+      $hwnd = [long]0; if ($req.hwnd) { $hwnd = [long]$req.hwnd }
+      return (Uia-MenuShortcuts $maxNodes $maxItems $maxMs $hwnd)
+    }
     'invoke' {
       if ($req.dry) { return $true }
       $iid = [string]$req.iid
@@ -1960,7 +2243,9 @@ function Handle-Request($req) {
         $pat = $entry.el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
         if ($null -eq $pat) { throw 'Control has no InvokePattern.' }
         $pat.Invoke()
-        if ($borrow) { Start-Sleep -Milliseconds 60; [OSK]::RestoreAfterBackground($target) }
+        # Invoke already succeeded: a failed foreground restore must never turn
+        # this into an ambiguous error (the caller could retry and double-click).
+        if ($borrow) { try { Start-Sleep -Milliseconds 60; [OSK]::RestoreAfterBackground($target) } catch {} }
         return $true
       } catch {
         if ($borrow) { try { [OSK]::RestoreAfterBackground($target) } catch {} }
@@ -1984,7 +2269,12 @@ function Handle-Request($req) {
         $pat = $entry.el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
         if ($null -eq $pat) { if ($borrow) { [OSK]::RestoreAfterBackground($target) }; return $false }
         $pat.SetValue([string]$req.text)
-        if ($borrow) { Start-Sleep -Milliseconds 40; [OSK]::RestoreAfterBackground($target) }
+        # Restore failures happen after SetValue already succeeded; they must
+        # never fall into the catch below and return $false ("did not work"),
+        # which would invite the engine/model to click + type over the new value.
+        if ($borrow) {
+          try { Start-Sleep -Milliseconds 40; [OSK]::RestoreAfterBackground($target) } catch {}
+        }
         return $true
       } catch {
         if ($borrow) { try { [OSK]::RestoreAfterBackground($target) } catch {} }
@@ -2025,8 +2315,9 @@ function Handle-Request($req) {
       return (Ocr-Screen $maxEdge $ocrRect)
     }
     'focus' {
-      $hwnd = [OSK]::ForegroundLong()
-      return [pscustomobject]@{ hwnd = "$hwnd"; rect = [OSK]::WindowRect($hwnd); field = (Get-FocusedFieldInfo) }
+      $fg = Get-ForegroundInfo
+      $hwnd = [long]$fg.hwnd
+      return [pscustomobject]@{ hwnd = "$hwnd"; rect = [OSK]::WindowRect($hwnd); field = (Get-FocusedFieldInfo $hwnd) }
     }
     'clipboard' {
       $src = New-Object System.Drawing.Bitmap([string]$req.png)
@@ -2038,6 +2329,25 @@ function Handle-Request($req) {
     }
     default { throw "Unknown action: $($req.action)" }
   }
+}
+
+# Dedicated one-shot shortcut scan mode: separate process so menu expansion
+# never blocks the long-lived RPC host used for snapshots/input.
+if ($Shortcuts) {
+  try {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { throw 'missing shortcut scan payload' }
+    $spec = $line | ConvertFrom-Json
+    $h = [long]0
+    if ($null -ne $spec.hwnd) { $h = [long]$spec.hwnd }
+    $res = Uia-MenuShortcuts ([int]$spec.maxNodes) ([int]$spec.maxItems) ([int]$spec.maxMs) $h
+    [Console]::Out.WriteLine(($res | ConvertTo-Json -Depth 8 -Compress))
+    [Console]::Out.Flush()
+  } catch {
+    [Console]::Error.WriteLine("$($_.Exception.Message)")
+    exit 1
+  }
+  exit 0
 }
 
 while ($true) {

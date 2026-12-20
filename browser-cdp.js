@@ -15,6 +15,7 @@ import net from 'node:net'
 import tls from 'node:tls'
 import { randomBytes } from 'node:crypto'
 import { normalizeShortcut } from './commands.js'
+import { isSafePasswordKey } from './policy.js'
 
 const DEFAULT_ENDPOINT = 'http://127.0.0.1:9222'
 const TITLE_RE = /\b(google chrome|microsoft edge|chromium|brave)\b/i
@@ -55,6 +56,14 @@ function wrapNativeWebSocket(url, timeoutMs) {
   return new Promise((resolve, reject) => {
     let ws
     try { ws = new globalThis.WebSocket(url) } catch (e) { reject(e); return }
+    let settled = false
+    let timer = null
+    const settleReject = (err) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      reject(err)
+    }
     const facade = {
       send: (text) => ws.send(text),
       close: () => { try { ws.close() } catch {} },
@@ -62,11 +71,13 @@ function wrapNativeWebSocket(url, timeoutMs) {
       onclose: null,
       onerror: null,
     }
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       try { ws.close() } catch {}
-      reject(Error('CDP WebSocket open timeout'))
+      settleReject(Error('CDP WebSocket open timeout'))
     }, timeoutMs)
     ws.onopen = () => {
+      if (settled) return
+      settled = true
       clearTimeout(timer)
       resolve(facade)
     }
@@ -84,14 +95,13 @@ function wrapNativeWebSocket(url, timeoutMs) {
       facade.onmessage?.({ data })
     }
     ws.onerror = (ev) => {
-      clearTimeout(timer)
       const msg = ev?.message || ev?.error?.message || 'CDP WebSocket error'
-      if (ws.readyState !== 1) reject(Error(msg))
-      else facade.onerror?.(Error(msg))
+      if (!settled) settleReject(Error(msg))
+      else if (ws.readyState === 1) facade.onerror?.(Error(msg))
     }
     ws.onclose = () => {
-      clearTimeout(timer)
-      facade.onclose?.()
+      if (!settled) settleReject(Error('CDP WebSocket closed before open'))
+      else facade.onclose?.()
     }
   })
 }
@@ -250,11 +260,15 @@ function tinyWebSocket(rawUrl, timeoutMs) {
       parseFrames()
     })
     socket.on('error', (err) => { clearTimeout(timer); fail(err) })
-    socket.on('close', () => { clearTimeout(timer); facade.onclose?.() })
+    socket.on('close', () => {
+      clearTimeout(timer)
+      if (!settled) fail(Error('CDP WebSocket closed before open'))
+      else facade.onclose?.()
+    })
   })
 }
 
-async function openWebSocket(wsUrl, timeoutMs = 1800) {
+export async function openWebSocket(wsUrl, timeoutMs = 1800) {
   if (typeof globalThis.WebSocket === 'function') return wrapNativeWebSocket(wsUrl, timeoutMs)
   return tinyWebSocket(wsUrl, timeoutMs)
 }
@@ -320,17 +334,63 @@ class CDPConnection {
 // use type=text with hints like "验证码" or autocomplete="one-time-code".
 // Keep this check consistent across observe, ref focus/type, and get_state.
 const DOM_SENSITIVE_HELPER = String.raw`
+  const deepActiveElement = () => {
+    let el = document.activeElement;
+    for (let depth = 0; el && el.shadowRoot && el.shadowRoot.activeElement && depth < 16; depth++) {
+      const inner = el.shadowRoot.activeElement;
+      if (inner === el) break;
+      el = inner;
+    }
+    return el;
+  };
+  const domTextEntry = (el) => {
+    if (!el) return false;
+    const tag = String(el.tagName || '').toLowerCase();
+    const type = String(el.type || '').toLowerCase();
+    const role = String((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
+    const ceAttr = el.getAttribute ? el.getAttribute('contenteditable') : null;
+    const ce = el.isContentEditable === true || (ceAttr !== null && ceAttr !== undefined && /^(?:|true|plaintext-only)$/i.test(String(ceAttr).trim()));
+    if (ce || tag === 'textarea' || role === 'textbox' || role === 'searchbox' || role === 'combobox' || role === 'password') return true;
+    return tag === 'input' && !['button','submit','reset','checkbox','radio','range','file','image','hidden','color'].includes(type);
+  };
   const domFieldSensitive = (el) => {
+    // Only editable text entries can be sensitive fields. A button/link whose
+    // id/title mentions "password" (e.g. a "show password" toggle) must stay a
+    // normal clickable/activatable control, not be hidden as a password box.
+    if (!domTextEntry(el)) return false;
     const type = String(el.type || '').toLowerCase();
     const role = String((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
     const ac = String((el.getAttribute && el.getAttribute('autocomplete')) || '').toLowerCase();
     const attr = (n) => String((el.getAttribute && el.getAttribute(n)) || '');
-    const hint = [attr('aria-label'), attr('placeholder'), attr('name'), attr('title'), typeof el.id === 'string' ? el.id : ''].filter(Boolean).join(' ');
+    // A field can be named by an external <label for>, aria-labelledby or
+    // aria-describedby instead of its own attributes/placeholder. Collect that
+    // visible text too so "show password" text inputs / OTP boxes with a
+    // separate "密码" label are still recognised as sensitive before typing.
+    let nearby = '';
+    try {
+      if (el.labels && el.labels.length) {
+        nearby += ' ' + Array.from(el.labels).map((l) => (l && (l.innerText || l.textContent)) || '').join(' ');
+      }
+      const byIds = (attr('aria-labelledby') + ' ' + attr('aria-describedby')).split(/\s+/).filter(Boolean);
+      let root = null;
+      try { root = el.getRootNode ? el.getRootNode() : null; } catch (e) {}
+      for (const id of byIds) {
+        const n = (root && typeof root.getElementById === 'function' ? root.getElementById(id) : null) || document.getElementById(id);
+        if (n) nearby += ' ' + (n.innerText || n.textContent || '');
+      }
+    } catch (e) {}
+    const hint = [attr('aria-label'), attr('placeholder'), attr('name'), attr('title'), typeof el.id === 'string' ? el.id : '', nearby].filter(Boolean).join(' ');
     if (type === 'password' || /password|securetext|axsecure/.test(role)) return true;
     if (/password|one-time-code|cc-number|cc-csc/.test(ac)) return true;
-    return /(?:password|passwd|pwd|passcode|pin|otp)(?![a-z])|密码|密碼|口令|验证码|校验码|动态码|安全码|cvv|cvc|one[- ]?time|(?:verification|security)[- ]?code/i.test(hint);
+    return /(?:password|passwd|pwd|passcode|pin(?![a-z0-9_])|pw(?![a-z0-9_])|otp)(?![a-z])|密码|密碼|口令|验证码|校验码|动态码|安全码|cvv|cvc|one[- ]?time|(?:verification|security)[- ]?code|card\s*number|credit\s*card|debit\s*card|银行卡|信用卡|卡号/i.test(hint);
   };
 `
+
+function sensitiveFieldError(detail) {
+  const err = Error(`SensitiveFieldRefused: ${detail}`)
+  err.code = 'SENSITIVE_FIELD_REFUSED'
+  return err
+}
 
 const OBSERVE_JS = (prefix, maxElements) => `(() => {
   const prefix = ${JSON.stringify(prefix)};
@@ -350,6 +410,12 @@ ${DOM_SENSITIVE_HELPER}
   const labelText = (el) => {
     const aria = clean(el.getAttribute('aria-label'));
     if (aria) return aria;
+    try {
+      if (el.labels && el.labels.length) {
+        const byLabel = clean(Array.from(el.labels).map((l) => (l && (l.innerText || l.textContent)) || '').join(' '));
+        if (byLabel) return byLabel;
+      }
+    } catch (e) {}
     const by = clean(el.getAttribute('aria-labelledby'));
     if (by) {
       const parts = by.split(/\\s+/).map((id) => { const n = document.getElementById(id); return n ? clean(n.innerText || n.textContent) : ''; }).filter(Boolean);
@@ -428,8 +494,10 @@ ${DOM_SENSITIVE_HELPER}
 })()`
 
 function buildKeyDef(chord) {
-  const parts = normalizeShortcut(chord).split('+').filter(Boolean)
-  if (!parts.length) return null
+  const parts = normalizeShortcut(chord).split('+')
+  // Keep empty components: filtering them would silently turn malformed
+  // chords like "ctrl++a" or "+delete" into valid ctrl+a / delete shortcuts.
+  if (!parts.length || parts.some((p) => !p)) return null
   let modifiers = 0
   const mods = new Set()
   for (const p of parts.slice(0, -1)) {
@@ -460,14 +528,16 @@ function buildKeyDef(chord) {
   if (!def) {
     if (/^[a-z]$/.test(key)) {
       const upper = mods.has('shift')
-      def = { key: upper ? key.toUpperCase() : key, code: 'Key' + key.toUpperCase(), vk: key.toUpperCase().charCodeAt(0), text: key }
+      def = { key: upper ? key.toUpperCase() : key, code: 'Key' + key.toUpperCase(), vk: key.toUpperCase().charCodeAt(0), text: upper ? key.toUpperCase() : key }
     } else if (/^[0-9]$/.test(key)) {
-      def = { key, code: 'Digit' + key, vk: key.charCodeAt(0), text: key }
-    } else if (key === ',') def = { key, code: 'Comma', vk: 188, text: ',' }
-    else if (key === '.') def = { key, code: 'Period', vk: 190, text: '.' }
-    else if (key === '/') def = { key, code: 'Slash', vk: 191, text: '/' }
-    else if (key === '-') def = { key, code: 'Minus', vk: 189, text: '-' }
-    else if (key === '=') def = { key, code: 'Equal', vk: 187, text: '=' }
+      const shifted = ')!@#$%^&*('['0123456789'.indexOf(key)]
+      const up = mods.has('shift')
+      def = { key: up ? shifted : key, code: 'Digit' + key, vk: key.charCodeAt(0), text: up ? shifted : key }
+    } else if (key === ',') { const up = mods.has('shift'); def = { key: up ? '<' : ',', code: 'Comma', vk: 188, text: up ? '<' : ',' } }
+    else if (key === '.') { const up = mods.has('shift'); def = { key: up ? '>' : '.', code: 'Period', vk: 190, text: up ? '>' : '.' } }
+    else if (key === '/') { const up = mods.has('shift'); def = { key: up ? '?' : '/', code: 'Slash', vk: 191, text: up ? '?' : '/' } }
+    else if (key === '-') { const up = mods.has('shift'); def = { key: up ? '_' : '-', code: 'Minus', vk: 189, text: up ? '_' : '-' } }
+    else if (key === '=') { const up = mods.has('shift'); def = { key: up ? '+' : '=', code: 'Equal', vk: 187, text: up ? '+' : '=' } }
     else return null
   }
   return { ...def, modifiers }
@@ -476,7 +546,15 @@ function buildKeyDef(chord) {
 // Browser chrome shortcuts must be handled by the OS keyboard lane, not the page.
 function isBrowserChromeChord(chord) {
   const s = normalizeShortcut(chord).replace(/(^|\+)primary(?=\+|$)/g, '$1ctrl')
-  return /^(?:(?:win|meta)\+.*|alt\+(?:f4|tab|left|right|home|d)|ctrl\+(?:l|t|w|n|shift\+t|shift\+w|shift\+n|r|shift\+r|tab|shift\+tab|f|k|d|h|j|p|s|u|g|o|0|shift\+o|shift\+b|shift\+s|shift\+p|shift\+i|shift\+k|shift\+m|shift\+delete|1|2|3|4|5|6|7|8|9|shift\+c|shift\+j)|f5|f6|f11|f12|ctrl\+\+)$/.test(s)
+  // Window-level keys: CDP only reaches the page renderer, so these must stay
+  // on the OS keyboard lane or Chrome/Edge/Firefox will never see them.
+  if (/^(?:win|meta)\+/.test(s)) return true
+  if (/^alt\+(?:f4|f|e|v|space|tab|left|right|home|d|shift\+tab)$/.test(s)) return true
+  // Browser chrome shortcuts: Ctrl+(Shift+)PageUp/PageDown switch or move tabs.
+  if (/^ctrl\+(?:l|t|w|n|shift\+t|shift\+w|shift\+n|r|shift\+r|tab|shift\+tab|f|k|d|h|j|p|s|u|g|o|0|shift\+o|shift\+b|shift\+s|shift\+p|shift\+i|shift\+k|shift\+m|shift\+delete|1|2|3|4|5|6|7|8|9|shift\+c|shift\+j|f4|(?:shift\+)?pageup|(?:shift\+)?pagedown|shift\+escape)$/.test(s)) return true
+  if (/^ctrl\+(?:shift\+)?[+=-]$/.test(s)) return true
+  if (/^(?:f1|f3|f5|f6|f7|f10|f11|f12)$/.test(s)) return true
+  return false
 }
 
 export class BrowserCDP {
@@ -508,6 +586,8 @@ export class BrowserCDP {
     this.unavailableUntil = 0
     this.lastUnavailable = ''
     this.connecting = null
+    this.connectingKey = ''
+    this.closed = false
   }
 
   diag(entry) {
@@ -540,25 +620,39 @@ export class BrowserCDP {
   // null (and remembers a short negative cache) when CDP is unavailable or the
   // foreground window is not a Chromium page we can match safely.
   async attachForForeground(fg, { fresh = false } = {}) {
-    if (!this.enabled) return null
+    if (!this.enabled || this.closed) return null
     if (!fg || !browserTitleHint(fg.title)) return null
     if (this.conn?.closed) this.closeConnection()
     if (this.conn && this.attached && !fresh) {
-      if (this.attached.hwnd === fg.hwnd && this.attached.fgTitle === fg.title) return this.attached
-      const still = matchPageTarget([{
-        type: 'page', id: this.attached.id, title: this.attached.pageTitle || this.attached.title,
-        webSocketDebuggerUrl: this.attached.wsUrl, url: this.attached.url,
-      }], fg.title)
-      if (still && this.now() - this.attached.at < 6000) {
-        this.attached.hwnd = fg.hwnd
-        this.attached.fgTitle = fg.title
-        this.attached.fg = fg
-        return this.attached
+      const sameHwnd = String(this.attached.hwnd) === String(fg.hwnd)
+      if (sameHwnd && this.attached.fgTitle === fg.title) return this.attached
+      // Only reuse with a title match when it is still the SAME foreground
+      // window (hwnd equal as strings). Two Chrome windows can share the same
+      // page title; reusing by title alone would click the wrong window's tab.
+      if (sameHwnd) {
+        const still = matchPageTarget([{
+          type: 'page', id: this.attached.id, title: this.attached.pageTitle || this.attached.title,
+          webSocketDebuggerUrl: this.attached.wsUrl, url: this.attached.url,
+        }], fg.title)
+        if (still && this.now() - this.attached.at < 6000) {
+          this.attached.hwnd = fg.hwnd
+          this.attached.fgTitle = fg.title
+          this.attached.fg = fg
+          return this.attached
+        }
       }
     }
     if (!this.conn && this.now() < this.unavailableUntil) return null
-    if (this.connecting) return this.connecting
-    this.connecting = (async () => {
+    const key = `${fg.hwnd ?? ''}|${fg.title ?? ''}|${Array.isArray(fg.rect) ? fg.rect.join(',') : ''}`
+    if (this.connecting) {
+      // A concurrent attach for the same foreground can share the in-flight
+      // work. A different window must never receive the first window's result.
+      if (this.connectingKey === key) return this.connecting
+      try { await this.connecting } catch {}
+      if (this.closed) return null
+      return this.attachForForeground(fg, { fresh })
+    }
+    const task = (async () => {
       let pages
       try {
         const staleAttach = this.attached && this.attached.fgTitle !== fg.title
@@ -568,6 +662,7 @@ export class BrowserCDP {
         this.lastUnavailable = e?.message || String(e)
         return null
       }
+      if (this.closed) return null
       let candidates = []
       const seen = new Set()
       for (const p of pages) {
@@ -581,30 +676,50 @@ export class BrowserCDP {
       }
       candidates.sort((a, b) => String(b.title).length - String(a.title).length)
       for (const target of candidates) {
+        if (this.closed) return null
         try {
           if (this.conn && (this.attached?.id !== target.id || this.attached?.wsUrl !== target.webSocketDebuggerUrl)) {
             this.closeConnection()
           }
           if (!this.conn) {
             const socket = await this.openSocket(target.webSocketDebuggerUrl, 1800)
+            if (this.closed) {
+              try { socket.close?.() } catch {}
+              return null
+            }
             this.conn = new CDPConnection(socket)
           }
-          // If several tabs share a title, prefer the one whose geometry matches
-          // the foreground window rect (physical pixels scaled from CSS pixels).
-          if (candidates.length > 1 && Array.isArray(fg.rect)) {
+          // Several tabs/windows can share a title (e.g. two 豆包 tabs in one
+          // Chrome window): pick the visible tab whose window geometry matches
+          // the foreground window. If it cannot be disambiguated, fail closed
+          // instead of attaching to an arbitrary background tab.
+          if (candidates.length > 1) {
             let geo = null
             try {
-              geo = await this.rawEvaluate('({ sx: window.screenX, sy: window.screenY, ow: window.outerWidth, oh: window.outerHeight, ix: window.screenLeft, iy: window.screenTop })')
+              geo = await this.rawEvaluate('({ sx: window.screenX, sy: window.screenY, ow: window.outerWidth, oh: window.outerHeight, ix: window.screenLeft, iy: window.screenTop, vis: document.visibilityState })')
             } catch {}
-            if (geo && geo.ow > 80 && geo.oh > 80) {
-              const sx = fg.rect[2] / geo.ow
-              const sy = fg.rect[3] / geo.oh
-              const dx = Math.abs((geo.sx ?? geo.ix ?? 0) * sx - fg.rect[0])
-              const dy = Math.abs((geo.sy ?? geo.iy ?? 0) * sy - fg.rect[1])
-              if (Number.isFinite(dx) && Number.isFinite(dy) && (dx > 120 || dy > 120)) {
-                continue // wrong browser window; try the next same-title target
-              }
+            if (!geo || geo.vis === 'hidden') { this.closeConnection(); continue }
+            // Several targets share this title. A visible tab alone is not enough
+            // to tell two same-title browser windows apart: without the foreground
+            // window geometry we cannot know which one the user is looking at,
+            // so stay unattached instead of acting on the first arbitrary tab.
+            if (!Array.isArray(fg.rect)) { this.closeConnection(); continue }
+            if (!(geo.ow > 80 && geo.oh > 80)) { this.closeConnection(); continue }
+            const sx = fg.rect[2] / geo.ow
+            const sy = fg.rect[3] / geo.oh
+            const dx = Math.abs((geo.sx ?? geo.ix ?? 0) * sx - fg.rect[0])
+            const dy = Math.abs((geo.sy ?? geo.iy ?? 0) * sy - fg.rect[1])
+            if (!Number.isFinite(dx) || !Number.isFinite(dy) || dx > 120 || dy > 120) {
+              // Drop this rejected socket AND any previous attachment: leaving
+              // the old conn/attached alive would let the next non-fresh call
+              // reuse a target that this fresh disambiguation just rejected.
+              this.closeConnection()
+              continue // wrong browser window/tab; try the next same-title target
             }
+          }
+          if (this.closed) {
+            this.closeConnection()
+            return null
           }
           this.attached = {
             id: target.id, title: target.title, pageTitle: target.title, url: target.url,
@@ -622,8 +737,17 @@ export class BrowserCDP {
       }
       this.unavailableUntil = this.now() + 3000
       return null
-    })().finally(() => { this.connecting = null })
-    return this.connecting
+    })()
+    this.connecting = task
+    this.connectingKey = key
+    const clear = () => {
+      if (this.connecting === task) {
+        this.connecting = null
+        this.connectingKey = ''
+      }
+    }
+    task.then(clear, clear)
+    return task
   }
 
   async cdp(method, params = {}, timeoutMs = 3000) {
@@ -659,9 +783,16 @@ export class BrowserCDP {
   }
 
   async observe(fg, { fresh = true, observationId = null } = {}) {
+    // A fresh observation request supersedes the previous DOM snapshot
+    // immediately. If attach/scan fails midway, old refs must not survive and
+    // be silently reused by ensureObserved()/findRefByText() on this new screen.
+    if (fresh) this.obs = null
     const att = await this.attachForForeground(fg, { fresh })
     if (!att) return null
-    if (!fresh && this.obs && this.now() - this.obs.at < this.obsTtl) return this.obs.page
+    if (!fresh && this.obs && this.now() - this.obs.at < this.obsTtl && this.obs.targetId === att.id &&
+        (!observationId || this.obs.screenObsId === observationId)) {
+      return { ...this.obs.page, obsId: this.obs.id }
+    }
     this.obsSeq += 1
     const scan = `${this.obsSeq}_`
     const prefix = `b${scan}`
@@ -701,7 +832,10 @@ export class BrowserCDP {
   current(fg) {
     if (!this.obs) return null
     if (this.now() - this.obs.at > this.obsTtl) { this.obs = null; return null }
-    if (fg && this.attached && fg.title !== this.attached.fgTitle) return null
+    if (fg && this.attached) {
+      if (fg.hwnd != null && this.attached.hwnd != null && String(fg.hwnd) !== String(this.attached.hwnd)) return null
+      if (fg.title !== this.attached.fgTitle) return null
+    }
     return this.obs
   }
 
@@ -716,21 +850,31 @@ export class BrowserCDP {
     if (!r || !REF_RE.test(r)) throw Error(`StaleObservation: invalid browser ref "${r.slice(0, 30)}"`)
     const obs = this.current()
     if (!obs) throw Error('StaleObservation: no active browser observation. Use a ref from the latest Browser DOM list.')
-    if (screenObsId && obs.screenObsId && obs.screenObsId !== screenObsId) {
-      throw Error(`StaleObservation: browser ref "${r}" belongs to observation ${obs.screenObsId}, not ${screenObsId}.`)
+    if (screenObsId && obs.screenObsId !== screenObsId) {
+      throw Error(`StaleObservation: browser ref "${r}" belongs to observation ${obs.screenObsId || 'unknown'}, not ${screenObsId}.`)
     }
     const item = obs.refs.get(r)
     if (!item) throw Error(`StaleObservation: browser ref "${r}" is not in the latest Browser DOM list.`)
     return { obs, item }
   }
 
-  findRefByText(text, { role = '' } = {}) {
+  findRefByText(text, { role = '', editableOnly = false } = {}) {
     const obs = this.current()
     if (!obs) return null
     const wanted = normText(text)
     if (!wanted) return null
     const wantRole = normText(role)
-    const items = (obs.page?.elements || []).filter((it) => !wantRole || normText(it.role) === wantRole)
+    const items = (obs.page?.elements || []).filter((it) => {
+      if (wantRole && normText(it.role) !== wantRole) return false
+      if (!editableOnly) return true
+      // Replaying a recorded browser text field must never resolve to a button
+      // or link that merely shares the same label.
+      const tag = String(it.tag || '').toLowerCase()
+      const type = String(it.type || '').toLowerCase()
+      if (it.role === 'textbox' || it.role === 'searchbox') return tag !== 'select'
+      return (tag === 'textarea' || (tag === 'input' &&
+        !['button', 'submit', 'reset', 'checkbox', 'radio', 'range', 'file', 'image', 'color', 'hidden'].includes(type))) && it.role !== 'combobox'
+    })
     const exact = items.filter((it) => normText(it.name) === wanted)
     const pool = exact.length ? exact : items.filter((it) => normText(it.name).includes(wanted))
     if (!pool.length) return null
@@ -746,17 +890,27 @@ export class BrowserCDP {
     if (!REF_RE.test(ref)) throw Error('StaleObservation: invalid browser ref')
     const expr = `(() => {
       const el = document.querySelector('[data-dsh-ref="${ref}"]');
-      if (!el) return { missing: true };
-      if (!el.isConnected) return { missing: true };
+      if (!el || !el.isConnected) return { missing: true };
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') return { disabled: true };
       let r = el.getBoundingClientRect();
-      if (r.width < 2 || r.height < 2 || r.bottom < 4 || r.right < 4 || r.top > innerHeight - 4 || r.left > innerWidth - 4) {
-        try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
+      // Scroll whenever any part is outside the viewport (not only when fully
+      // off-screen): a half-visible target's centre can sit behind a sticky
+      // header or outside the page, so clicking the clamped edge point misses.
+      if (r.width < 2 || r.height < 2 || r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) {
+        try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (e) {}
         r = el.getBoundingClientRect();
       }
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, inView: r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth };
+      const vx0 = Math.max(0, r.left), vy0 = Math.max(0, r.top);
+      const vx1 = Math.min(innerWidth, r.right), vy1 = Math.min(innerHeight, r.bottom);
+      const inView = r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth && vx1 > vx0 && vy1 > vy0;
+      // Aim at the centre of the element's visible intersection: for an element
+      // larger than the viewport this is guaranteed clickable, unlike its raw
+      // geometric centre, which may lie off-screen.
+      return { x: (vx0 + vx1) / 2, y: (vy0 + vy1) / 2, w: r.width, h: r.height, inView };
     })()`
     const r = await this.rawEvaluate(expr)
     if (!r || r.missing) throw Error(`StaleObservation: browser ref "${ref}" no longer exists in the page (the UI changed).`)
+    if (r.disabled) throw Error(`Browser ref "${ref}" is disabled.`)
     if (!(r.w >= 2 && r.h >= 2) || !r.inView) {
       throw Error(`StaleObservation: browser ref "${ref}" is not visible in the viewport.`)
     }
@@ -777,9 +931,23 @@ export class BrowserCDP {
     const bt = button === 'right' ? 'right' : button === 'middle' ? 'middle' : 'left'
     const buttons = bt === 'right' ? 2 : bt === 'middle' ? 4 : 1
     const clickCount = Math.max(1, Math.min(3, Number(count) || 1))
+    const markAmbiguous = (e) => {
+      const err = e instanceof Error ? e : Error(String(e))
+      err.ambiguousInput = true
+      return err
+    }
     await this.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 })
-    await this.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: bt, buttons, clickCount })
-    await this.cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: bt, buttons: 0, clickCount })
+    for (let i = 1; i <= clickCount; i++) {
+      try {
+        await this.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: bt, buttons, clickCount: i })
+        await this.cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: bt, buttons: 0, clickCount: i })
+      } catch (e) {
+        // mousePressed may already have reached the page (or a prior click in
+        // this double/triple sequence completed) before the timeout/disconnect.
+        // Callers must inspect the screen instead of blindly clicking again.
+        throw markAmbiguous(e)
+      }
+    }
     return { x, y }
   }
 
@@ -797,31 +965,87 @@ export class BrowserCDP {
       const el = document.querySelector('[data-dsh-ref="${ref}"]');
       if (!el || !el.isConnected) return { missing: true };
       if (domFieldSensitive(el)) return { sensitive: true };
-      try { el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (e) {}
+      if (el.disabled || el.readOnly) return { readonly: true };
+      const tag = el.tagName.toLowerCase();
+      const type = (el.type || '').toLowerCase();
+      const editable = !!(el.isContentEditable || tag === 'textarea' ||
+        (tag === 'input' && !['button', 'submit', 'reset', 'checkbox', 'radio', 'range', 'file', 'image', 'color', 'hidden'].includes(type)) ||
+        el.getAttribute('role') === 'textbox');
+      // Do not scroll, focus, select or clear a non-editable control: clearing
+      // a checkbox/button value or firing an input event before refusing would
+      // mutate the page even though typeRef ends up throwing.
+      if (!editable) return { ok: true, editable: false };
+      try { el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }); } catch (e) {}
       try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
       let cleared = false;
-      try {
-        if (typeof el.select === 'function') { el.select(); cleared = true; }
-        else if (el.isContentEditable) {
+      const clearValue = () => {
+        if (typeof el.value !== 'string' || !el.value.length) return false;
+        // Write through the native prototype setter so React/Vue controlled
+        // inputs notice the change (a direct el.value assignment updates the
+        // framework's value tracker and its synthetic input event is ignored,
+        // leaving the old value in place on the next render).
+        let done = false;
+        try {
+          const proto = (typeof HTMLTextAreaElement !== 'undefined' && el instanceof HTMLTextAreaElement)
+            ? HTMLTextAreaElement.prototype
+            : ((typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement) ? HTMLInputElement.prototype : null);
+          const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+          if (desc && desc.set) { desc.set.call(el, ''); done = true; }
+        } catch (e) {}
+        if (!done) { try { el.value = ''; done = true; } catch (e) { return false; } }
+        try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) {}
+        return true;
+      };
+      try { if (typeof el.select === 'function') { el.select(); cleared = true; } } catch (e) {}
+      if (!cleared && el.isContentEditable) {
+        try {
           const range = document.createRange(); range.selectNodeContents(el);
           const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range); cleared = true;
-        } else if (typeof el.value === 'string' && el.value.length) {
-          el.value = ''; cleared = true;
-        }
-      } catch (e) {}
-      const editable = !!(el.isContentEditable || ['input', 'textarea'].includes(el.tagName.toLowerCase()) || el.getAttribute('role') === 'textbox');
-      return { ok: true, editable, cleared, active: document.activeElement === el };
+        } catch (e) {}
+      }
+      // Some input types (number/date/...) reject select(): fall back to
+      // clearing the value so the following insertText replaces instead of
+      // appending, and empty text can still clear the field.
+      if (!cleared && !el.isContentEditable) cleared = clearValue();
+      return { ok: true, editable: true, cleared, active: document.activeElement === el };
     })()`)
     if (!res || res.missing) throw Error(`StaleObservation: browser ref "${ref}" no longer exists in the page (the UI changed).`)
-    if (res.sensitive) throw Error('Refused: password field is protected. Ask the user to type it.')
+    if (res.sensitive) throw sensitiveFieldError('password field is protected. Ask the user to type it.')
+    if (res.readonly) throw Error(`Browser ref "${ref}" is read-only.`)
     if (!res.editable) throw Error(`Browser ref "${ref}" is not an editable text field.`)
+    if (res.active === false) throw Error(`Browser ref "${ref}" could not be focused (it may be hidden, covered or detached); nothing was typed.`)
     return res
   }
 
   async typeRef(ref, text, { screenObsId = null } = {}) {
     this.resolveRef(ref, { screenObsId })
     await this._focusRef(ref)
-    if (text) await this.cdp('Input.insertText', { text: String(text) }, 5000)
+    const value = text == null ? '' : String(text)
+    if (value) {
+      try {
+        await this.cdp('Input.insertText', { text: value }, 5000)
+      } catch (e) {
+        // insertText may already have reached the page (or the field was
+        // selected/cleared beforehand); never let a caller blindly retype.
+        const err = e instanceof Error ? e : Error(String(e))
+        err.ambiguousInput = true
+        throw err
+      }
+    } else {
+      // _focusRef selected the whole field; Backspace replaces that selection
+      // with empty text. Input.insertText with '' is a no-op and would leave
+      // the old value behind (breaking setValue clear / empty workflow input).
+      const key = { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 }
+      try {
+        await this.cdp('Input.dispatchKeyEvent', { type: 'keyDown', ...key }, 5000)
+        await this.cdp('Input.dispatchKeyEvent', { type: 'keyUp', ...key }, 5000)
+      } catch (e) {
+        // keyDown may already have cleared the field before keyUp/connection fails.
+        const err = e instanceof Error ? e : Error(String(e))
+        err.ambiguousInput = true
+        throw err
+      }
+    }
     return true
   }
 
@@ -831,12 +1055,13 @@ export class BrowserCDP {
   async typeActive(text) {
     const res = await this.rawEvaluate(`(() => {
       ${DOM_SENSITIVE_HELPER}
-      const el = document.activeElement;
+      const el = deepActiveElement();
       if (!el) return { ok: false };
       if (domFieldSensitive(el)) return { sensitive: true };
+      if (el.disabled || el.readOnly) return { ok: false };
       const tag = el.tagName.toLowerCase();
       const type = (el.type || '').toLowerCase();
-      const editable = !!(el.isContentEditable || tag === 'textarea' || (tag === 'input' && !['button','submit','reset','checkbox','radio','range','file','image'].includes(type)) || el.getAttribute('role') === 'textbox');
+      const editable = !!(el.isContentEditable || tag === 'textarea' || (tag === 'input' && !['button','submit','reset','checkbox','radio','range','file','image','color','hidden'].includes(type)) || el.getAttribute('role') === 'textbox');
       if (!editable) return { ok: false };
       try {
         if (typeof el.select === 'function' && tag === 'input') {
@@ -850,9 +1075,20 @@ export class BrowserCDP {
       try { el.focus({ preventScroll: true }); } catch (e) {}
       return { ok: true };
     })()`)
-    if (res?.sensitive) throw Error('Refused: password field is protected. Ask the user to type it.')
+    if (res?.sensitive) throw sensitiveFieldError('password field is protected. Ask the user to type it.')
     if (!res?.ok) return false
-    if (text) await this.cdp('Input.insertText', { text: String(text) }, 5000)
+    if (text) {
+      try {
+        await this.cdp('Input.insertText', { text: String(text) }, 5000)
+      } catch (e) {
+        // The CDP command may have reached the page before the connection
+        // dropped or timed out. Mark it so the caller never re-types the same
+        // text through the OS keyboard lane and duplicates it.
+        const err = e instanceof Error ? e : Error(String(e))
+        err.ambiguousInput = true
+        throw err
+      }
+    }
     return true
   }
 
@@ -863,12 +1099,12 @@ export class BrowserCDP {
       const res = await this.rawEvaluate(`(() => {
         ${DOM_SENSITIVE_HELPER}
         const clean = (s) => String(s == null ? '' : s).replace(/\\s+/g, ' ').trim();
-        const el = document.activeElement;
+        const el = deepActiveElement();
         if (!el || el === document.body || el === document.documentElement) return null;
         const tag = String(el.tagName || '').toLowerCase();
         const type = String(el.type || '').toLowerCase();
         const role = String(el.getAttribute('role') || '');
-        const editable = !!(el.isContentEditable || tag === 'textarea' || (tag === 'input' && !['button','submit','reset','checkbox','radio','range','file','image','hidden'].includes(type)) || role === 'textbox');
+        const editable = !!(el.isContentEditable || tag === 'textarea' || (tag === 'input' && !['button','submit','reset','checkbox','radio','range','file','image','color','hidden'].includes(type)) || role === 'textbox');
         const sensitive = domFieldSensitive(el);
         let cls = '';
         try { cls = clean(typeof el.className === 'string' ? el.className : ((el.getAttribute && el.getAttribute('class')) || '')); } catch (e) {}
@@ -896,16 +1132,62 @@ export class BrowserCDP {
     const def = buildKeyDef(chord)
     if (!def) return false
     const times = Math.max(1, Math.min(20, Number(repeat) || 1))
-    for (let i = 0; i < times; i++) {
-      const base = {
-        modifiers: def.modifiers,
-        key: def.key,
-        code: def.code,
-        windowsVirtualKeyCode: def.vk,
-        nativeVirtualKeyCode: def.vk,
+    // Ctrl/Alt/Meta chords are shortcuts, not text: rawKeyDown avoids producing
+    // a stray character event. Shift-only and plain printable keys still need
+    // keyDown + the shifted text so the page receives the right character.
+    // Named keys that carry explicit text (Enter -> "\r") keep it so forms and
+    // editable fields still see the submit/newline character.
+    const hasCommandMod = (def.modifiers & (2 | 1 | 4)) !== 0
+    const isShortcut = hasCommandMod || (def.raw && !def.text)
+    const sendText = !!def.text && (!hasCommandMod || !!def.raw)
+    // Guard the active DOM element for every key that is not on the password-
+    // field safe list (text, paste/select/cut chords, Enter submit, Backspace).
+    // OS UIA focus is not reliable inside Chromium, so page-level shortcuts
+    // must follow the same rule as the OS lane: only harmless navigation keys
+    // (Escape, Tab, arrows, Home/End, PageUp/PageDown) may reach a password box.
+    const chordNorm = normalizeShortcut(chord)
+    const needsFieldProbe = !isSafePasswordKey(chordNorm)
+    if (needsFieldProbe) {
+      let probe
+      try {
+        probe = await this.rawEvaluate(`(() => {
+          ${DOM_SENSITIVE_HELPER}
+          const el = deepActiveElement();
+          return { sensitive: !!(el && domFieldSensitive(el)) };
+        })()`)
+      } catch {
+        throw sensitiveFieldError('could not verify the active page field before sending this key. Ask the user to type it.')
       }
-      await this.cdp('Input.dispatchKeyEvent', { type: def.raw ? 'rawKeyDown' : 'keyDown', ...base, ...(def.text ? { text: def.text } : {}) })
-      await this.cdp('Input.dispatchKeyEvent', { type: 'keyUp', ...base })
+      if (!probe || typeof probe !== 'object') {
+        throw sensitiveFieldError('could not verify the active page field before sending this key. Ask the user to type it.')
+      }
+      if (probe.sensitive) {
+        throw sensitiveFieldError('password field is protected. Ask the user to type it.')
+      }
+    }
+    try {
+      for (let i = 0; i < times; i++) {
+        const base = {
+          modifiers: def.modifiers,
+          key: def.key,
+          code: def.code,
+          windowsVirtualKeyCode: def.vk,
+          nativeVirtualKeyCode: def.vk,
+        }
+        await this.cdp('Input.dispatchKeyEvent', {
+          type: isShortcut ? 'rawKeyDown' : 'keyDown',
+          ...base,
+          ...(sendText ? { text: def.text } : {}),
+        })
+        await this.cdp('Input.dispatchKeyEvent', { type: 'keyUp', ...base })
+      }
+    } catch (e) {
+      // The first keyDown may already have reached the page before the CDP
+      // call failed/timed out. Mark it so the engine never falls back to the
+      // OS keyboard lane and fires the same key/shortcut a second time.
+      const err = e instanceof Error ? e : Error(String(e))
+      err.ambiguousInput = true
+      throw err
     }
     return true
   }
@@ -913,10 +1195,19 @@ export class BrowserCDP {
   async scrollBy(dy) {
     const vp = await this._viewport()
     const amount = Math.max(-3000, Math.min(3000, Number(dy) || 0))
-    await this.cdp('Input.dispatchMouseEvent', {
-      type: 'mouseWheel', x: Math.round(vp.width / 2), y: Math.round(vp.height / 2),
-      deltaX: 0, deltaY: amount, modifiers: 0,
-    })
+    try {
+      await this.cdp('Input.dispatchMouseEvent', {
+        type: 'mouseWheel', x: Math.round(vp.width / 2), y: Math.round(vp.height / 2),
+        deltaX: 0, deltaY: amount, modifiers: 0,
+      })
+    } catch (e) {
+      // The wheel event may already have reached the page before a CDP
+      // timeout/close. Mark it ambiguous so the engine never re-sends the same
+      // scroll through the OS wheel lane.
+      const err = e instanceof Error ? e : Error(String(e))
+      err.ambiguousInput = true
+      throw err
+    }
     return true
   }
 
@@ -935,13 +1226,19 @@ export class BrowserCDP {
   async hasText(text, { state = 'appear' } = {}) {
     const wanted = normText(text)
     if (!wanted) return false
-    let txt = ''
-    try { txt = normText(await this.pageText(60000)) } catch { return false }
+    // Let CDP/read failures propagate: returning false here would make
+    // state=disappear look like "text is gone" when the page could not be read
+    // at all. The caller treats a throw as "DOM unknown" and falls back safely.
+    // Inspect the full page text rather than the 60k display truncation: long
+    // pages otherwise turn state=appear into a false timeout and state=disappear
+    // into a false success when the target text lies past the cutoff.
+    const txt = normText(await this.pageText(Infinity))
     const present = txt.includes(wanted)
     return state === 'disappear' ? !present : present
   }
 
   close() {
+    this.closed = true
     this.closeConnection()
   }
 }

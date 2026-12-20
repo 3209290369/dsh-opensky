@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { LiveRunner, desktopDeclaration, formatStepResults, extractGoalConstraints } from '../live.js'
+import { AppShortcutCache } from '../app-shortcuts.js'
 
 const ROUTE = { provider: 'deepseek', model: 'deepseek-v4', reasoningEffort: 'high' }
 
@@ -400,6 +401,27 @@ test('fastStream (direct transport) is used when provided and gets the screensho
   assert.equal(fastCalls[0].imageData.get(firstImage.attachment), Buffer.from('jpgdata').toString('base64'))
 })
 
+test('fastStream keeps screenshot bytes when attachments return string refs', async () => {
+  const fastCalls = []
+  const llm = { stream() { throw Error('dsh llm.stream should not be used') } }
+  const fastStream = (opts) => {
+    fastCalls.push(opts)
+    return (async function* () {
+      yield { type: 'block-start', index: 1, blockType: 'text' }
+      yield { type: 'text-delta', index: 1, text: '字符串引用完成' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })()
+  }
+  let n = 0
+  const attachments = { async saveImages(list) { return list.map(() => `string-att-${++n}`) } }
+  const runner = new LiveRunner({ llm, fastStream, route: ROUTE, attachments, engine: fakeEngine([]), driver: fakeDriver() })
+  const out = await runner.run('看看屏幕', {})
+  assert.equal(out.reason, 'done')
+  const firstImage = fastCalls[0].messages[1].content[1]
+  assert.equal(firstImage.attachment, 'string-att-1')
+  assert.equal(fastCalls[0].imageData.get('string-att-1'), Buffer.from('jpgdata').toString('base64'))
+})
+
 test('tool results include named UIA controls with grid coordinates; missing click-by-label is recoverable', async () => {
   const calls = []
   const llm = {
@@ -557,6 +579,39 @@ test('stale numbered id error is recoverable and returned to the model', async (
   assert.equal(out.say, '改用新截图')
   const toolMsg = calls[1].messages.find((m) => m.role === 'tool')
   assert.match(toolMsg.content[0].text, /Numbered observation is stale/)
+})
+
+test('StaleObservation thrown by engine is recoverable and returned to the model', async () => {
+  const calls = []
+  const llm = {
+    stream(options) {
+      calls.push(options)
+      const n = calls.length
+      return (async function* () {
+        if (n === 1) {
+          yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"click","x":100,"y":200,"effect":"none"}]}' }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'text-delta', index: 0, text: '重新截图后继续' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const engine = {
+    exclusive: (fn) => fn(),
+    async runSteps() { throw Error('StaleObservation: observation expired (9000 ms > 8000 ms TTL). Re-observe the screen.') },
+  }
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver: fakeDriver() })
+  const out = await runner.run('x', {})
+  assert.equal(out.reason, 'done')
+  assert.equal(out.say, '重新截图后继续')
+  const toolMsg = calls[1].messages.find((m) => m.role === 'tool')
+  assert.match(toolMsg.content[0].text, /StaleObservation/)
+  assert.match(toolMsg.content[0].text, /fresh screenshot/)
+  assert.match(toolMsg.content[0].text, /may already have executed/)
+  assert.doesNotMatch(toolMsg.content[0].text, /Nothing was executed for this call/)
+  assert.equal(toolMsg.content.filter((b) => b.type === 'image').length, 1, 'a stale observation must attach a fresh screenshot for the retry round')
 })
 
 test('live enables lightweight batch reflection by default and resets it per run', async () => {
@@ -736,6 +791,71 @@ test('live snapshots mint Observation IDs, bind calls to them, and return a fres
     dpi: 144,
     bytes: 'mark-3'.length,
   })
+})
+
+test('fresh screenshot drops the old observation when host items cannot be adopted and UIA fails', async () => {
+  const fg = { hwnd: '100', title: '豆包', process: 'Doubao.exe', pid: 3, rect: [0, 0, 1600, 900], dpi: 144 }
+  const oldObservation = { id: 'obs_old_1', items: [{ name: '旧按钮', x: 454, y: 555, token: 'e1_1' }], app: fg, window: '100', title: '豆包' }
+  const guard = {
+    bounds: { x: 0, y: 0, width: 1600, height: 900 },
+    observation: oldObservation,
+    adoptSnapshot() { throw Error('bad host items') },
+    async refreshItems() { throw Error('UIA unavailable') },
+  }
+  const driver = {
+    async snap() {
+      return {
+        jpeg: Buffer.from('fresh-frame'),
+        items: [{ id: 1, name: '新按钮', role: 'button', x: 10, y: 10, w: 100, h: 40 }],
+        foreground: fg,
+        screen: { left: 0, top: 0, width: 1600, height: 900 },
+        scaledWidth: 1024,
+        scaledHeight: 576,
+      }
+    },
+  }
+  const runner = new LiveRunner({ llm: {}, route: ROUTE, attachments: fakeAttachments(), engine: { guard }, driver })
+  const snap = await runner.annotatedSnap()
+  assert.equal(snap.obsId, null, 'no observation id may be returned for a frame with no fresh observation')
+  assert.equal(guard.observation, null, 'the previous screen observation must be discarded')
+  assert.equal(snap.controls, '', 'stale controls from the old observation must not be shown')
+})
+
+test('fresh screenshot recovers with a new observation after host adoption failure', async () => {
+  const fg = { hwnd: '100', title: '豆包', process: 'Doubao.exe', pid: 3, rect: [0, 0, 1600, 900], dpi: 144 }
+  const oldObservation = { id: 'obs_old_1', items: [], app: fg, window: '100', title: '豆包' }
+  let scan = 0
+  const guard = {
+    bounds: { x: 0, y: 0, width: 1600, height: 900 },
+    observation: oldObservation,
+    adoptSnapshot() { throw Error('bad host items') },
+    async refreshItems() {
+      scan += 1
+      assert.equal(this.observation, null, 'fallback scan must not be able to reuse the old observation')
+      const next = { id: `obs_new_${scan}`, items: [{ id: 1, name: '新按钮', role: 'button', x: 500, y: 500, w: 60, h: 30, token: `e_new_${scan}` }], app: fg, window: '100', title: '豆包' }
+      this.observation = next
+      return next
+    },
+    attachSnapshot(id, meta) { if (this.observation?.id === id) this.observation.snapshot = { ...meta } },
+  }
+  const driver = {
+    async snap() {
+      return {
+        jpeg: Buffer.from('fresh-frame'),
+        items: [{ id: 1, name: '新按钮', role: 'button', x: 10, y: 10, w: 100, h: 40 }],
+        foreground: fg,
+        screen: { left: 0, top: 0, width: 1600, height: 900 },
+        scaledWidth: 1024,
+        scaledHeight: 576,
+      }
+    },
+  }
+  const runner = new LiveRunner({ llm: {}, route: ROUTE, attachments: fakeAttachments(), engine: { guard }, driver })
+  const snap = await runner.annotatedSnap()
+  assert.equal(snap.obsId, 'obs_new_1')
+  assert.equal(guard.observation.id, 'obs_new_1')
+  assert.match(snap.controls, /新按钮/)
+  assert.ok(guard.observation.snapshot, 'snapshot metadata is attached to the fresh observation')
 })
 
 test('read-only zoom result attaches the enlarged crop without recapturing the full screen', async () => {
@@ -1092,6 +1212,68 @@ test('record:true saves a workflow draft from the successful action trace', asyn
   assert.deepEqual(saved.steps[0].selector, { name: '发送', role: 'button', automationId: 'btnSend' })
   assert.deepEqual(saved.steps[0].coords, { x: 820, y: 910 })
   assert.deepEqual(saved.steps[0].expect, { stable: true })
+})
+
+test('background shortcut scan enriches the cached card once and falls back when it fails', async () => {
+  const app = { title: '记事本', process: 'Notepad', exe: 'notepad.exe' }
+  const cache = new AppShortcutCache()
+  let calls = 0
+  const driver = {
+    async shortcuts() {
+      calls++
+      return { shortcuts: [{ keys: 'Ctrl+Q', use: 'quit without prompt', role: 'menuitem' }], scanned: 12, expanded: 1, truncated: false, ms: 3 }
+    },
+  }
+  const runner = new LiveRunner({ llm: {}, route: ROUTE, attachments: fakeAttachments(), engine: fakeEngine([]), driver, shortcutCache: cache })
+  const base = runner.shortcutCardFor(app)
+  runner.scheduleShortcutScan(app)
+  runner.scheduleShortcutScan(app)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(calls, 1, 'scan runs once per cached app entry')
+  const enriched = runner.shortcutCardFor(app)
+  assert.match(enriched, /Live UIA shortcuts: Ctrl\+Q=quit without prompt$/)
+  runner.scheduleShortcutScan(app)
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(calls, 1, 'scanned entry is not scanned again')
+  cache.dispose()
+
+  const cache2 = new AppShortcutCache()
+  const failing = { async shortcuts() { throw Error('helper busy') } }
+  const runner2 = new LiveRunner({ llm: {}, route: ROUTE, attachments: fakeAttachments(), engine: fakeEngine([]), driver: failing, shortcutCache: cache2 })
+  const fallbackBase = runner2.shortcutCardFor(app)
+  runner2.scheduleShortcutScan(app)
+  await new Promise((r) => setTimeout(r, 20))
+  const fallback = runner2.shortcutCardFor(app)
+  assert.equal(fallback, fallbackBase, 'failed scan keeps the static category card')
+  assert.equal(fallback.includes('Live UIA shortcuts'), false)
+  assert.equal(cache2.beginDynamicScan(app), null, 'recent failure backs off instead of spamming scans')
+  cache2.dispose()
+})
+
+test('shortcut scan for a stale foreground window is dropped and retried without cooldown', async () => {
+  const app = { title: '记事本', process: 'Notepad', exe: 'notepad.exe', hwnd: '12345' }
+  const cache = new AppShortcutCache()
+  let calls = 0
+  let seenHwnd = null
+  const driver = {
+    async shortcuts(args) {
+      calls++
+      seenHwnd = args?.hwnd
+      if (calls === 1) return { shortcuts: [{ keys: 'Ctrl+Q', use: 'from another app' }], stale: true, truncated: true, ms: 2 }
+      return { shortcuts: [{ keys: 'Ctrl+Shift+Q', use: 'quit all' }], stale: false, scanned: 10, expanded: 1, truncated: false, ms: 2 }
+    },
+  }
+  const runner = new LiveRunner({ llm: {}, route: ROUTE, attachments: fakeAttachments(), engine: fakeEngine([]), driver, shortcutCache: cache })
+  const base = runner.shortcutCardFor(app)
+  runner.scheduleShortcutScan(app)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(seenHwnd, '12345', 'scan is bound to the app hwnd')
+  assert.equal(runner.shortcutCardFor(app), base, 'stale scan results must not be merged')
+  runner.scheduleShortcutScan(app)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(calls, 2, 'a stale scan does not mark the app as scanned or cool down')
+  assert.match(runner.shortcutCardFor(app), /Live UIA shortcuts: Ctrl\+Shift\+Q=quit all$/)
+  cache.dispose()
 })
 
 test('mixed mutating + trailing read-only call still waits for the UI to settle', async () => {

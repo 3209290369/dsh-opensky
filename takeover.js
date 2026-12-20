@@ -188,6 +188,7 @@ export class TakeoverHelper {
   async start() {
     if (!this.enabled || !this.paths) return false
     if (this.started) return true
+    let child = null
     try {
       mkdirSync(this.paths.dir, { recursive: true })
       // One HUD/capture-hook at a time per dataDir: replace the previous run's
@@ -228,11 +229,13 @@ export class TakeoverHelper {
         parentPid: process.pid,
         escStops: this.escStops,
       })
-      const child = this.spawnImpl(
+      const spawned = this.spawnImpl(
         powershellPath(),
         ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', this.scriptPath, '-Payload', payload],
         { stdio: 'ignore', windowsHide: true },
       )
+      child = spawned
+      if (!child) throw Error('helper spawn returned no process')
       this.child = child
       const onGone = () => {
         // Spawn failure or an unexpected helper exit: forget the dead helper so
@@ -256,7 +259,13 @@ export class TakeoverHelper {
       this.pollTimer.unref?.()
       return true
     } catch {
+      try { child?.kill?.() } catch {}
+      this.child = null
       this.started = false
+      if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null }
+      if (this.finishTimer) { clearTimeout(this.finishTimer); this.finishTimer = null }
+      if (this.paths && activeHelpers.get(this.paths.dir) === this) activeHelpers.delete(this.paths.dir)
+      this._cleanupFiles()
       return false
     }
   }
