@@ -10,7 +10,7 @@ import { programs, appName } from './commands.js'
 export const APP_MODES = ['readonly', 'ask', 'auto']
 // Actions that do not change the target application. A readonly app policy
 // permits only these. (move/scroll/click/type/press/... are all mutating.)
-export const OBSERVE_ACTIONS = new Set(['wait', 'waitFor', 'ocr', 'label', 'box', 'line', 'zoom'])
+export const OBSERVE_ACTIONS = new Set(['wait', 'waitFor', 'ocr', 'label', 'box', 'line', 'zoom', 'zoomTo', 'get_state'])
 
 const SECURE_EXES = new Set([
   'consent.exe', 'logonui.exe', 'lockapp.exe', 'winlogon.exe',
@@ -118,7 +118,6 @@ export function matchesApp(patternRaw, app) {
   if (values.some((v) => matchValue(pattern, v))) return true
   // Friendly user names from a window title ("豆包", "记事本") or process class.
   if (pattern.length >= 2 && d.title && d.title.toLowerCase().includes(pattern.toLowerCase())) return true
-  if (pattern.length >= 4 && [d.exeLower, d.processLower].some((v) => v.includes(pattern.toLowerCase()))) return true
   return false
 }
 
@@ -270,7 +269,7 @@ export function evaluatePolicy(policyRaw, app, step = {}) {
   if (mode === 'readonly' && !observeOnly) {
     return block(
       'APP_READONLY',
-      `AppPolicyBlocked: "${appNameShown}" is configured read-only; only observe actions (wait, waitFor, ocr, label, box, line) are allowed.`,
+      `AppPolicyBlocked: "${appNameShown}" is configured read-only; only observe actions (${[...OBSERVE_ACTIONS].join(', ')}) are allowed.`,
     )
   }
   return {

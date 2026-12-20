@@ -73,6 +73,12 @@ function wrapNativeWebSocket(url, timeoutMs) {
     ws.onmessage = (ev) => {
       let data = ev?.data
       if (typeof data !== 'string') {
+        // Native WebSocket may deliver a Blob (browser/undici); Blob.text() is
+        // async, so convert first and forward after it resolves.
+        if (data && typeof data.text === 'function') {
+          data.text().then((text) => facade.onmessage?.({ data: String(text) })).catch(() => {})
+          return
+        }
         try { data = Buffer.from(data).toString('utf8') } catch { data = String(data) }
       }
       facade.onmessage?.({ data })
@@ -138,6 +144,8 @@ function tinyWebSocket(rawUrl, timeoutMs) {
       onerror: null,
     }
     let buffer = Buffer.alloc(0)
+    let fragChunks = []
+    let fragOpcode = 0
     let upgraded = false
     let settled = false
     const fail = (err) => {
@@ -184,9 +192,27 @@ function tinyWebSocket(rawUrl, timeoutMs) {
           try { socket.write(buildWsFrame(0xa, payload)) } catch {}
           continue
         }
-        if (opcode === 0x1 || opcode === 0x0) {
-          // CDP messages fit comfortably in one frame; ignore fragmented tails.
-          if (fin) facade.onmessage?.({ data: payload.toString('utf8') })
+        if (opcode === 0x1 || opcode === 0x2) {
+          if (fin) {
+            fragChunks = []
+            fragOpcode = 0
+            if (opcode === 0x1) facade.onmessage?.({ data: payload.toString('utf8') })
+          } else {
+            fragOpcode = opcode
+            fragChunks = [payload]
+          }
+          continue
+        }
+        if (opcode === 0x0) {
+          if (!fragOpcode) continue // stray continuation without a start frame
+          fragChunks.push(payload)
+          if (fin) {
+            const full = Buffer.concat(fragChunks)
+            const op = fragOpcode
+            fragChunks = []
+            fragOpcode = 0
+            if (op === 0x1) facade.onmessage?.({ data: full.toString('utf8') })
+          }
         }
       }
     }
@@ -289,11 +315,29 @@ class CDPConnection {
 
 // ---- in-page DOM helpers (all run inside the active tab) ----
 
+// A field can be sensitive even when its type is not "password": a "show
+// password" toggle switches type to text, and OTP / card verification inputs
+// use type=text with hints like "验证码" or autocomplete="one-time-code".
+// Keep this check consistent across observe, ref focus/type, and get_state.
+const DOM_SENSITIVE_HELPER = String.raw`
+  const domFieldSensitive = (el) => {
+    const type = String(el.type || '').toLowerCase();
+    const role = String((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
+    const ac = String((el.getAttribute && el.getAttribute('autocomplete')) || '').toLowerCase();
+    const attr = (n) => String((el.getAttribute && el.getAttribute(n)) || '');
+    const hint = [attr('aria-label'), attr('placeholder'), attr('name'), attr('title'), typeof el.id === 'string' ? el.id : ''].filter(Boolean).join(' ');
+    if (type === 'password' || /password|securetext|axsecure/.test(role)) return true;
+    if (/password|one-time-code|cc-number|cc-csc/.test(ac)) return true;
+    return /(?:password|passwd|pwd|passcode|pin|otp)(?![a-z])|密码|密碼|口令|验证码|校验码|动态码|安全码|cvv|cvc|one[- ]?time|(?:verification|security)[- ]?code/i.test(hint);
+  };
+`
+
 const OBSERVE_JS = (prefix, maxElements) => `(() => {
   const prefix = ${JSON.stringify(prefix)};
   const max = ${Number(maxElements) || 24};
   for (const old of document.querySelectorAll('[data-dsh-ref]')) old.removeAttribute('data-dsh-ref');
   const clean = (s) => String(s == null ? '' : s).replace(/\\s+/g, ' ').trim();
+${DOM_SENSITIVE_HELPER}
   const visible = (el) => {
     let r;
     try { r = el.getBoundingClientRect(); } catch (e) { return null; }
@@ -345,7 +389,7 @@ const OBSERVE_JS = (prefix, maxElements) => `(() => {
     const role = roleOf(el);
     const tag = el.tagName.toLowerCase();
     const type = (el.type || '').toLowerCase();
-    const sensitive = type === 'password' || role === 'password';
+    const sensitive = domFieldSensitive(el);
     const name = sensitive ? '[password field]' : labelText(el);
     if (!name) continue;
     const disabled = !!(el.disabled || el.getAttribute('aria-disabled') === 'true');
@@ -432,7 +476,7 @@ function buildKeyDef(chord) {
 // Browser chrome shortcuts must be handled by the OS keyboard lane, not the page.
 function isBrowserChromeChord(chord) {
   const s = normalizeShortcut(chord).replace(/(^|\+)primary(?=\+|$)/g, '$1ctrl')
-  return /^(?:(?:win|meta)\+.*|alt\+(?:f4|tab|left|right|home|d)|ctrl\+(?:l|t|w|n|shift\+t|shift\+w|shift\+n|r|shift\+r|tab|shift\+tab|f|k|d|h|j|p|s|u|g|1|2|3|4|5|6|7|8|9|shift\+c|shift\+j|shift\+i)|f5|f6|f11|f12|ctrl\+\+)$/.test(s)
+  return /^(?:(?:win|meta)\+.*|alt\+(?:f4|tab|left|right|home|d)|ctrl\+(?:l|t|w|n|shift\+t|shift\+w|shift\+n|r|shift\+r|tab|shift\+tab|f|k|d|h|j|p|s|u|g|o|0|shift\+o|shift\+b|shift\+s|shift\+p|shift\+i|shift\+k|shift\+m|shift\+delete|1|2|3|4|5|6|7|8|9|shift\+c|shift\+j)|f5|f6|f11|f12|ctrl\+\+)$/.test(s)
 }
 
 export class BrowserCDP {
@@ -498,6 +542,7 @@ export class BrowserCDP {
   async attachForForeground(fg, { fresh = false } = {}) {
     if (!this.enabled) return null
     if (!fg || !browserTitleHint(fg.title)) return null
+    if (this.conn?.closed) this.closeConnection()
     if (this.conn && this.attached && !fresh) {
       if (this.attached.hwnd === fg.hwnd && this.attached.fgTitle === fg.title) return this.attached
       const still = matchPageTarget([{
@@ -748,10 +793,10 @@ export class BrowserCDP {
   async _focusRef(ref) {
     if (!REF_RE.test(ref)) throw Error('StaleObservation: invalid browser ref')
     const res = await this.rawEvaluate(`(() => {
+      ${DOM_SENSITIVE_HELPER}
       const el = document.querySelector('[data-dsh-ref="${ref}"]');
       if (!el || !el.isConnected) return { missing: true };
-      const type = (el.type || '').toLowerCase();
-      if (type === 'password') return { sensitive: true };
+      if (domFieldSensitive(el)) return { sensitive: true };
       try { el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (e) {}
       try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
       let cleared = false;
@@ -785,11 +830,12 @@ export class BrowserCDP {
   // the OS keyboard lane).
   async typeActive(text) {
     const res = await this.rawEvaluate(`(() => {
+      ${DOM_SENSITIVE_HELPER}
       const el = document.activeElement;
       if (!el) return { ok: false };
+      if (domFieldSensitive(el)) return { sensitive: true };
       const tag = el.tagName.toLowerCase();
       const type = (el.type || '').toLowerCase();
-      if (type === 'password') return { sensitive: true };
       const editable = !!(el.isContentEditable || tag === 'textarea' || (tag === 'input' && !['button','submit','reset','checkbox','radio','range','file','image'].includes(type)) || el.getAttribute('role') === 'textbox');
       if (!editable) return { ok: false };
       try {
@@ -808,6 +854,36 @@ export class BrowserCDP {
     if (!res?.ok) return false
     if (text) await this.cdp('Input.insertText', { text: String(text) }, 5000)
     return true
+  }
+
+  // Read-only DOM focus probe for get_state. Returns null when focus is only on
+  // body/html or the query fails; never returns password field labels.
+  async activeFocus({ timeoutMs = 1500 } = {}) {
+    try {
+      const res = await this.rawEvaluate(`(() => {
+        ${DOM_SENSITIVE_HELPER}
+        const clean = (s) => String(s == null ? '' : s).replace(/\\s+/g, ' ').trim();
+        const el = document.activeElement;
+        if (!el || el === document.body || el === document.documentElement) return null;
+        const tag = String(el.tagName || '').toLowerCase();
+        const type = String(el.type || '').toLowerCase();
+        const role = String(el.getAttribute('role') || '');
+        const editable = !!(el.isContentEditable || tag === 'textarea' || (tag === 'input' && !['button','submit','reset','checkbox','radio','range','file','image','hidden'].includes(type)) || role === 'textbox');
+        const sensitive = domFieldSensitive(el);
+        let cls = '';
+        try { cls = clean(typeof el.className === 'string' ? el.className : ((el.getAttribute && el.getAttribute('class')) || '')); } catch (e) {}
+        const rawLabel = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('data-placeholder') || el.getAttribute('title') || el.getAttribute('name') || (typeof el.id === 'string' ? el.id : '') || '';
+        return {
+          tag, type, role: clean(role), editable, sensitive,
+          label: sensitive ? '' : clean(rawLabel).slice(0, 80),
+          className: cls.slice(0, 120),
+          contentEditable: !!el.isContentEditable,
+          focusedByClass: cls.toLowerCase().includes('focus'),
+        };
+      })()`, { timeoutMs })
+      if (!res || typeof res !== 'object') return null
+      return res
+    } catch { return null }
   }
 
   supportsShortcut(chord) {

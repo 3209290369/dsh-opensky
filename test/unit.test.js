@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync, existsSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -10,7 +10,8 @@ import { cost, named, needsHand } from '../cost.js'
 import { virtualKeys } from '../driver.js'
 import { Guard } from '../guard.js'
 import { Engine } from '../engine.js'
-import { workflow, isWorkflow } from '../workflows.js'
+import { workflow, isWorkflow, compile } from '../workflows.js'
+import { WorkflowRecorder, saveWorkflowDraft } from '../workflows.js'
 import {
   evaluatePolicy, normalizeSecurityConfig, isSensitiveControl, safeControlName,
   isSafePasswordKey, matchesApp, appDisplayName, SENSITIVE_FIELD_MESSAGE,
@@ -722,6 +723,22 @@ test('waitFor polls UIA and returns as soon as a control appears', async () => {
   assert.equal(driver.calls.some((c) => ['click', 'press', 'type'].includes(c[0])), false)
 })
 
+test('waitFor accepts an OCR hit for a role-filtered expectation when ocr:true', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.uia = async () => []
+  driver.ocr = async () => ({ lines: [{ text: '完成', x: 100, y: 100, w: 80, h: 30 }] })
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const out = await engine.runSteps(
+    [{ action: 'waitFor', expect: { text: '完成', role: 'button', ocr: true }, timeoutMs: 800, intervalMs: 50, effect: 'none' }],
+    { skipReview: true, verify: false },
+  )
+  assert.match(out.result, /waitFor satisfied/)
+  assert.equal(out.notes.length, 0)
+})
+
 test('waitFor timeout skips the remaining actions in the batch', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
   const driver = mockDriver()
@@ -1377,4 +1394,551 @@ test('zoom failure is reported without aborting the rest of the batch', async ()
   const out = await engine.runSteps([{ action: 'zoom', x: 100, y: 100, w: 200, h: 200, effect: 'none' }], { skipReview: true, verify: false })
   assert.match(out.result, /Zoom failed: zoom helper exploded/)
   assert.equal(out.zoom, undefined)
+})
+
+test('zoomTo validates text/id and magnifies a padded region around the resolved control', async () => {
+  assert.deepEqual(validate([{ action: 'zoomTo', text: '发送', effect: 'none' }])[0].text, '发送')
+  assert.equal(validate([{ action: 'zoomTo', id: 3, effect: 'none' }])[0].id, 3)
+  assert.deepEqual(validate([{ action: 'get_state', effect: 'none' }])[0].action, 'get_state')
+  assert.throws(() => validate([{ action: 'zoomTo', effect: 'none' }]), /Invalid zoomTo/)
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-zoomto-'))
+  const driver = mockDriver()
+  const calls = []
+  driver.zoom = async ({ rect, maxEdge }) => {
+    calls.push({ rect, maxEdge })
+    return { jpeg: Buffer.from('zoomto-jpeg'), bytes: 12, width: 900, height: 400 }
+  }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  guard.observation = {
+    id: 'obs_zoomto', window: '100', title: 'Test Window',
+    items: [{ id: 2, name: '发送', role: 'button', x: 860, y: 900, w: 40, h: 30, invoke: true }],
+  }
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const out = await engine.runSteps([{ action: 'zoomTo', id: 2, effect: 'none' }], { skipReview: true, verify: false })
+  assert.match(out.result, /^Zoomed control "发送" region/)
+  assert.equal(out.zoom.label, '发送')
+  const r = calls[0].rect
+  assert.ok(r.x + r.w / 2 >= 840 && r.x + r.w / 2 <= 880, 'region centred on the control')
+  assert.ok(r.w >= 180 && r.w <= 800 && r.h >= 120 && r.h <= 600)
+  assert.ok(r.x >= 0 && r.y >= 0 && r.x + r.w <= 1000 && r.y + r.h <= 1000)
+  const miss = await engine.runSteps([{ action: 'zoomTo', text: '不存在的控件', effect: 'none' }], { skipReview: true, verify: false })
+  assert.match(miss.result, /^Zoom failed: no control matching/)
+})
+
+test('get_state returns a compact window/focus/controls summary and keeps the bound observation', async () => {
+  const driver = mockDriver()
+  driver.foreground = async () => ({ hwnd: '100', title: '豆包', exe: 'Doubao.exe', process: 'Chrome_WidgetWin_1', pid: 42, rect: [0, 0, 1000, 1000], dpi: 96 })
+  driver.focus = async () => ({ field: { name: '输入框', role: 'edit', rect: [100, 900, 400, 60], sensitive: false } })
+  driver.uia = async () => [{ name: '发送', role: 'button', x: 900, y: 900, w: 40, h: 30, invoke: true, iid: 'i1' }]
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  const bound = { id: 'obs_keep', window: '100', title: '豆包', items: [] }
+  guard.observation = bound
+  const info = await guard.stateInfo()
+  assert.match(info.text, /Window: "豆包" \| Doubao\.exe \| class=Chrome_WidgetWin_1 \| pid 42 \| hwnd 100/)
+  assert.match(info.text, /Observation: unchanged \(obs_keep\)/)
+  assert.match(info.text, /Focus: edit "输入框" \(300,930\)/)
+  assert.match(info.text, /Actionable controls \(1\/1 shown;.*发送 \[button\/invokable\] \(920,915\)/)
+  assert.doesNotMatch(info.text, /^\s*#\d+/m, 'no full UIA tree dump')
+  assert.equal(guard.observation.id, 'obs_keep')
+  assert.equal(guard.observation, bound, 'get_state must not replace the bound observation')
+  // Unnamed focused edit controls must still be reported (not "no focus").
+  driver.focus = async () => ({ field: { name: '', role: 'edit', rect: [100, 900, 400, 60], sensitive: false } })
+  const unnamed = await guard.stateInfo()
+  assert.match(unnamed.text, /Focus: edit "\(unnamed\)" \(300,930\)/)
+  // Sensitive fields stay masked and explicitly marked as input-blocked.
+  driver.focus = async () => ({ field: { name: '', role: 'edit', rect: [100, 900, 400, 60], sensitive: true } })
+  const secret = await guard.stateInfo()
+  assert.match(secret.text, /Focus: \[SENSITIVE\] edit "Password field \[password field - input blocked\]" \(300,930\) — input blocked/)
+})
+
+test('get_state focus provenance: CDP active element, document-container guard, last input fallback and sparse UIA hint', async () => {
+  const driver = mockDriver()
+  driver.foreground = async () => ({ hwnd: '100', title: '豆包', exe: 'Doubao.exe', process: 'Chrome_WidgetWin_1', pid: 42, rect: [0, 0, 1000, 1000], dpi: 96 })
+  driver.focus = async () => ({ field: { name: '豆包', role: 'document', rect: [0, 74, 1000, 900], sensitive: false, className: 'Chrome_RenderWidgetHostHWND', editable: false, containerOnly: true } })
+  driver.uia = async () => [{ name: '豆包', role: 'button', x: 100, y: 100, w: 20, h: 20 }]
+  let t = 100000
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0, now: () => t })
+
+  const bare = await guard.stateInfo()
+  assert.match(bare.text, /Focus: none detected \(UIA only returned the document container "豆包"/)
+  assert.match(bare.text, /Note: UIA sparse \(Chromium\/Electron\)/)
+  assert.doesNotMatch(bare.text, /Focus: document "豆包"/)
+
+  const viaCdp = await guard.stateInfo({ cdpFocus: { tag: 'div', role: '', editable: true, sensitive: false, label: '输入消息', className: 'tiptap ProseMirror ProseMirror-focused', contentEditable: true, focusedByClass: true } })
+  assert.match(viaCdp.text, /Focus: contenteditable "输入消息" \[class=tiptap ProseMirror ProseMirror-focused\] \(focused class\) \(editable\) \[source=cdp, confidence=high\]/)
+  assert.doesNotMatch(viaCdp.text, /Note: UIA sparse/)
+
+  const viaPw = await guard.stateInfo({ cdpFocus: { tag: 'input', type: 'password', editable: true, sensitive: true, label: 'secret-label', className: '', contentEditable: false } })
+  assert.match(viaPw.text, /Focus: \[SENSITIVE\] input "Password field \[password field - input blocked\]" \(editable\) \[source=cdp, confidence=high\] — input blocked/)
+  assert.doesNotMatch(viaPw.text, /secret-label/)
+
+  guard.noteLastInput({ kind: 'type', name: '输入框', role: 'edit', x: 500, y: 930, window: '100' })
+  const recent = await guard.stateInfo({ cdpFocus: null })
+  assert.match(recent.text, /Last input target: edit "输入框" \(500,930\) — from recent type 0\.0s ago \(not live focus; derived from last action\) \[source=last-action, confidence=low\]/)
+
+  driver.focus = async () => ({ field: { name: '', role: 'edit', rect: [100, 900, 400, 60], sensitive: true } })
+  const secret2 = await guard.stateInfo()
+  assert.doesNotMatch(secret2.text, /Last input target/)
+
+  driver.focus = async () => ({ field: { name: '豆包', role: 'document', rect: [0, 74, 1000, 900], sensitive: false, className: 'Chrome_RenderWidgetHostHWND', editable: false, containerOnly: true } })
+  t += 10001
+  const expired = await guard.stateInfo()
+  assert.doesNotMatch(expired.text, /Last input target/)
+
+  guard.noteLastInput({ kind: 'type', name: '输入框', role: 'edit', x: 500, y: 930, window: 'OLD' })
+  const otherWindow = await guard.stateInfo()
+  assert.doesNotMatch(otherWindow.text, /Last input target/)
+
+  guard.noteLastInput({ kind: 'type', name: '输入框', role: 'edit', x: 500, y: 930, window: '100' })
+  guard.reset()
+  assert.equal(guard.lastInput, null)
+  guard.noteLastInput({ kind: 'type', name: '输入框', role: 'edit', x: null, y: null, window: '100' })
+  assert.equal(guard.lastInput.x, null, 'null coordinates must not become (0,0)')
+  assert.equal(guard.lastInput.y, null)
+})
+
+test('WorkflowRecorder captures selectors, coords and expectations; skips sensitive/read-only steps', () => {
+  const beforeObs = {
+    window: '100', title: '豆包', items: [
+      { id: 1, token: 'e1_1', name: '发送', role: 'button', automationId: 'btnSend', x: 900, y: 800, w: 50, h: 30 },
+      { id: 2, token: 'e1_2', name: '输入框', role: 'edit', automationId: 'chatInput', x: 50, y: 900, w: 800, h: 60 },
+    ],
+  }
+  const afterObs = {
+    window: '101', title: '新对话 - 豆包', items: [
+      { id: 1, name: '发送', role: 'button', automationId: 'btnSend', x: 900, y: 800, w: 50, h: 30 },
+      { id: 2, name: 'hello', role: 'text', x: 100, y: 300, w: 80, h: 20 },
+    ],
+  }
+  const rec = new WorkflowRecorder({ goal: 'send hello' })
+  rec.addCall({
+    beforeObs, afterObs, trace: [
+      { action: 'click', step: { action: 'click', x: 500, y: 500, effect: 'none', token: 'e1_1' }, item: { name: '发送', role: 'button', automationId: 'btnSend', x: 500, y: 500, w: 50, h: 30, invoke: true, source: 'uia' }, result: 'Invoked 发送', mutated: true },
+      { action: 'type', step: { action: 'type', text: 'hello', effect: 'none' }, item: null, result: 'Typed', mutated: true },
+      { action: 'click', step: { action: 'click', x: 10, y: 10, effect: 'none' }, item: { name: '密码', role: 'edit', isPassword: true } },
+      { action: 'label', step: { action: 'label', text: 'note' }, item: null },
+      { action: 'zoom', step: { action: 'zoom' }, item: null },
+      { action: 'press', step: { action: 'press', text: 'enter', effect: 'send' }, item: null, result: 'Pressed', mutated: true },
+    ],
+  })
+  const draft = rec.build()
+  assert.equal(draft.version, 2)
+  assert.equal(draft.draft, true)
+  assert.equal(draft.steps.length, 3)
+  const click = draft.steps[0]
+  assert.deepEqual(click.selector, { name: '发送', role: 'button', automationId: 'btnSend' })
+  assert.deepEqual(click.coords, { x: 500, y: 500 })
+  assert.equal(click.windowTitle, '豆包')
+  assert.deepEqual(click.expect, { title: '新对话 - 豆包' })
+  const type = draft.steps[1]
+  assert.equal(type.action, 'type')
+  assert.equal(type.text, 'hello')
+  assert.deepEqual(type.expect, { text: 'hello', role: 'text', ocr: true })
+  const press = draft.steps[2]
+  assert.equal(press.action, 'press')
+  assert.equal(press.text, 'enter')
+  assert.equal(press.effect, 'send')
+  assert.deepEqual(press.expect, { text: 'hello', role: 'text', ocr: true })
+
+  const rec2 = new WorkflowRecorder({ goal: 'settle check' })
+  rec2.addCall({ beforeObs: afterObs, afterObs, trace: [{ action: 'scroll', step: { action: 'scroll', dy: -600, x: 500, y: 400, effect: 'none' }, item: null }] })
+  const scroll = rec2.build().steps[0]
+  assert.equal(scroll.dy, -600)
+  assert.deepEqual(scroll.coords, { x: 500, y: 400 })
+  assert.deepEqual(scroll.expect, { stable: true })
+})
+
+test('recorded workflow drafts: save, rename, add variables, replay with OCR/visual fallbacks', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-rec-'))
+  const rec = new WorkflowRecorder({ goal: '发送消息' })
+  const obs = {
+    window: '100', title: '豆包', items: [
+      { id: 1, name: '发送', role: 'button', automationId: 'btnSend', x: 800, y: 900, w: 50, h: 30, token: 'e1_1' },
+      { id: 2, name: '输入框', role: 'edit', automationId: 'chatInput', x: 200, y: 900, w: 400, h: 40, token: 'e1_2' },
+    ],
+  }
+  const afterObs = {
+    ...obs,
+    items: [...obs.items, { id: 3, name: 'hello', role: 'text', x: 100, y: 300, w: 40, h: 16 }],
+  }
+  rec.addCall({
+    beforeObs: obs, afterObs, trace: [
+      { action: 'click', step: { action: 'click', x: 820, y: 910, effect: 'none', token: 'e1_1' }, item: { name: '发送', role: 'button', automationId: 'btnSend', x: 800, y: 900, w: 50, h: 30, invoke: true, source: 'uia' } },
+      { action: 'type', step: { action: 'type', text: 'hello', effect: 'none' }, item: null },
+    ],
+  })
+  const saved = saveWorkflowDraft(dir, rec.build())
+  assert.match(saved.name, /^draft-/)
+  assert.equal(saved.draft, true)
+  assert.equal(saved.steps.length, 2)
+  const file = join(dir, 'workflows.json')
+  const stored = JSON.parse(readFileSync(file, 'utf8'))
+  assert.ok(stored[saved.name])
+  assert.deepEqual(stored[saved.name].steps[0].selector, { name: '发送', role: 'button', automationId: 'btnSend' })
+
+  assert.match(await workflow('list workflows', { directory: dir }), new RegExp(`^${saved.name} \\(draft\\)$`))
+  assert.equal(await workflow(`name workflow ${saved.name} send-demo`, { directory: dir }), `Named ${saved.name} as send-demo`)
+  assert.match(await workflow('list workflows', { directory: dir }), /^send-demo$/)
+  assert.match(await workflow('set workflow send-demo input 2 query', { directory: dir }), /\{\{query\}\}/)
+  const reloaded = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal(reloaded['send-demo'].draft, false)
+  assert.deepEqual(reloaded['send-demo'].fields, ['query'])
+  assert.equal(reloaded['send-demo'].steps[1].field, 'query')
+
+  // UIA hit path: selector resolves to the control centre; the recorded type step takes the input variable.
+  const calls = []
+  const guard = {
+    observation: null, ocr: null,
+    async map() {
+      return { window: '100', title: '豆包', items: [{ name: '发送', role: 'button', automationId: 'btnSend', x: 800, y: 900, w: 50, h: 30, invoke: true, target: { window: '100' } }] }
+    },
+    async refreshOcr() { return null },
+  }
+  const optsSeen = []
+  const runStep = async (step, opts) => {
+    calls.push(step)
+    if (opts) optsSeen.push({ action: step.action, verify: opts.verify })
+    if (step.action === 'waitFor') return { result: 'waitFor satisfied after 1ms' }
+    return { result: 'Done' }
+  }
+  const ran = await workflow('run workflow send-demo with Bob', { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(ran, 'Workflow complete')
+  assert.ok(optsSeen.some((o) => o.action === 'click' && o.verify === false), 'rich replay skips engine per-step pixel verification')
+  assert.equal(calls.some((c) => c.action === 'waitFor' && c.expect?.text === 'hello'), false, 'variable-bound text expectations degrade to stable')
+  const click = calls.find((c) => c.action === 'click')
+  assert.equal(click.x, 800)
+  assert.equal(click.y, 900)
+  assert.equal(click.item.name, '发送')
+  assert.deepEqual(calls.filter((c) => c.action === 'type').map((c) => c.text), ['Bob'])
+
+  // UIA miss + pre-wait timeout: OCR locates the control, click falls back to OCR coordinates,
+  // and expectation timeouts degrade to visual verification with deviations logged.
+  const calls2 = []
+  const guard2 = {
+    observation: null, ocr: null,
+    async map() { return { window: '100', title: '豆包', items: [] } },
+    async refreshOcr() {
+      guard2.ocr = { window: '100', lines: [{ name: '发送', role: 'ocr-text', x: 150, y: 250, w: 60, h: 20, target: { window: '100' } }] }
+      return guard2.ocr
+    },
+  }
+  const runStep2 = async (step) => {
+    calls2.push(step)
+    if (step.action === 'waitFor') return { result: 'waitFor timed out after 10ms', notes: ['waitFor timed out — remaining actions were skipped.'] }
+    return { result: 'Done' }
+  }
+  const ran2 = await workflow('run workflow send-demo with Alice', { directory: dir, guard: guard2, runStep: runStep2, check: () => {} })
+  assert.match(ran2, /fallback\(s\)/)
+  assert.match(ran2, /OcrFallback/)
+  const click2 = calls2.find((c) => c.action === 'click')
+  assert.equal(click2.x, 150)
+  assert.equal(click2.y, 250)
+  assert.match(click2.text, /发送/)
+  assert.deepEqual(calls2.filter((c) => c.action === 'type').map((c) => c.text), ['Alice'])
+  assert.ok(existsSync(join(dir, 'workflow-deviations.log')))
+  const dev = readFileSync(join(dir, 'workflow-deviations.log'), 'utf8')
+  assert.match(dev, /"kind":"OcrFallback"/)
+  assert.match(dev, /"kind":"ExpectMissedVisualFallback"/)
+
+  assert.match(await workflow('unset workflow send-demo input 2', { directory: dir }), /no longer uses an input/)
+  const calls3 = []
+  const runStep3 = async (step) => { calls3.push(step); return step.action === 'waitFor' ? { result: 'waitFor satisfied' } : { result: 'Done' } }
+  const ran3 = await workflow('run workflow send-demo', { directory: dir, guard, runStep: runStep3, check: () => {} })
+  assert.equal(ran3, 'Workflow complete')
+  assert.deepEqual(calls3.filter((c) => c.action === 'type').map((c) => c.text), ['hello'])
+  assert.ok(calls3.some((c) => c.action === 'waitFor' && c.expect?.text === 'hello'), 'without variables the recorded text expectation stays active')
+
+  // Both UIA and OCR miss: click must use the recorded coordinates without a
+  // label (passing a name would make the engine re-resolve and throw).
+  const calls4 = []
+  const guard4 = {
+    observation: null, ocr: null,
+    async map() { return { window: '100', title: '豆包', items: [] } },
+    async refreshOcr() { guard4.ocr = { window: '100', lines: [] }; return guard4.ocr },
+  }
+  const runStep4 = async (step) => {
+    calls4.push(step)
+    if (step.action === 'waitFor') return { result: 'waitFor satisfied' }
+    return { result: 'Done' }
+  }
+  const ran4 = await workflow('run workflow send-demo', { directory: dir, guard: guard4, runStep: runStep4, check: () => {} })
+  assert.match(ran4, /VisualCoordinateFallback/)
+  const click4 = calls4.find((c) => c.action === 'click')
+  assert.equal(click4.x, 820)
+  assert.equal(click4.y, 910)
+  assert.equal(click4.text, undefined)
+})
+
+test('recorded workflows longer than one batch (more than 8 steps) save and replay', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-rec-long-'))
+  const rec = new WorkflowRecorder({ goal: 'long flow' })
+  rec.addCall({
+    beforeObs: { window: '1', title: '记事本', items: [] },
+    afterObs: { window: '1', title: '记事本', items: [] },
+    trace: Array.from({ length: 12 }, (_, i) => ({
+      action: 'press', step: { action: 'press', text: i % 2 ? 'tab' : 'down', effect: 'none' }, item: null, result: 'Pressed',
+    })),
+  })
+  const saved = saveWorkflowDraft(dir, rec.build())
+  assert.equal(saved.steps.length, 12)
+  const calls = []
+  const guard = { observation: null, ocr: null, async map() { return { window: '1', title: '记事本', items: [] } } }
+  const runStep = async (step) => {
+    calls.push(step)
+    return step.action === 'waitFor' ? { result: 'waitFor satisfied' } : { result: 'Done' }
+  }
+  const res = await workflow(`run workflow ${saved.name}`, { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(res, 'Workflow complete')
+  assert.equal(calls.filter((c) => c.action === 'press').length, 12)
+})
+
+test('rich replay follows recorded window changes and rejects unexpected ones', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-rec-window-'))
+  const stored = {
+    'cross-window': {
+      version: 2, name: 'cross-window', draft: false, goal: '', windowTitle: '主窗口',
+      steps: [
+        { action: 'click', effect: 'none', windowTitle: '主窗口', selector: { name: '打开', role: 'button' }, expect: { stable: true } },
+        { action: 'click', effect: 'none', windowTitle: '设置', selector: { name: '确定', role: 'button' }, expect: { stable: true } },
+      ],
+    },
+  }
+  writeFileSync(join(dir, 'workflows.json'), JSON.stringify(stored))
+  const itemOpen = { name: '打开', role: 'button', x: 100, y: 200, w: 40, h: 20, invoke: true, iid: '8', target: { window: '100' } }
+  const itemOk = { name: '确定', role: 'button', x: 500, y: 600, w: 40, h: 20, invoke: true, iid: '9', target: { window: '200' } }
+  const makeGuard = (dialogTitle) => {
+    let n = 0
+    const g = {
+      observation: null, ocr: null,
+      async map() {
+        n += 1
+        g.observation = n === 1
+          ? { window: '100', title: '主窗口', items: [itemOpen, itemOk] }
+          : { window: dialogTitle === '设置' ? '200' : '300', title: dialogTitle, items: [itemOpen, itemOk] }
+        return g.observation
+      },
+    }
+    return g
+  }
+  const runStep = async (step) => (step.action === 'waitFor' ? { result: 'waitFor satisfied' } : { result: 'Done' })
+  const ok = await workflow('run workflow cross-window', { directory: dir, guard: makeGuard('设置'), runStep, check: () => {} })
+  assert.equal(ok, 'Workflow complete')
+  await assert.rejects(
+    () => workflow('run workflow cross-window', { directory: dir, guard: makeGuard('记事本'), runStep, check: () => {} }),
+    /active window changed/,
+  )
+})
+
+test('rich workflow replay runs end-to-end through Engine.runCommand (waitFor, guard, click, type, press)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-rec-engine-'))
+  const stored = {
+    'real-flow': {
+      version: 2, name: 'real-flow', draft: false, goal: '', windowTitle: 'Test Window',
+      steps: [
+        { action: 'click', effect: 'none', windowTitle: 'Test Window', selector: { name: 'Save', role: 'button' }, coords: { x: 440, y: 215 }, expect: { stable: true } },
+        { action: 'type', effect: 'none', windowTitle: 'Test Window', text: 'abc', expect: { stable: true } },
+        { action: 'press', effect: 'none', windowTitle: 'Test Window', text: 'enter', expect: { stable: true } },
+      ],
+    },
+  }
+  writeFileSync(join(dir, 'workflows.json'), JSON.stringify(stored))
+  const driver = mockDriver()
+  driver.snap = async () => ({ jpeg: Buffer.from('stable-frame') })
+  const { engine } = makeEngine({ driver, review: 'never', dir })
+  const out = await engine.runCommand('run workflow real-flow')
+  assert.equal(out.matched, true)
+  assert.equal(out.result, 'Workflow complete')
+  const click = driver.calls.find((c) => c[0] === 'click')
+  assert.ok(click, 'click was dispatched')
+  assert.ok(click[1].x > 0 && click[1].y > 0)
+  assert.ok(driver.calls.some((c) => c[0] === 'type' && c[1] === 'abc'), 'typed through engine')
+  assert.ok(driver.calls.some((c) => c[0] === 'press' && c[1] === 'enter'), 'pressed through engine')
+})
+
+test('coordinate-only recorded clicks replay at recorded coords without fallback noise', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-rec-coord-'))
+  const rec = new WorkflowRecorder({ goal: 'pixel click' })
+  rec.addCall({
+    beforeObs: { window: '100', title: '画布', items: [] },
+    afterObs: { window: '100', title: '画布', items: [] },
+    trace: [{ action: 'click', step: { action: 'click', x: 321, y: 654, effect: 'none' }, item: null, result: 'Clicked' }],
+  })
+  const saved = saveWorkflowDraft(dir, rec.build())
+  assert.equal(saved.steps[0].selector, undefined)
+  assert.deepEqual(saved.steps[0].coords, { x: 321, y: 654 })
+  const calls = []
+  const guard = {
+    observation: null, ocr: null,
+    async map() { return { window: '100', title: '画布', items: [] } },
+    async refreshOcr() { guard.ocr = { window: '100', lines: [] }; return guard.ocr },
+  }
+  const runStep = async (step) => {
+    calls.push(step)
+    return step.action === 'waitFor' ? { result: 'waitFor satisfied' } : { result: 'Done' }
+  }
+  const res = await workflow(`run workflow ${saved.name}`, { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(res, 'Workflow complete')
+  const click = calls.find((c) => c.action === 'click')
+  assert.equal(click.x, 321)
+  assert.equal(click.y, 654)
+  assert.equal(existsSync(join(dir, 'workflow-deviations.log')), false)
+})
+
+test('rich replay refuses recorded-coordinate fallback after foreground window changed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-rec-coords-'))
+  const stored = {
+    'coords-window': {
+      version: 2, name: 'coords-window', draft: false, goal: '', windowTitle: '豆包',
+      steps: [
+        { action: 'click', effect: 'none', windowTitle: '豆包', selector: { name: '发送', role: 'button' }, expect: { stable: true } },
+        { action: 'click', effect: 'none', windowTitle: '豆包', selector: { name: '不存在' }, coords: { x: 300, y: 400 }, expect: { stable: true } },
+      ],
+    },
+  }
+  writeFileSync(join(dir, 'workflows.json'), JSON.stringify(stored))
+  let n = 0
+  const guard = {
+    observation: null, ocr: null,
+    async map() {
+      n += 1
+      guard.observation = n <= 2
+        ? { window: '100', title: '豆包', items: [{ name: '发送', role: 'button', x: 100, y: 200, w: 40, h: 20, invoke: true, target: { window: '100' } }] }
+        : { window: '300', title: '记事本', items: [] }
+      return guard.observation
+    },
+    async refreshOcr() { guard.ocr = { lines: [] }; return guard.ocr },
+  }
+  const calls = []
+  const runStep = async (step) => {
+    calls.push(step)
+    return step.action === 'waitFor' ? { result: 'waitFor satisfied' } : { result: 'Done' }
+  }
+  await assert.rejects(
+    () => workflow('run workflow coords-window', { directory: dir, guard, runStep, check: () => {} }),
+    /active window changed/,
+  )
+  assert.equal(calls.some((c) => c.action === 'click' && c.x === 300 && c.y === 400), false, 'must not click recorded coords in another window')
+})
+
+test('workflow compile normalizes uppercase placeholder field names', () => {
+  const compiled = compile(['type {{Query}}'])
+  assert.equal(compiled.steps[0].field, 'query')
+  assert.deepEqual(compiled.fields, ['query'])
+})
+
+test('recorder uses per-step trace windowTitle when a batch crosses windows', () => {
+  const recorder = new WorkflowRecorder({ goal: 'open file' })
+  recorder.addCall({
+    beforeObs: { title: '主窗口', items: [{ id: 1, name: '打开', role: 'button', x: 10, y: 10, w: 40, h: 20, target: { window: '100' } }] },
+    afterObs: { title: '主窗口', items: [] },
+    trace: [
+      { action: 'click', step: { action: 'click', text: '打开' }, item: { name: '打开', role: 'button', x: 10, y: 10, w: 40, h: 20, target: { window: '100' } }, windowTitle: '主窗口' },
+      { action: 'type', step: { action: 'type', text: 'C:\\tmp\\a.txt' }, item: null, windowTitle: '打开文件' },
+      { action: 'press', step: { action: 'press', text: 'enter' }, item: null, windowTitle: '打开文件' },
+    ],
+  })
+  const draft = recorder.build()
+  assert.equal(draft.steps[0].windowTitle, '主窗口')
+  assert.equal(draft.steps[1].windowTitle, '打开文件')
+  assert.equal(draft.steps[2].windowTitle, '打开文件')
+})
+
+test('engine trace records the foreground window title before each step', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-trace-title-'))
+  const driver = mockDriver()
+  const { engine } = makeEngine({ driver, review: 'never', approve: () => 'allowed', dir })
+  const out = await engine.runSteps([{ action: 'click', x: 400, y: 200, effect: 'none', text: 'Save' }], { check: () => {} })
+  assert.equal(out.trace[0].windowTitle, 'Test Window')
+  assert.equal(out.trace[0].windowId, '100')
+})
+
+test('first coordinate click or type verifies the recorded window title before acting', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-first-window-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'coord-first', goal: 'x', windowTitle: '记事本',
+    steps: [{ action: 'click', coords: { x: 300, y: 400 }, windowTitle: '记事本', effect: 'none' }],
+  })
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'type-first', goal: 'y', windowTitle: '记事本',
+    steps: [{ action: 'type', text: 'hello', windowTitle: '记事本', effect: 'none' }],
+  })
+  let obs = { window: '100', title: '豆包', items: [] }
+  const guard = {
+    observation: null, ocr: null,
+    async map() { guard.observation = obs; return guard.observation },
+    async refreshOcr() { guard.ocr = { lines: [] }; return guard.ocr },
+  }
+  const calls = []
+  const runStep = async (step) => { calls.push(step); return { result: 'Done' } }
+  await assert.rejects(
+    () => workflow('run workflow coord-first', { directory: dir, guard, runStep, check: () => {} }),
+    /active window changed/,
+  )
+  await assert.rejects(
+    () => workflow('run workflow type-first', { directory: dir, guard, runStep, check: () => {} }),
+    /active window changed/,
+  )
+  assert.equal(calls.length, 0, 'must not click or type before the window matches')
+  obs = { window: '200', title: '记事本', items: [] }
+  const out = await workflow('run workflow coord-first', { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(out, 'Workflow complete')
+  assert.equal(calls.some((c) => c.action === 'click' && c.x === 300 && c.y === 400), true)
+})
+
+test('recorder does not flag truncation for trailing non-recordable trace entries', () => {
+  const rec = new WorkflowRecorder({ goal: 'exact limit' })
+  const trace = Array.from({ length: 120 }, () => ({ action: 'press', step: { action: 'press', text: 'enter', effect: 'none' } }))
+  trace.push({ action: 'label', step: { action: 'label', text: 'ok' } })
+  rec.addCall({ trace })
+  const draft = rec.build()
+  assert.equal(draft.steps.length, 120)
+  assert.equal(draft.truncated, undefined)
+})
+
+test('variable binding degrades later title expectations that contain the original input', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-bind-title-'))
+  writeFileSync(join(dir, 'workflows.json'), JSON.stringify({
+    search: {
+      version: 2, name: 'search', draft: false, goal: '', windowTitle: '浏览器',
+      steps: [
+        { action: 'type', effect: 'none', windowTitle: '浏览器', text: 'cats', field: 'query', expect: { stable: true } },
+        { action: 'press', effect: 'none', windowTitle: '浏览器', text: 'enter', expect: { title: 'cats - 搜索' } },
+        { action: 'type', effect: 'none', windowTitle: '浏览器', text: 'done', expect: { stable: true } },
+      ],
+      fields: ['query'],
+    },
+  }))
+  const guard = {
+    observation: null, ocr: null,
+    async map() { return { window: '100', title: '浏览器', items: [] } },
+    async refreshOcr() { return { lines: [] } },
+  }
+  const waits = []
+  const runStep = async (step) => {
+    if (step.action === 'waitFor') waits.push(step.expect)
+    return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' }
+  }
+  const out = await workflow('run workflow search with dogs', { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(out, 'Workflow complete')
+  assert.equal(waits.some((e) => e && e.title === 'cats - 搜索'), false, 'old variable-derived title expectation must be degraded')
+  assert.ok(waits.some((e) => e && e.stable === true), 'degraded step checks stable UI instead')
+})
+
+test('first step accepts the same recorded window id when only the title changed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-hwnd-window-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'doc-window', goal: 'x', windowTitle: '无标题 - 记事本',
+    steps: [{ action: 'click', coords: { x: 120, y: 240 }, windowTitle: '无标题 - 记事本', windowId: '200', effect: 'none' }],
+  })
+  const guard = {
+    observation: null, ocr: null,
+    async map() { guard.observation = { window: '200', title: 'notes.txt - 记事本', items: [] }; return guard.observation },
+    async refreshOcr() { return { lines: [] } },
+  }
+  const calls = []
+  const runStep = async (step) => { calls.push(step); return { result: 'Done' } }
+  const out = await workflow('run workflow doc-window', { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(out, 'Workflow complete')
+  assert.equal(calls.some((c) => c.action === 'click' && c.x === 120 && c.y === 240), true, 'same hwnd accepted despite title change')
 })

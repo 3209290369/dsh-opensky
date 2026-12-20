@@ -144,11 +144,45 @@ export class Guard {
     this.attempts = new Map()
     this.unverified = false
     this.focusBefore = null
+    // Last input target seen by our own type/setValue/editable click. Used only
+    // as a short-lived low-confidence fallback when live focus is unavailable.
+    this.lastInput = null
     // "You took control" baseline: where our own last input left the pointer, and when.
     this.lastOwnAt = null
+    this.lastTakeoverCheckAt = null
     this.ownCursor = null
     this.ownCursorAt = 0
     this.lastCrop = null
+    // Current screenshot/observation surface in absolute desktop pixels.
+    // Live snapshots set this to the actual captured rect (monitor or window
+    // crop); local commands leave it null and fall back to driver bounds.
+    this.surfaceRect = null
+    this.surfaceMeta = {}
+  }
+
+  // Set the surface (absolute desktop rect) that the current 0-1000 grid maps
+  // to. Accepts {x,y,w,h} or {left,top,width,height}.
+  setSurface(rect, meta = {}) {
+    if (!rect || typeof rect !== 'object') return this.surfaceRect
+    const x = Number(rect.x ?? rect.left)
+    const y = Number(rect.y ?? rect.top)
+    const w = Number(rect.width ?? rect.w)
+    const h = Number(rect.height ?? rect.h)
+    if (![x, y, w, h].every(Number.isFinite) || w <= 0 || h <= 0) return this.surfaceRect
+    this.surfaceRect = { x: Math.round(x), y: Math.round(y), width: Math.round(w), height: Math.round(h) }
+    this.surfaceMeta = { ...(meta && typeof meta === 'object' ? meta : {}) }
+    return this.surfaceRect
+  }
+
+  clearSurface() {
+    this.surfaceRect = null
+    this.surfaceMeta = {}
+  }
+
+  // Active coordinate surface: current screenshot rect, or driver bounds.
+  view() {
+    const r = this.surfaceRect || this.bounds || { x: 0, y: 0, width: 1, height: 1 }
+    return { x: Number(r.x) || 0, y: Number(r.y) || 0, width: Math.max(1, Number(r.width) || 1), height: Math.max(1, Number(r.height) || 1) }
   }
 
   reset() {
@@ -156,11 +190,15 @@ export class Guard {
     this.numbered = null
     this.ocr = null
     this.numbers = null
+    this.surfaceRect = null
+    this.surfaceMeta = {}
     this.attempts.clear()
     this.resetReflection()
     this.unverified = false
     this.focusBefore = null
+    this.lastInput = null
     this.lastOwnAt = null
+    this.lastTakeoverCheckAt = null
     this.ownCursor = null
     this.ownCursorAt = 0
     this.lastCrop = null
@@ -184,9 +222,12 @@ export class Guard {
 
   // Opensky: "Paused · You took control" when the person moved the pointer or
   // used mouse/keyboard after Opensky's own last input.
-  async checkTakeover() {
+  async checkTakeover(throttleMs = 0) {
     if (this.lastOwnAt == null) return
     if (typeof this.driver.activity !== 'function') return
+    const now = this.now()
+    if (throttleMs > 0 && this.lastTakeoverCheckAt != null && now - this.lastTakeoverCheckAt < throttleMs) return
+    this.lastTakeoverCheckAt = now
     let act
     try {
       act = await this.driver.activity()
@@ -194,16 +235,43 @@ export class Guard {
       return
     }
     const elapsed = this.now() - this.lastOwnAt
-    if (typeof act?.idle === 'number' && act.idle + 180 < elapsed) throw Error('Paused · You took control')
+    if (typeof act?.idle === 'number' && act.idle + 180 < elapsed) {
+      this.lastInput = null
+      throw Error('Paused · You took control')
+    }
     if (this.ownCursor && act?.cursor && this.now() - this.ownCursorAt > 200) {
       const moved = Math.hypot(act.cursor.x - this.ownCursor.x, act.cursor.y - this.ownCursor.y)
-      if (moved > 60) throw Error('Paused · You took control')
+      if (moved > 60) {
+        this.lastInput = null
+        throw Error('Paused · You took control')
+      }
     }
+  }
+
+  // Record the input target touched by our own recent action. Never stores
+  // password fields; expires quickly (TTL checked in stateInfo) and is ignored
+  // when the foreground window changed.
+  noteLastInput({ kind = 'input', name = '', role = '', x = null, y = null, window = null } = {}) {
+    if (isSensitiveControl({ name, role })) return null
+    const now = this.now()
+    const w = window != null && window !== '' ? String(window)
+      : (this.focusBefore?.hwnd != null ? String(this.focusBefore.hwnd) : (this.observation?.window != null ? String(this.observation.window) : null))
+    const coord = (v) => (v != null && Number.isFinite(Number(v)) ? Math.round(Number(v)) : null)
+    this.lastInput = {
+      kind: String(kind || 'input'),
+      name: String(name || '').replace(/\s+/g, ' ').trim().slice(0, 60),
+      role: String(role || '').toLowerCase().slice(0, 24),
+      x: coord(x),
+      y: coord(y),
+      window: w,
+      at: now,
+    }
+    return this.lastInput
   }
 
   // ---- geometry ----
   toStep(px, py) {
-    const b = this.bounds
+    const b = this.view()
     const x = Math.round(((px - b.x) / b.width) * 1000)
     const y = Math.round(((py - b.y) / b.height) * 1000)
     const clamp = (n) => Math.max(0, Math.min(1000, n))
@@ -211,7 +279,7 @@ export class Guard {
   }
 
   toPx(x, y) {
-    const b = this.bounds
+    const b = this.view()
     return {
       x: Math.round(b.x + (Math.max(0, Math.min(1000, x)) / 1000) * b.width),
       y: Math.round(b.y + (Math.max(0, Math.min(1000, y)) / 1000) * b.height),
@@ -219,10 +287,11 @@ export class Guard {
   }
 
   regionPx(step, frame) {
-    const left = frame?.left ?? this.bounds.x
-    const top = frame?.top ?? this.bounds.y
-    const width = frame?.width ?? this.bounds.width
-    const height = frame?.height ?? this.bounds.height
+    const v = this.view()
+    const left = frame?.left ?? v.x
+    const top = frame?.top ?? v.y
+    const width = frame?.width ?? v.width
+    const height = frame?.height ?? v.height
     const clampRect = (x, y, w, h) => {
       const x1 = Math.max(left, Math.min(left + width, Math.round(x)))
       const y1 = Math.max(top, Math.min(top + height, Math.round(y)))
@@ -255,7 +324,8 @@ export class Guard {
 
   // ---- frames ----
   async freshFrame() {
-    const frame = await this.driver.captureFrame()
+    const v = this.view()
+    const frame = await this.driver.captureFrame({ rect: v })
     this.lastFrame = frame
     return frame
   }
@@ -319,6 +389,7 @@ export class Guard {
         items.push({
           name: sec.name,
           role: it.role,
+          ...(it.automationId ? { automationId: String(it.automationId).slice(0, 96) } : {}),
           focused: it.focused === true,
           x: Math.max(0, Math.min(1000, Math.round(tl.x + w / 2))),
           y: Math.max(0, Math.min(1000, Math.round(tl.y + h / 2))),
@@ -359,7 +430,7 @@ export class Guard {
       process: fg.process ?? null,
       rect: Array.isArray(fg.rect) ? fg.rect.slice() : null,
       dpi: fg.dpi ?? null,
-      screen: this.bounds ? { x: this.bounds.x, y: this.bounds.y, width: this.bounds.width, height: this.bounds.height } : null,
+      screen: this.view(),
       title: fg.title,
       app: fg,
       at,
@@ -401,6 +472,7 @@ export class Guard {
         id: idx + 1,
         name: sec.name,
         role: it.role,
+        ...(it.automationId ? { automationId: String(it.automationId).slice(0, 96) } : {}),
         focused: it.focused === true,
         x: Math.max(0, Math.min(1000, Math.round(tl.x + w / 2))),
         y: Math.max(0, Math.min(1000, Math.round(tl.y + h / 2))),
@@ -418,6 +490,120 @@ export class Guard {
     return { items, window: fg.hwnd, title: fg.title, app: fg, at: this.now(), itemsAt: this.now(), itemsScanned: true }
   }
 
+  // Read-only compact state summary for get_state: window attributes, the
+  // current live focus (CDP or UIA), a short-lived last-input fallback, and a
+  // short list of actionable controls (never the full UIA tree). Uses only
+  // read-only probes, so the bound observation / its tokens / observation_id
+  // are NOT replaced.
+  async stateInfo({ limit = 24, maxChars = 1400, cdpFocus = null } = {}) {
+    let probe = { items: [], app: null }
+    try { probe = await this.scanItems() } catch {}
+    let app = probe.app || null
+    if (!app && typeof this.driver.foreground === 'function') {
+      try { app = await this.driver.foreground() } catch {}
+    }
+    app = app || {}
+    let focus = null
+    try { focus = this.sanitizeFocus(await this.driver.focus()) } catch {}
+    const now = this.now()
+    const obs = this.observation
+    const sameWindow = !!obs && obs.window === app.hwnd && (obs.title || '') === (app.title || '')
+    const out = []
+    const rect = Array.isArray(app.rect) ? app.rect.join(',') : (app.rect ? String(app.rect) : '?')
+    const exeName = app.exe || app.processName || app.process || '?'
+    const className = app.className || app.process || '?'
+    out.push(`Window: "${String(app.title || '').slice(0, 120)}" | ${exeName} | class=${className} | pid ${app.pid ?? '?'} | hwnd ${app.hwnd ?? '?'} | rect ${rect} | dpi ${app.dpi ?? '?'}`)
+    out.push(obs
+      ? (sameWindow
+        ? `Observation: unchanged (${obs.id}) — this state still matches the screenshot you are looking at.`
+        : `Observation: NOTE — the foreground window differs from the screenshot's observation (${obs.id}); take a fresh screenshot before acting on stale coordinates.`)
+      : 'Observation: none yet (no screenshot has been bound in this session).')
+    const field = focus?.field
+    const rawRole = String(field?.role || '').toLowerCase()
+    const rawName = String(field?.name || '').trim()
+    const rawClass = String(field?.className || '')
+    const klassEditable = /Edit|RichEdit|ProseMirror|tiptap|CodeMirror|monaco|Scintilla|contenteditable/i.test(rawClass)
+    const isEditable = field?.editable === true || rawRole === 'edit' || rawRole === 'combobox' ||
+      ((rawRole === 'document' || rawRole === 'group' || rawRole === 'custom' || rawRole === 'pane') && klassEditable)
+    const containerRole = ['document', 'pane', 'group', 'custom', 'window', 'application'].includes(rawRole)
+    const titleMatch = rawName && app.title && rawName.toLowerCase() === String(app.title).trim().toLowerCase()
+    const containerOnly = !!field && (
+      field.containerOnly === true ||
+      (containerRole && !isEditable && (!rawName || titleMatch))
+    )
+    const cdp = cdpFocus && typeof cdpFocus === 'object' ? cdpFocus : null
+    const cdpEditable = cdp ? cdp.editable === true : false
+    const cdpSensitive = cdp ? (cdp.sensitive === true || isSensitiveControl({ name: cdp.label || '', role: cdp.role || '' })) : false
+    let liveEditable = false
+    if (cdp) {
+      const cdpNameRaw = String(cdp.label || '').replace(/\s+/g, ' ').trim()
+      const cdpName = cdpSensitive ? 'Password field [password field - input blocked]' : (cdpNameRaw || '(unnamed)')
+      const cdpKind = cdpEditable
+        ? (cdp.contentEditable ? 'contenteditable'
+          : (['input', 'textarea'].includes(String(cdp.tag || '').toLowerCase()) ? String(cdp.tag)
+            : (cdp.role || cdp.tag || 'element')))
+        : String(cdp.role || cdp.tag || 'element')
+      const cls = String(cdp.className || '').replace(/\s+/g, ' ').trim().slice(0, 80)
+      const clsNote = cls ? ` [class=${cls}]` : ''
+      const fnote = cdp.focusedByClass ? ' (focused class)' : ''
+      liveEditable = cdpEditable && !cdpSensitive
+      out.push(`Focus: ${cdpSensitive ? '[SENSITIVE] ' : ''}${cdpKind} "${cdpName.slice(0, 80)}"${clsNote}${fnote} (${cdpEditable ? 'editable' : 'not editable'}) [source=cdp, confidence=high]${cdpSensitive ? ' — input blocked; ask the user to type it' : ''}`)
+    } else if (field && !containerOnly && (field.name || field.role || field.sensitive || field.isPassword)) {
+      let at = ''
+      const r = field.rect
+      if (Array.isArray(r) && r.length >= 4 && r[2] > 0 && r[3] > 0) {
+        const c = this.toStep(r[0] + r[2] / 2, r[1] + r[3] / 2)
+        if (!c.clamped) at = ` (${Math.round(c.x)},${Math.round(c.y)})`
+      }
+      const sensitive = field.sensitive || field.isPassword
+      const name = String(field.name || '').trim() || (sensitive ? '(sensitive field)' : '(unnamed)')
+      const cls = rawClass.replace(/\s+/g, ' ').trim().slice(0, 80)
+      const clsNote = cls ? ` [class=${cls}]` : ''
+      liveEditable = isEditable && !sensitive
+      const conf = isEditable ? 'high' : 'medium'
+      out.push(`Focus: ${sensitive ? '[SENSITIVE] ' : ''}${field.role || 'control'} "${name.slice(0, 80)}"${at}${clsNote}${isEditable && !sensitive ? ' (editable)' : ''}${sensitive ? ' — input blocked; ask the user to type it' : ''} [source=uia, confidence=${conf}]`)
+    } else if (field && containerOnly) {
+      out.push(`Focus: none detected (UIA only returned the document container${rawName ? ` "${rawName.slice(0, 80)}"` : ''} — app is likely Electron/Chromium; try CDP / zoomTo / ocr) [source=uia, confidence=low]`)
+    } else {
+      out.push('Focus: no focused editable/text control detected [source=none, confidence=low]')
+    }
+    const li = this.lastInput
+    const liFresh = !!li && now - li.at >= 0 && now - li.at <= 10000 &&
+      (!li.window || app.hwnd == null || String(li.window) === String(app.hwnd))
+    const liveSensitive = cdp ? cdpSensitive : (!!field && !containerOnly && (field.sensitive || field.isPassword))
+    if (liFresh && !liveEditable && !liveSensitive) {
+      const age = ((now - li.at) / 1000).toFixed(1)
+      const pos = li.x != null && li.y != null ? ` (${li.x},${li.y})` : ''
+      out.push(`Last input target: ${li.role ? `${li.role} ` : ''}"${li.name || '(unnamed)'}"${pos} — from recent ${li.kind} ${age}s ago (not live focus; derived from last action) [source=last-action, confidence=low]`)
+    }
+    const items = (probe.items || []).filter((it) => it && (it.name || it.focused))
+    const sparseUia = /Chrome_WidgetWin|Electron|ApplicationFrameWindow/i.test(String(app.className || app.process || '')) && items.length <= 5
+    if (sparseUia && !cdp && !liveEditable) {
+      out.push('Note: UIA sparse (Chromium/Electron); Focus detection may be unavailable — prefer ocr / zoomTo or CDP.')
+    }
+    const focusedItem = items.find((it) => it.focused)
+    if (focusedItem) out.push(`Focused control: ${focusedItem.name || '(unnamed)'} (${focusedItem.x},${focusedItem.y}) [${focusedItem.role || '?'}${focusedItem.invoke ? '/invokable' : ''}${focusedItem.settable ? '/settable' : ''}]`)
+    const shown = items.slice(0, limit)
+    if (shown.length) {
+      const parts = shown.map((it) => {
+        const flags = [
+          it.role || '?',
+          it.invoke ? 'invokable' : '',
+          it.settable ? 'settable' : '',
+          it.focused ? 'focused' : '',
+          (it.sensitive || it.isPassword) ? 'SENSITIVE' : '',
+        ].filter(Boolean).join('/')
+        return `${String(it.name || '(unnamed)').slice(0, 48)} [${flags}] (${it.x},${it.y})`
+      })
+      let list = parts.join('; ')
+      if (list.length > maxChars) list = `${list.slice(0, maxChars)}…`
+      out.push(`Actionable controls (${shown.length}/${items.length} shown; 0–1000 grid centre; compact summary, not a full tree): ${list}`)
+    } else {
+      out.push('Actionable controls: none named in the foreground window (use ocr or zoom on the screenshot).')
+    }
+    return { text: out.join('\n'), at: now }
+  }
+
   // Resolve an element token from the observation the model was shown. Tokens
   // are bound to one obs id, so a token from an older screenshot fails closed.
   resolveToken(token, obs = this.observation) {
@@ -432,7 +618,7 @@ export class Guard {
   // Validate that an observation is still safe to act on: it is the current
   // observation (not replaced), within TTL, and the foreground window identity
   // (hwnd/pid/title/bounds/class/DPI) has not changed. Throws STALE_OBSERVATION.
-  async verifyObservation(obs = this.observation, { id = null, check = () => {} } = {}) {
+  async verifyObservation(obs = this.observation, { id = null, check = () => {}, allowTitleChange = false } = {}) {
     const stale = (reason) => staleObsError(reason)
     check()
     if (!obs) throw stale('no active observation')
@@ -448,7 +634,10 @@ export class Guard {
     if (obs.pid != null && fg?.pid != null && Number(fg.pid) !== Number(obs.pid)) {
       throw stale(`foreground process changed (${obs.pid} -> ${fg.pid})`)
     }
-    if (obs.title !== (fg?.title ?? '')) {
+    // The window title often changes as a side effect of our own earlier step
+    // (e.g. typing adds "*" in editors). Once a batch has already mutated the
+    // UI, same-window keyboard follow-ups must not fail because of that.
+    if (!allowTitleChange && obs.title !== (fg?.title ?? '')) {
       throw stale(`window title changed ("${String(obs.title).slice(0, 60)}" -> "${String(fg?.title ?? '').slice(0, 60)}")`)
     }
     if (obs.process && fg?.process && obs.process !== fg.process) {
@@ -469,11 +658,13 @@ export class Guard {
   async refreshOcr({ force = false } = {}) {
     if (typeof this.driver.ocr !== 'function') return null
     const fg = await this.driver.foreground()
+    const v = this.view()
+    const screenKey = `${v.x},${v.y},${v.width},${v.height}`
     if (
-      !force && this.ocr && this.ocr.window === fg.hwnd &&
+      !force && this.ocr && this.ocr.window === fg.hwnd && this.ocr.screenKey === screenKey &&
       this.now() - this.ocr.at < OCR_TTL
     ) return this.ocr
-    const res = await this.driver.ocr({ maxEdge: 1024 })
+    const res = await this.driver.ocr({ maxEdge: 1024, rect: v })
     if (!res) return null
     const lines = []
     const seen = new Set()
@@ -503,7 +694,7 @@ export class Guard {
         source: 'ocr',
       })
     }
-    this.ocr = { at: this.now(), window: fg.hwnd, title: fg.title, lines }
+    this.ocr = { at: this.now(), window: fg.hwnd, title: fg.title, screenKey, lines }
     return this.ocr
   }
 
@@ -532,6 +723,7 @@ export class Guard {
         id,
         name: sec.name,
         role: it.role,
+        ...(it.automationId ? { automationId: String(it.automationId).slice(0, 96) } : {}),
         focused: it.focused === true,
         x: Math.max(0, Math.min(1000, Math.round(tl.x + Math.max(1, br.x - tl.x) / 2))),
         y: Math.max(0, Math.min(1000, Math.round(tl.y + Math.max(1, br.y - tl.y) / 2))),
@@ -564,7 +756,7 @@ export class Guard {
       process: fg?.process ?? null,
       rect: Array.isArray(fg?.rect) ? fg.rect.slice() : null,
       dpi: fg?.dpi ?? null,
-      screen: this.bounds ? { x: this.bounds.x, y: this.bounds.y, width: this.bounds.width, height: this.bounds.height } : null,
+      screen: this.view(),
       title: fg?.title ?? '',
       app: fg || null,
       at,
@@ -650,8 +842,10 @@ export class Guard {
     const hit = search(obs?.items || [])
     if (hit) return hit
     // Fallback to OCR text lines (canvas apps / windows without UIA names).
+    // Only trust a recent OCR pass: an old cached line may point at a control
+    // that has since moved or disappeared.
     const ocr = this.ocr
-    if (ocr && Array.isArray(ocr.lines) && ocr.lines.length) {
+    if (ocr && Array.isArray(ocr.lines) && ocr.lines.length && this.now() - (Number(ocr.at) || 0) <= 15000) {
       if (!obs?.window || !ocr.window || ocr.window === obs.window) return search(ocr.lines)
     }
     return null
@@ -678,6 +872,7 @@ export class Guard {
 
   // ---- batch reflection: lightweight failure detection ---------------------
   controlsFromRaw(rawItems) {
+    const v = this.view()
     const out = []
     for (const it of Array.isArray(rawItems) ? rawItems : []) {
       const w0 = Math.max(1, Number(it.w) || 0)
@@ -689,8 +884,8 @@ export class Guard {
       if (!name && !role) continue
       out.push({
         name, role, x: c.x, y: c.y,
-        w: Math.round((w0 / Math.max(1, this.bounds.width)) * 1000),
-        h: Math.round((h0 / Math.max(1, this.bounds.height)) * 1000),
+        w: Math.round((w0 / Math.max(1, v.width)) * 1000),
+        h: Math.round((h0 / Math.max(1, v.height)) * 1000),
         focused: it.focused === true,
       })
       if (out.length >= 80) break
@@ -726,6 +921,8 @@ export class Guard {
   async captureBatchState({ mark = false, full = true, check = () => {} } = {}) {
     check()
     const now = this.now()
+    const view = this.view()
+    const viewRect = { x: view.x, y: view.y, width: view.width, height: view.height }
     const reuseObs = !full && this.observation?.itemsScanned && Array.isArray(this.observation.items) &&
       this.now() - this.observation.itemsAt < REFLECT_WINDOW_MS
     let fg = null
@@ -735,7 +932,7 @@ export class Guard {
     let usedState = false
     if (typeof this.driver?.state === 'function') {
       try {
-        const st = await this.driver.state({ mark, uia: !reuseObs, maxItems: 64, maxNodes: 320 })
+        const st = await this.driver.state({ mark, uia: !reuseObs, maxItems: 64, maxNodes: 320, markRect: viewRect })
         usedState = true
         fg = st?.foreground || null
         focus = st?.focus || null
@@ -744,8 +941,8 @@ export class Guard {
           markInfo = {
             left: Number(st.mark.left) || 0,
             top: Number(st.mark.top) || 0,
-            width: Number(st.mark.width) || this.bounds.width,
-            height: Number(st.mark.height) || this.bounds.height,
+            width: Number(st.mark.width) || view.width,
+            height: Number(st.mark.height) || view.height,
           }
         }
       } catch {
@@ -760,13 +957,13 @@ export class Guard {
       }
       if (mark && typeof this.driver.markScreen === 'function') {
         try {
-          const m = await this.driver.markScreen()
+          const m = await this.driver.markScreen({ rect: viewRect })
           if (m) {
             markInfo = {
               left: Number(m.left) || 0,
               top: Number(m.top) || 0,
-              width: Number(m.width) || this.bounds.width,
-              height: Number(m.height) || this.bounds.height,
+              width: Number(m.width) || view.width,
+              height: Number(m.height) || view.height,
             }
           }
         } catch {}
@@ -792,7 +989,7 @@ export class Guard {
 
   batchSignature(steps) {
     const mutating = (Array.isArray(steps) ? steps : []).filter((s) =>
-      !['wait', 'waitFor', 'ocr', 'label', 'box', 'line', 'zoom', 'move'].includes(s?.action))
+      !['wait', 'waitFor', 'ocr', 'label', 'box', 'line', 'zoom', 'zoomTo', 'get_state', 'move'].includes(s?.action))
     if (!mutating.length) return ''
     const rows = mutating.map((s) => [
       s.action,
@@ -811,13 +1008,15 @@ export class Guard {
     return hashText(rows.join('\n'))
   }
 
-  // Bounding rect (in screen/frame pixels) of the batch's spatial targets.
+  // Bounding rect (in pixels relative to the current capture surface, i.e. the
+// same origin as markScreen/diffMark) of the batch's spatial targets.
   // Returns null for whole-screen actions (type/press/no target/large union).
   batchTargetRect(steps) {
     let box = null
-    const frame = { left: this.bounds.x, top: this.bounds.y, width: this.bounds.width, height: this.bounds.height }
+    const v = this.view()
+    const frame = { left: v.x, top: v.y, width: v.width, height: v.height }
     for (const s of Array.isArray(steps) ? steps : []) {
-      if (!s || ['type', 'press', 'wait', 'waitFor', 'ocr', 'zoom', 'label', 'box', 'line', 'open', 'record'].includes(s.action)) continue
+      if (!s || ['type', 'press', 'wait', 'waitFor', 'ocr', 'zoom', 'zoomTo', 'get_state', 'label', 'box', 'line', 'open', 'record'].includes(s.action)) continue
       const r = this.regionPx(s, frame)
       if (!r || r.w <= 0 || r.h <= 0) continue
       if (!box) box = { ...r }
@@ -830,7 +1029,7 @@ export class Guard {
       }
     }
     if (!box) return null
-    const area = Math.max(1, this.bounds.width * this.bounds.height)
+    const area = Math.max(1, v.width * v.height)
     return (box.w * box.h) / area <= 0.7 ? box : null
   }
 
@@ -1102,7 +1301,7 @@ export class Guard {
 
   async before(step, { check = () => {}, typed = false, light = false } = {}) {
     check()
-    await this.checkTakeover()
+    await this.checkTakeover(light ? 120 : 0)
     let fg = await this.driver.foreground()
     const policy = this.policyFor(fg, step)
     let focusInfo = null
@@ -1137,7 +1336,7 @@ export class Guard {
     const always =
       step.number != null ||
       (step.action === 'click' && step.text != null && !step.item) // click by name (not yet resolved)
-    const mutating = !['wait', 'waitFor', 'ocr', 'zoom', 'label', 'box', 'line', 'move'].includes(step.action)
+    const mutating = !['wait', 'waitFor', 'ocr', 'zoom', 'zoomTo', 'get_state', 'label', 'box', 'line', 'move'].includes(step.action)
     let ask = policy.ask === true
     if (this.review === 'all') ask = ask || mutating
     else if (this.review === 'matters') ask = ask || kind !== null || always
@@ -1181,10 +1380,13 @@ export class Guard {
     }
     let frame = null
     let mark = null
-    if (!['move', 'wait', 'waitFor', 'ocr', 'zoom', 'label', 'box', 'line'].includes(step.action)) {
+    if (!['move', 'wait', 'waitFor', 'ocr', 'zoom', 'zoomTo', 'get_state', 'label', 'box', 'line'].includes(step.action)) {
       if (typeof this.driver.markScreen === 'function') {
         // In-memory reference frame: ~50 ms instead of PNG capture+encode (~150 ms).
-        try { mark = await this.driver.markScreen() } catch { mark = null }
+        try {
+          const v = this.view()
+          mark = await this.driver.markScreen({ rect: { x: v.x, y: v.y, width: v.width, height: v.height } })
+        } catch { mark = null }
       }
       if (!mark) frame = await this.peekFrame()
     }
@@ -1277,7 +1479,8 @@ export class Guard {
   // soon as a visible change appears (or the settle window ends). No PNG files involved.
   async afterMark(step, before, { more = false, actedAt = this.now(), check = () => {} } = {}) {
     const m = before.mark
-    const frameLike = { left: m.left ?? this.bounds.x, top: m.top ?? this.bounds.y, width: m.width ?? this.bounds.width, height: m.height ?? this.bounds.height }
+    const v = this.view()
+      const frameLike = { left: m.left ?? v.x, top: m.top ?? v.y, width: m.width ?? v.width, height: m.height ?? v.height }
     let rect = this.regionPx(step, frameLike)
     if (['type', 'press'].includes(step.action) && before?.focus?.field?.rect) {
       const [fx, fy, fw, fh] = before.focus.field.rect

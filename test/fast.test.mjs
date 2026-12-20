@@ -66,6 +66,52 @@ test('toOpenAIMessages converts DSH-style messages and moves tool screenshots to
   assert.equal(out[4].content[1].image_url.url, 'data:image/jpeg;base64,BBB')
 })
 
+test('toOpenAIMessages keeps multiple tool results contiguous before one screenshot user message', () => {
+  const ref1 = { attachmentId: 'a1' }, ref2 = { attachmentId: 'a2' }
+  const images = new WeakMap([[ref1, 'AAA'], [ref2, 'BBB']])
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: 'go' }] },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'tool-call', id: 'c1', name: 'desktop', arguments: '{"steps":[]}' },
+        { type: 'tool-call', id: 'c2', name: 'desktop', arguments: '{"steps":[]}' },
+      ],
+    },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'one' }, { type: 'image', attachment: ref1 }] },
+    { role: 'tool', toolCallId: 'c2', content: [{ type: 'text', text: 'two' }, { type: 'image', attachment: ref2 }] },
+  ]
+  const out = toOpenAIMessages(messages, images)
+  assert.deepEqual(out.map((m) => m.role), ['user', 'assistant', 'tool', 'tool', 'user'])
+  assert.equal(out[4].content.length, 3, 'one text part plus two screenshots')
+  assert.equal(out[4].content[1].image_url.url, 'data:image/jpeg;base64,AAA')
+  assert.equal(out[4].content[2].image_url.url, 'data:image/jpeg;base64,BBB')
+})
+
+test('ResponsesClient keeps multiple function_call_output items contiguous before screenshots', async () => {
+  const { ResponsesClient } = await import('../fast-client.js')
+  const ref1 = { a: 1 }, ref2 = { a: 2 }
+  const images = new WeakMap([[ref1, 'AAA'], [ref2, 'BBB']])
+  const messages = [
+    { role: 'user', content: [{ type: 'text', text: 'go' }] },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'tool-call', id: 'c1', name: 'desktop', arguments: '{"steps":[]}' },
+        { type: 'tool-call', id: 'c2', name: 'desktop', arguments: '{"steps":[]}' },
+      ],
+    },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'one' }, { type: 'image', attachment: ref1 }] },
+    { role: 'tool', toolCallId: 'c2', content: [{ type: 'text', text: 'two' }, { type: 'image', attachment: ref2 }] },
+  ]
+  const client = new ResponsesClient({ baseURL: 'http://127.0.0.1:1/v1', apiKey: 'k', model: 'm' })
+  const body = client.bodyFor({ messages, imageData: images })
+  assert.deepEqual(body.input.map((i) => i.type || i.role), ['user', 'function_call', 'function_call', 'function_call_output', 'function_call_output', 'user'])
+  assert.equal(body.input.at(-1).content.length, 3)
+  assert.equal(body.input.at(-1).content[1].image_url, 'data:image/jpeg;base64,AAA')
+  assert.equal(body.input.at(-1).content[2].image_url, 'data:image/jpeg;base64,BBB')
+})
+
 test('FastOpenAIClient streams reasoning + tool-call deltas and sends reasoning_effort', async () => {
   let seenBody = null
   let seenAuth = null
@@ -369,4 +415,38 @@ test('hedgedStream reports a failing alternate via onHedgeError and keeps the pr
   assert.equal(hedgeErrors.length, 1)
   assert.equal(hedgeErrors[0].name, 'alt/broken')
   assert.match(hedgeErrors[0].error, /401/)
+})
+
+test('hedgedStream surfaces the primary error when the hedge also ends empty', async () => {
+  const { hedgedStream } = await import('../fast-client.js')
+  const failingPrimary = {
+    stream({ signal }) {
+      return (async function* () {
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 60)
+          signal?.addEventListener('abort', () => { clearTimeout(t); resolve() }, { once: true })
+        })
+        throw new Error('primary-failed')
+        yield { type: 'text-delta', index: 0, text: 'never' }
+      })()
+    },
+  }
+  const emptyHedge = {
+    stream() {
+      return (async function* () {
+        await new Promise((r) => setTimeout(r, 100))
+      })()
+    },
+  }
+  let err = null
+  try {
+    for await (const _ of hedgedStream({
+      options: { provider: 'p', model: 'a' },
+      primary: { client: failingPrimary, provider: 'p', model: 'a' },
+      alternate: { client: emptyHedge, provider: 'alt', model: 'm' },
+      hedgeMs: 20,
+    })) {}
+  } catch (e) { err = e }
+  assert.ok(err, 'must not silently return an empty stream')
+  assert.match(err.message, /primary-failed/)
 })

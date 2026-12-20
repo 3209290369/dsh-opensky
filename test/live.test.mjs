@@ -1,7 +1,10 @@
 // Unit tests for the Opensky-style live runner (live.js) with fake llm / engine / driver.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { LiveRunner, desktopDeclaration, formatStepResults } from '../live.js'
+import { mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { LiveRunner, desktopDeclaration, formatStepResults, extractGoalConstraints } from '../live.js'
 
 const ROUTE = { provider: 'deepseek', model: 'deepseek-v4', reasoningEffort: 'high' }
 
@@ -516,7 +519,8 @@ test('numbered Set-of-Mark snapshot feeds the same ids into the prompt and contr
   const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver })
   const out = await runner.run('点击发送', {})
   assert.equal(out.reason, 'done')
-  assert.ok(snapOpts.filter((o) => o.maxEdge === 1024).every((o) => o.numbers === true), 'every live snapshot asks for numbered marks')
+  assert.ok(snapOpts.some((o) => o.numbers === true), 'live snapshots ask for numbered marks')
+  assert.ok(snapOpts.filter((o) => o.numbers === true).every((o) => o.maxEdge >= 900), 'numbered live snapshots use the preview edge')
   const firstText = calls[0].messages[1].content[0].text
   assert.match(firstText, /Numbered controls drawn in blue/)
   assert.match(firstText, /#4 发送 \(160,220\) \[button\]/)
@@ -734,7 +738,7 @@ test('live snapshots mint Observation IDs, bind calls to them, and return a fres
   })
 })
 
-test('zoom result attaches the enlarged crop before the fresh full screenshot', async () => {
+test('read-only zoom result attaches the enlarged crop without recapturing the full screen', async () => {
   const calls = []
   const attachments = fakeAttachments()
   const llm = {
@@ -756,7 +760,7 @@ test('zoom result attaches the enlarged crop before the fresh full screenshot', 
     exclusive: (fn) => fn(),
     async runSteps() {
       return {
-        result: 'Zoomed region x=100 y=200 w=300 h=200 (enlarged 900x600 image attached before the fresh full screenshot; coordinates stay on the full-screen 0–1000 grid).',
+        result: 'Zoomed region x=100 y=200 w=300 h=200 (enlarged 900x600 image attached; coordinates stay on the full-screen 0–1000 grid).',
         notes: [], marks: [],
         zoom: { jpeg: Buffer.from('zoomjpegbytes'), bytes: 13, width: 900, height: 600 },
       }
@@ -766,18 +770,16 @@ test('zoom result attaches the enlarged crop before the fresh full screenshot', 
   const out = await runner.run('放大看看', {})
   assert.equal(out.reason, 'done')
   assert.equal(out.say, '看清了')
-  // blocks: initial snap, zoom JPEG, fresh full screenshot
-  assert.equal(attachments.blocks.length, 3)
+  // blocks: initial snap + zoom JPEG — read-only call takes no new full screenshot
+  assert.equal(attachments.blocks.length, 2)
   assert.equal(attachments.blocks[1].mediaType, 'image/jpeg')
   assert.equal(attachments.blocks[1].data.toString(), 'zoomjpegbytes')
   const toolMsg = calls[1].messages.filter((m) => m.role === 'tool').at(-1)
-  assert.match(toolMsg.content[0].text, /Zoomed region image attached before the fresh full screenshot \(enlarged to 900x600 px/)
+  assert.match(toolMsg.content[0].text, /No new full screenshot was taken because this call was read-only/)
+  assert.match(toolMsg.content[0].text, /Observation ID unchanged\./)
   assert.equal(toolMsg.content[1].type, 'image')
-  assert.equal(toolMsg.content[1].attachment, attachments.blocks[1] && toolMsg.content[1].attachment)
   assert.equal(toolMsg.content[1].attachment.bytes, 13)
-  assert.equal(toolMsg.content[2].type, 'image')
-  assert.equal(toolMsg.content[2].attachment.mediaType, 'image/jpeg')
-  assert.notEqual(toolMsg.content[1].attachment.attachmentId, toolMsg.content[2].attachment.attachmentId)
+  assert.equal(toolMsg.content.length, 2)
 })
 
 test('external HUD/Esc stop signal pauses the run immediately', async () => {
@@ -824,4 +826,270 @@ test('streaming reasoning/text emits throttled thinking progress for the HUD', a
   assert.ok(thoughts.length >= 1)
   assert.ok(thoughts.some((e) => /先看当前屏幕/.test(e.reasoning)))
   assert.equal(seen.at(-1).type, 'round')
+})
+
+function memoryHarness({ toolRounds = 6, working = 3, summaryEvery = 5, maxChars = 100000 } = {}) {
+  const calls = []
+  const state = {
+    toolRounds,
+    results: [
+      { result: 'RESULT-R1 Opened notepad', notes: [], marks: [] },
+      { result: 'Clicked (400,200)', notes: ['NoVisibleChange: No visible change. Inspect the next image.'], marks: [], reflection: { classification: 'NoVisibleChange', action: 'SwitchStrategy', message: 'NoVisibleChange: switch strategy.' } },
+      { result: 'RESULT-R3 Typed Q3 reply', notes: [], marks: [] },
+      { result: 'RESULT-R4 Pressed enter', notes: [], marks: [] },
+      { result: 'RESULT-R5 Scrolled', notes: [], marks: [] },
+      { result: 'RESULT-R6 Waited', notes: [], marks: [] },
+    ],
+  }
+  const scripts = [
+    [{ action: 'open', text: 'notepad', effect: 'none' }],
+    [{ action: 'click', x: 400, y: 200, effect: 'none' }],
+    [{ action: 'type', text: 'Q3 报告已回复', effect: 'none' }],
+    [{ action: 'press', text: 'enter', effect: 'send' }],
+    [{ action: 'scroll', dy: 500, effect: 'none' }],
+    [{ action: 'wait', seconds: 0.2, effect: 'none' }],
+  ]
+  let seq = 0
+  let resultIdx = 0
+  const fg = { hwnd: '100', title: '豆包', process: 'Doubao.exe', pid: 3, rect: [0, 0, 1600, 900], dpi: 144 }
+  const guard = {
+    bounds: { x: 0, y: 0, width: 1600, height: 900 },
+    observation: null,
+    resetReflection() {},
+    adoptSnapshot(raw, foreground) {
+      seq += 1
+      const id = `obs_${seq}_${1000 + seq}`
+      const items = raw.map((it, i) => ({ ...it, x: Math.round(it.x + it.w / 2), y: Math.round(it.y + it.h / 2), token: `e${seq}_${i + 1}`, obsId: id }))
+      this.observation = { id, items, app: foreground || fg, window: (foreground || fg).hwnd, title: (foreground || fg).title, snapshot: null }
+      return this.observation
+    },
+    attachSnapshot() {},
+  }
+  const snapJpeg = Buffer.from('memory-jpeg')
+  const driver = {
+    async snap() {
+      return {
+        jpeg: snapJpeg,
+        items: [{ id: 4, name: '发送', role: 'button', x: 100, y: 200, w: 120, h: 40, invoke: false, iid: null }],
+        foreground: fg,
+        screen: { left: 0, top: 0, width: 1600, height: 900 },
+        scaledWidth: 1024,
+        scaledHeight: 576,
+      }
+    },
+    async activity() { return { idle: 999999 } },
+  }
+  const llm = {
+    stream(options) {
+      calls.push(options)
+      const n = calls.length
+      return (async function* () {
+        if (n <= state.toolRounds) {
+          const steps = scripts[(n - 1) % scripts.length]
+          yield { type: 'tool-call-delta', index: 0, id: `c${n}`, name: 'desktop', argumentsDelta: JSON.stringify({ steps }) }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'text-delta', index: 0, text: '完成' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const engine = {
+    guard,
+    exclusive: (fn) => fn(),
+    async runSteps(steps, opts) {
+      const res = state.results[resultIdx % Math.max(1, state.toolRounds)] || { result: `RESULT-${resultIdx + 1}`, notes: [], marks: [] }
+      resultIdx += 1
+      return res
+    },
+  }
+  const runner = new LiveRunner({
+    llm, route: ROUTE, attachments: fakeAttachments(), engine, driver,
+    workingMemoryRounds: working, memorySummaryEvery: summaryEvery, memoryMaxChars: maxChars,
+  })
+  return { runner, calls, state, guard, driver, engine }
+}
+
+test('layered memory keeps recent working rounds, folds older rounds into a deterministic summary, and clears after the run', async () => {
+  const h = memoryHarness({ toolRounds: 6, working: 3, summaryEvery: 5, maxChars: 100000 })
+  const goal = '帮我在豆包回复 Q3 报告，不许删除任何文件。'
+  const out = await h.runner.run(goal, { maxRounds: 8 })
+  assert.equal(out.reason, 'done')
+  assert.equal(out.rounds, 7)
+  assert.equal(h.calls.length, 7, 'summary generation never calls the model')
+  assert.equal(out.log.filter((e) => e.actions.length).length, 6)
+
+  // Round 4 (call 4, before any older round is folded): no summary yet, but the
+  // initial screenshot is already out of the working window (3 recent rounds).
+  const m4 = h.calls[3].messages
+  assert.match(m4[1].content[0].text, /Goal: 帮我在豆包回复 Q3 报告/)
+  assert.doesNotMatch(m4[1].content[0].text, /LIVE MEMORY SUMMARY/)
+  assert.equal(m4[1].content.filter((b) => b.type === 'image').length, 0, 'initial screenshot omitted once window fills')
+  assert.equal(m4.filter((m) => m.role === 'tool').length, 3)
+
+  // Round 5 (call 5): round 1 is outside the 3-round window -> folded summary.
+  const m5 = h.calls[4].messages
+  const init5 = m5[1].content[0].text
+  assert.match(init5, /\[LIVE MEMORY SUMMARY — deterministic template/)
+  assert.match(init5, /Constraints from the user/)
+  assert.match(init5, /不许删除任何文件/)
+  assert.match(init5, /R1: open notepad => RESULT-R1 Opened notepad/)
+  assert.match(init5, /Failed \/ inconclusive actions/)
+  assert.match(init5, /Current state: window "豆包" app=Doubao\.exe; latest observation obs_\d+_/)
+  assert.match(init5, /Pending: continue toward the Goal/)
+  assert.match(init5, /Older rounds compressed here: R1/)
+  const tools5 = m5.filter((m) => m.role === 'tool')
+  assert.equal(tools5.length, 3, 'only the last 3 rounds stay verbatim')
+  assert.equal(m5.filter((m) => m.role === 'assistant').length, 3)
+  const toolText5 = tools5.map((t) => t.content[0].text).join('\n')
+  assert.match(toolText5, /Clicked \(400,200\)/)
+  assert.match(toolText5, /RESULT-R4/)
+  assert.doesNotMatch(toolText5, /RESULT-R1/, 'round 1 tool result was dropped from verbatim history')
+  assert.equal(tools5.reduce((n, t) => n + t.content.filter((b) => b.type === 'image').length, 0), 3, 'working window keeps one screenshot per recent round')
+
+  // Round 6 (call 6): round 2 is now older too -> failures are folded in.
+  const init6 = h.calls[5].messages[1].content[0].text
+  assert.match(init6, /- R2: click \(400,200\) => NoVisibleChange/i)
+  assert.match(init6, /Older rounds compressed here: R1, R2/)
+
+  // Task end: memory is cleared (and current observation binding reset).
+  assert.equal(h.runner.memory, null)
+  assert.equal(h.runner.currentObsId, null)
+
+  // A new task starts with fresh memory: no summary/constraints from run 1.
+  h.calls.length = 0
+  h.state.toolRounds = 1
+  h.state.results = [{ result: 'RESULT-NEW', notes: [], marks: [] }]
+  const out2 = await h.runner.run('第二个任务', { maxRounds: 3 })
+  assert.equal(out2.reason, 'done')
+  const freshInit = h.calls[0].messages[1].content[0].text
+  assert.match(freshInit, /Goal: 第二个任务/)
+  assert.doesNotMatch(freshInit, /LIVE MEMORY SUMMARY/)
+  assert.doesNotMatch(freshInit, /不许删除任何文件/)
+  assert.equal(h.runner.memory, null)
+})
+
+test('layered memory updates periodically even before the working window overflows', async () => {
+  const h = memoryHarness({ toolRounds: 3, working: 8, summaryEvery: 2, maxChars: 100000 })
+  await h.runner.run('周期性摘要测试：必须保留 Q3 结果。', { maxRounds: 5 })
+  // Round 3 starts after 2 completed rounds -> periodic summary exists while all
+  // recent rounds are still kept verbatim (working window is 8).
+  const m3 = h.calls[2].messages
+  const init3 = m3[1].content[0].text
+  assert.match(init3, /\[LIVE MEMORY SUMMARY — deterministic template, no extra model call; updated at round 3\]/)
+  assert.match(init3, /必须保留 Q3 结果/)
+  assert.match(init3, /R1: open notepad => RESULT-R1/)
+  assert.match(init3, /R2: click \(400,200\)/)
+  assert.equal(m3.filter((m) => m.role === 'tool').length, 2, 'recent rounds stay verbatim under a large window')
+  assert.equal(h.calls.length, 4, '3 tool rounds + final text, no extra model call for the summary')
+})
+
+test('layered memory folds older rounds early when the context budget is exceeded', async () => {
+  const h = memoryHarness({ toolRounds: 3, working: 8, summaryEvery: 99, maxChars: 4000 })
+  await h.runner.run('上下文预算触发摘要：不要重复点击。', { maxRounds: 6 })
+  const m3 = h.calls[2].messages
+  const tools3 = m3.filter((m) => m.role === 'tool')
+  assert.equal(tools3.length, 1, 'context threshold trims the working window below its configured size')
+  const toolText = tools3[0].content[0].text
+  assert.match(toolText, /Clicked \(400,200\)/, 'latest round remains verbatim')
+  assert.doesNotMatch(toolText, /RESULT-R1/, 'oldest round was trimmed')
+  const init3 = m3[1].content[0].text
+  assert.match(init3, /\[LIVE MEMORY SUMMARY — deterministic template/)
+  assert.match(init3, /不要重复点击/)
+  assert.match(init3, /R1: open notepad => RESULT-R1/)
+})
+
+test('extractGoalConstraints pulls user constraints without inventing any', () => {
+  const c = extractGoalConstraints('帮我在豆包回复 Q3 报告；不许删除任何文件。必须保留原始内容！顺便看看天气。')
+  assert.ok(c.some((x) => /不许删除任何文件/.test(x)))
+  assert.ok(c.some((x) => /必须保留原始内容/.test(x)))
+  assert.equal(c.some((x) => /顺便看看天气/.test(x)), false)
+  assert.deepEqual(extractGoalConstraints('打开豆包，输入你好并发送。'), [])
+})
+
+test('layered memory never loses earlier milestones when a periodic summary is rebuilt after the window slides', async () => {
+  const h = memoryHarness({ toolRounds: 7, working: 4, summaryEvery: 2, maxChars: 100000 })
+  h.state.results = Array.from({ length: 7 }, (_, i) => ({ result: `RESULT-R${i + 1}`, notes: [], marks: [] }))
+  const out = await h.runner.run('滑动窗口摘要测试', { maxRounds: 9 })
+  assert.equal(out.reason, 'done')
+  // Round 8: working window is R4..R7, older rounds are R1..R3. R3 was
+  // summarized before the periodic rebuild and must still be present.
+  const m8 = h.calls[7].messages
+  const init = m8[1].content[0].text
+  assert.match(init, /Older rounds compressed here: R1, R2, R3/)
+  assert.match(init, /- R1: .*RESULT-R1/)
+  assert.match(init, /- R3: .*RESULT-R3/)
+  const tools = m8.filter((m) => m.role === 'tool')
+  assert.equal(tools.length, 4, 'working window keeps R4..R7 verbatim')
+  assert.doesNotMatch(tools.map((t) => t.content[0].text).join('\n'), /RESULT-R3/)
+})
+
+test('layered memory summary truncation keeps constraints and the current-state/pending tail', async () => {
+  const h = memoryHarness({ toolRounds: 12, working: 2, summaryEvery: 3, maxChars: 100000 })
+  const constraints = Array.from({ length: 10 }, (_, i) => `约束${i}：必须保留原始文件${i}${'且不要改动其中任何历史内容'.repeat(5)}`)
+  const goal = `整理所有文件。${constraints.join('；')}。`
+  h.state.results = Array.from({ length: 12 }, (_, i) => ({ result: `RESULT-R${i + 1} ${'详细结果说明'.repeat(20)}`, notes: [], marks: [] }))
+  const out = await h.runner.run(goal, { maxRounds: 15 })
+  assert.equal(out.reason, 'done')
+  const init = h.calls.at(-1).messages[1].content[0].text
+  const marker = init.indexOf('[LIVE MEMORY SUMMARY')
+  assert.ok(marker >= 0)
+  const summary = init.slice(marker)
+  assert.ok(summary.length <= 2800, `summary must stay within budget, got ${summary.length} chars`)
+  assert.match(summary, /Constraints from the user/)
+  assert.match(summary, /必须保留原始文件0/)
+  assert.match(summary, /- R10:/, 'newest older milestone is kept when oldest bullets are dropped')
+  assert.match(summary, /Current state: /)
+  assert.match(summary, /Pending: continue toward the Goal/)
+})
+
+test('record:true saves a workflow draft from the successful action trace', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-live-rec-'))
+  let round = 0
+  const llm = {
+    stream() {
+      round += 1
+      return (async function* () {
+        if (round > 1) {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: '已完成' }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: '已完成' } }
+          yield { type: 'finish', reason: { kind: 'completed' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"click","token":"e1_1","effect":"none"}]}' }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'c1', name: 'desktop', arguments: '{"steps":[{"action":"click","token":"e1_1","effect":"none"}]}' } }
+        yield { type: 'finish', reason: { kind: 'completed' } }
+      })()
+    },
+  }
+  const item = { id: 1, token: 'e1_1', name: '发送', role: 'button', automationId: 'btnSend', x: 800, y: 900, w: 50, h: 30, source: 'uia' }
+  const obs = { id: 'obs_1', window: '100', title: '豆包', app: { title: '豆包' }, items: [item] }
+  const engine = {
+    guard: { observation: obs },
+    exclusive: (fn) => fn(),
+    async runSteps(steps) {
+      return {
+        result: 'Invoked "发送"',
+        notes: [],
+        marks: [],
+        trace: [{ action: 'click', step: { action: 'click', token: 'e1_1', x: 820, y: 910, effect: 'none' }, item, result: 'Invoked "发送"', mutated: true }],
+      }
+    },
+  }
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver: fakeDriver(), dataDir: dir })
+  const out = await runner.run('发送消息', { signal: new AbortController().signal, record: true })
+  assert.equal(out.reason, 'done')
+  assert.ok(out.workflowDraft)
+  assert.match(out.workflowDraft.name, /^draft-/)
+  assert.equal(out.workflowDraft.draft, true)
+  assert.equal(out.workflowDraft.steps, 1)
+  assert.ok(out.notes.some((n) => /Recorded workflow draft/.test(n)))
+  const saved = JSON.parse(readFileSync(join(dir, 'workflows.json'), 'utf8'))[out.workflowDraft.name]
+  assert.equal(saved.steps.length, 1)
+  assert.deepEqual(saved.steps[0].selector, { name: '发送', role: 'button', automationId: 'btnSend' })
+  assert.deepEqual(saved.steps[0].coords, { x: 820, y: 910 })
+  assert.deepEqual(saved.steps[0].expect, { stable: true })
 })

@@ -7,6 +7,8 @@
 # Payload:
 #   dataDir, stateFile, stopFile, closeFile, resolutionFile, parentPid, escStops
 #   selftest: { hud: "hud.png", panel: "panel.png" }   (render only, no window)
+#   hookTest: { stopFile, resolutionFile, resultFile, readyFile, closeFile, allowInjected, escStops, durationMs }
+#              installs only the keyboard hook and writes observed hook state (for automated tests)
 #
 # Files are small JSON documents shared with takeover.js:
 #   stateFile      plugin -> helper  { active, phase, round, thought, action, startedAt, elapsedMs, message }
@@ -59,6 +61,7 @@ public static class TK {
   public static string StopFile = "";
   public static string ResolutionFile = "";
   public static bool EscEnabled = true;
+  public static bool AllowInjected = false;
 
   public static void Init() { try { SetProcessDPIAware(); } catch {} }
 
@@ -109,7 +112,7 @@ public static class TK {
         if (msg == 0x100 || msg == 0x104) { // WM_KEYDOWN / WM_SYSKEYDOWN
           KBDLLHOOKSTRUCT k = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
           bool injected = (k.flags & 0x10) != 0 || (k.flags & 0x02) != 0;
-          if (!injected) {
+          if (!injected || AllowInjected) {
             long now = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds;
             bool ctrl = (GetAsyncKeyState(0x11) & 0x8000) != 0;
             bool alt = (GetAsyncKeyState(0x12) & 0x8000) != 0;
@@ -133,10 +136,11 @@ public static class TK {
     return CallNextHookEx(hook, nCode, wParam, lParam);
   }
 
-  public static bool InstallHook(string stopFile, string resolutionFile, bool escEnabled) {
+  public static bool InstallHook(string stopFile, string resolutionFile, bool escEnabled, bool allowInjected) {
     StopFile = stopFile;
     ResolutionFile = resolutionFile;
     EscEnabled = escEnabled;
+    AllowInjected = allowInjected;
     try {
       proc = new HookProc(HookCallback);
       IntPtr mod = GetModuleHandle(null);
@@ -160,10 +164,88 @@ $stateFile = [string]$data.stateFile
 $stopFile = [string]$data.stopFile
 $closeFile = [string]$data.closeFile
 $resolutionFile = [string]$data.resolutionFile
+$pidFile = [string]$data.pidFile
+$readyFile = [string]$data.readyFile
+if ($stateFile) {
+  if (-not $pidFile) { $pidFile = Join-Path ([System.IO.Path]::GetDirectoryName($stateFile)) 'hud.pid' }
+  if (-not $readyFile) { $readyFile = Join-Path ([System.IO.Path]::GetDirectoryName($stateFile)) 'hud.ready' }
+}
 $parentPid = 0
 if ($data.parentPid) { $parentPid = [int]$data.parentPid }
 $escStops = $true
 if ($null -ne $data.escStops) { $escStops = [bool]$data.escStops }
+
+# Automated hook self-test: install only the low-level keyboard hook, pump
+# messages, and report which hotkey flags were raised. Production helpers keep
+# AllowInjected=false, so synthetic input can never trigger stop/takeover.
+if ($data.hookTest) {
+  $htStop = [string]$data.stopFile
+  $htResolution = [string]$data.resolutionFile
+  $htResult = [string]$data.resultFile
+  $htReady = [string]$data.readyFile
+  $htClose = [string]$data.closeFile
+  $htAllow = $false
+  if ($null -ne $data.allowInjected) { $htAllow = [bool]$data.allowInjected }
+  $htEsc = $true
+  if ($null -ne $data.escStops) { $htEsc = [bool]$data.escStops }
+  $htMaxMs = 8000
+  if ($data.durationMs) { $htMaxMs = [Math]::Max(800, [int]$data.durationMs) }
+  $htHook = $false
+  try { $htHook = [bool][TK]::InstallHook($htStop, $htResolution, $htEsc, $htAllow) } catch {}
+  $htForm = New-Object System.Windows.Forms.Form
+  $htForm.ShowInTaskbar = $false
+  $htForm.FormBorderStyle = 'None'
+  $htForm.StartPosition = 'Manual'
+  $htForm.Location = New-Object System.Drawing.Point(-30000, -30000)
+  $htForm.Size = New-Object System.Drawing.Size(1, 1)
+  $htForm.Opacity = 0.01
+  $htStart = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $htTimer = New-Object System.Windows.Forms.Timer
+  $htTimer.Interval = 100
+  $htTimer.Add_Tick({
+    $elapsed = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $htStart
+    $closed = $false
+    try { if ($htClose -and (Test-Path -LiteralPath $htClose)) { $closed = $true } } catch {}
+    if ($closed -or $elapsed -ge $htMaxMs) {
+      $htTimer.Stop()
+      try { [TK]::UninstallHook() } catch {}
+      try {
+        $resObj = [ordered]@{
+          pid = $PID
+          hook = $htHook
+          allowInjected = $htAllow
+          closed = $closed
+          elapsedMs = $elapsed
+          stopRequested = [bool][TK]::StopRequested
+          takeover = [bool][TK]::TakeoverRequested
+          resumeRequested = [bool][TK]::ResumeRequested
+          source = [string][TK]::StopSource
+          reason = [string][TK]::StopReason
+        }
+        [System.IO.File]::WriteAllText($htResult, ($resObj | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+      } catch {}
+      try { $htForm.Close() } catch {}
+    }
+  })
+  $htForm.Add_Shown({
+    # Signal readiness only once the WinForms message pump is running: a
+    # low-level keyboard hook is dispatched through the installing thread's
+    # queue, so writing ready earlier lets a test inject keys before the hook
+    # can observe the modifier state.
+    $htTimer.Start()
+    try {
+      $readyObj = [ordered]@{
+        pid = $PID
+        hook = $htHook
+        allowInjected = $htAllow
+        at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+      }
+      [System.IO.File]::WriteAllText($htReady, ($readyObj | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+    } catch {}
+  })
+  [System.Windows.Forms.Application]::Run($htForm)
+  exit 0
+}
 
 $accent = [System.Drawing.Color]::FromArgb(23, 99, 230)
 $bgDark = [System.Drawing.Color]::FromArgb(22, 25, 33)
@@ -397,8 +479,7 @@ if ($data.selftest) {
   exit 0
 }
 
-# Replace any previous helper of ours (stale pid file in dataDir).
-$pidFile = Join-Path ([System.IO.Path]::GetDirectoryName($stateFile)) 'hud.pid'
+# Replace any previous helper of ours recorded in this scope's pid file.
 if (Test-Path -LiteralPath $pidFile) {
   try {
     $old = [int](Get-Content -LiteralPath $pidFile -Raw -ErrorAction SilentlyContinue)
@@ -737,9 +818,8 @@ $timer.Add_Tick({
 $hud.Add_Shown({
   try { [TK]::ExcludeFromCapture($hud.Handle) } catch {}
   $hookOk = $false
-  try { $hookOk = [bool][TK]::InstallHook($stopFile, $resolutionFile, $escStops) } catch {}
+  try { $hookOk = [bool][TK]::InstallHook($stopFile, $resolutionFile, $escStops, $false) } catch {}
   try {
-    $readyFile = Join-Path ([System.IO.Path]::GetDirectoryName($stateFile)) 'hud.ready'
     $okText = 'false'
     if ($hookOk) { $okText = 'true' }
     $readyJson = '{"pid":' + $PID + ',"hook":' + $okText + ',"at":' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + '}'

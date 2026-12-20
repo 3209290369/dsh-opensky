@@ -162,8 +162,21 @@ export async function resolveApiKey(ctx, ref, { env = process.env } = {}) {
 /** Build an OpenAI chat-completions message list from the live runner's DSH-style messages. */
 export function toOpenAIMessages(messages, imageData) {
   const out = []
+  // Screenshots from tool results are re-attached as one user message AFTER
+  // all tool messages of the same assistant turn. Inserting a user message
+  // between two `tool` messages would violate the OpenAI tool-call protocol
+  // when the model emits several desktop calls in one round.
+  let pendingToolImages = []
+  const flushToolImages = () => {
+    if (!pendingToolImages.length) return
+    const parts = [{ type: 'text', text: pendingToolImages.length > 1 ? 'Screenshots taken right after those actions:' : 'Screenshot taken right after those actions:' }]
+    for (const data of pendingToolImages) parts.push({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${data}` } })
+    pendingToolImages = []
+    out.push({ role: 'user', content: parts })
+  }
   for (const m of messages ?? []) {
     const blocks = Array.isArray(m.content) ? m.content : []
+    if (m.role !== 'tool') flushToolImages()
     if (m.role === 'system') {
       out.push({ role: 'system', content: blocks.filter((b) => b.type === 'text').map((b) => b.text ?? '').join('\n') })
     } else if (m.role === 'user') {
@@ -191,19 +204,15 @@ export function toOpenAIMessages(messages, imageData) {
       const text = blocks.filter((b) => b.type === 'text').map((b) => b.text ?? '').join('\n')
       out.push({ role: 'tool', tool_call_id: m.toolCallId, content: text })
       // OpenAI-compatible gateways do not take images inside a tool message:
-      // attach the fresh screenshot as the following user message instead.
+      // collect the fresh screenshots and attach them once after the tool group.
       const images = blocks.filter((b) => b.type === 'image' && b.attachment)
-      const parts = []
       for (const b of images) {
         const data = imageData?.get?.(b.attachment)
-        if (data) {
-          if (!parts.length) parts.push({ type: 'text', text: 'Screenshot taken right after those actions:' })
-          parts.push({ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${data}` } })
-        }
+        if (data) pendingToolImages.push(data)
       }
-      if (parts.length) out.push({ role: 'user', content: parts })
     }
   }
+  flushToolImages()
   return out
 }
 
@@ -404,8 +413,22 @@ export class ResponsesClient {
       const data = imageData?.get?.(b.attachment)
       return data ? `data:image/jpeg;base64,${data}` : null
     }
+    // Keep all function_call_output items of one assistant turn before any
+    // user screenshot message (same protocol ordering rule as chat completions).
+    let pendingToolImages = []
+    const flushToolImages = () => {
+      if (!pendingToolImages.length) return
+      const content = [{
+        type: 'input_text',
+        text: pendingToolImages.length > 1 ? 'Screenshots taken right after those actions:' : 'Screenshot taken right after those actions:',
+      }]
+      for (const imageUrl of pendingToolImages) content.push({ type: 'input_image', image_url: imageUrl })
+      pendingToolImages = []
+      input.push({ role: 'user', content })
+    }
     for (const m of messages ?? []) {
       const blocks = Array.isArray(m.content) ? m.content : []
+      if (m.role !== 'tool') flushToolImages()
       if (m.role === 'system') {
         const t = blocks.filter((b) => b.type === 'text').map((b) => b.text ?? '').join('\n')
         instructions += (instructions ? '\n' : '') + t
@@ -425,16 +448,13 @@ export class ResponsesClient {
       } else if (m.role === 'tool') {
         const text = blocks.filter((b) => b.type === 'text').map((b) => b.text ?? '').join('\n')
         input.push({ type: 'function_call_output', call_id: m.toolCallId, output: text })
-        const content = []
         for (const b of blocks.filter((b) => b.type === 'image')) {
           const u = dataUrl(b)
-          if (!u) continue
-          if (!content.length) content.push({ type: 'input_text', text: 'Screenshot taken right after those actions:' })
-          content.push({ type: 'input_image', image_url: u })
+          if (u) pendingToolImages.push(u)
         }
-        if (content.length) input.push({ role: 'user', content })
       }
     }
+    flushToolImages()
     const body = { model: this.model, stream: true, store: false, instructions, input }
     if (Array.isArray(tools) && tools.length) {
       body.tools = tools.map((t) => ({ type: 'function', name: t.name, description: t.description, parameters: t.parameters }))
@@ -648,10 +668,12 @@ export async function* hedgedStream({ options, primary, alternate = null, hedgeM
         let firstAlive = true
         let secondAlive = true
         let winner = null
+        let lastError = null
         while (!winner) {
           const race = await Promise.race([firstPending, secondPending])
           const isFirst = race.entry === first
           if (race.value == null) {
+            if (race.error) lastError = race.error
             if (race.error && !isFirst && second.kind === 'alternate') {
               // The hedge route itself failed before emitting anything (bad key,
               // unsupported model, quota…): let the caller stop using it.
@@ -659,7 +681,9 @@ export async function* hedgedStream({ options, primary, alternate = null, hedgeM
             }
             if (isFirst) { firstAlive = false; firstPending = NEVER } else { secondAlive = false; secondPending = NEVER }
             if (!firstAlive && !secondAlive) {
-              if (race.error) throw race.error
+              // If both legs died without yielding, surface the error instead of
+              // returning silently as if the model had produced an empty reply.
+              if (lastError) throw lastError
               return
             }
             continue

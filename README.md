@@ -6,7 +6,7 @@
 
 > 许可证：MIT（见 `LICENSE`）。本项目含 Opensky 0.9.2（MIT，Copyright (c) 2026 Saad Kamal and Opensky contributors）的衍生部分，完整声明见 `THIRD-PARTY-NOTICES.md`。
 
-> 最新发行版：**v0.1.2** — https://github.com/3209290369/dsh-opensky/releases
+> 最新发行版：**v0.1.3** — https://github.com/3209290369/dsh-opensky/releases
 
 ## 通用安装（给其他人使用）
 
@@ -17,7 +17,7 @@
 - 一个在 DSH 里可用、支持图片输入的模型（例如通过北辰中转站在 DSH 里配置 provider；见下文「模型与中转站」）
 
 **安装步骤**
-1. 从 [GitHub Releases](https://github.com/3209290369/dsh-opensky/releases) 下载 `dsh-opensky-0.1.2.zip`（或 `tar.gz`）并解压，或 `git clone https://github.com/3209290369/dsh-opensky.git`；目录可放在任意位置（不要放进 DSH 安装目录）。
+1. 从 [GitHub Releases](https://github.com/3209290369/dsh-opensky/releases) 下载 `dsh-opensky-0.1.3.zip`（或 `tar.gz`）并解压，或 `git clone https://github.com/3209290369/dsh-opensky.git`；目录可放在任意位置（不要放进 DSH 安装目录）。
 2. 在该目录执行 `node setup.js`：自动在 `~/.dsh/profiles/` 下找到带 `dsh.profile` 的 profile（优先 `desktop`），复制到 `<profile>/vendor/dsh-opensky`、建立 `node_modules/dsh-opensky` junction，并把 `dsh-opensky` 加入该 profile `package.json` 的 `dsh.profile.bundles`。非默认 profile 用 `DSH_PROFILE_DIR=<profile 目录>` 指定。`node setup.js disable` 停用（保留 vendor 文件）。
 3. 重启 DSH（或重载 profile）。
 4. 在 DSH 里配置一个能看图的模型，然后直接说“操作电脑，打开记事本写一句话” / “用 dsh-opensky 看看屏幕上是什么”，外层模型会第一步直接调用 `opensky_live`。
@@ -43,12 +43,20 @@ node setup.js disable    # 从 profile 中停用（保留 vendor 文件）
 | `opensky_command` | 本地命令，不截图、不调模型：`open <应用/文件夹>`、`scroll up/down [a little more\|more\|again\|N]`、`press <快捷键>`、`type <文字>`、`label <文字>`、`record <秒>`、`show numbers`（同时在屏幕画 20 秒编号徽标）、`click N`、`run/save/delete/list workflow(s)`；中文 `打开Chrome`、`按下左键`；70+ 语言滚动短语。未命中返回 `matched:false`。 |
 | `opensky_live` | **操作电脑的唯一入口（实时模式）**：参数 `goal`（必填）、`maxSeconds`（5–120，默认 45）、`maxRounds`（默认 20）。用一个连续实时会话自动循环：看图 → 流式生成 → 首个完整 `desktop` 调用一出现就**立即执行（不等整轮回复结束）**→ 执行完立刻抓新屏幕附回工具结果 → 自动请求下一轮，直到模型给出文字答复 / 到达上限 / 用户接管 / 点停止。最终答复与最后一帧屏幕一起返回。工具内部自带完整桌面动作集：`open/move/click/double_click/right_click/drag/scroll/press(repeat/hold)/type/setValue/label/box/line/copy_region/zoom/record/wait/waitFor/ocr`（1–8 步、0–1000 网格、`effect` 必填、审批面板与像素验证）。**只要用户说“操作电脑/操控桌面/在电脑上做某事/看看屏幕上是什么”或提到 opensky / Opensky / dsh-opensky，就直接调用它**（见下方 systemPrompt 触发规则）。 |
 
+**v0.1.3 新增：多屏与窗口裁剪、稳定观察、接管自测与稳定性修复**
+- **多屏与窗口级捕获**：`desktop` 支持 `monitor`（屏幕索引/主屏/全部）与 `window`（HWND/标题）目标，窗口裁剪时坐标网格按实际捕获区域映射；窗口关闭、隐藏、失焦或标题变化会以 `WINDOW_TARGET_STALE` 中止旧坐标动作。
+- **稳定观察与性能**：空前台控件快照会清空旧 `fullItems`，不再把上一屏编号发给模型；截图/控件树未变化时复用上一帧附件并刷新 Observation；`zoom`、`zoomTo`、`get_state` 保持只读且不重置当前观察。
+- **输入与 RPC 稳健性**：`WindowsDriver` 写入失败、RPC 超时或取消时立即清理 pending、杀死并标记重建 helper；接管后抑制 borrow 抢回前台；工作流录制遇到敏感字段焦点会跳过输入，超过 120 步标记截断，录制中的 `wait` 可被取消。
+- **接管/助手自测**：`test/hook.test.mjs` 通过真实 `WH_KEYBOARD_LL` + `keybd_event` 注入验证生产模式忽略注入、`Esc` 写停止文件与 `Ctrl+Alt+Shift+F12` 急停/恢复；`hookTest` 在消息泵启动后才报告就绪，消除初始化竞态；接管 IPC 按 `runId` 隔离且 resolution 一次消费。
+- **回归测试**：新增 `test/window-monitor.test.mjs`、`test/perf-pipeline.test.mjs`、`test/review-fixes.test.mjs`、`test/fixes-regression.test.mjs`，并补齐 `npm run test:review` / `test:regression` 等分项脚本。
+
 **v0.1.2 新增：截图内嵌编号（Set-of-Mark）、条件等待 `waitFor` 与低干扰执行模式**
 - 每轮实时截图会在前台窗口最多 30 个可操作控件上画蓝色编号徽标（`#1`…`#30`），同时在文字中给出 `#N name (x,y) [role]` 列表；模型可直接调用 `{"action":"click","id":N,"effect":"none"}`（`double_click`/`right_click` 也支持 `id`），插件通过该观察对应的精确控件中心执行，支持 `InvokePattern` 时仍优先直接触发。编号与当前截图/观察绑定，UI 变化或控件树刷新后旧编号会失败关闭并要求看新截图。设 `DSH_OPENSKY_SOM=0` 可关闭编号徽标。
 - **每轮观察一次性绑定（ObsId + element token）**：每次实时截图/观察生成唯一 `Observation ID`（`obs_序号_时间戳`），绑定前台窗口 HWND/PID/窗口类、标题、窗口矩形、DPI、屏幕与缩放尺寸、截图字节数和时间戳。控件列表同时给出元素 token（如 `{e3_2}`），模型可优先调用 `{"action":"click","token":"e3_2","effect":"none"}`，并在 desktop 调用顶层传 `"observation_id":"obs_..."`（省略时自动绑定当前最新观察）。插件在每批开始及每步执行前复核：窗口/标题/大小/DPI 变化、观察过期（默认 8000 ms，可用 `DSH_OPENSKY_OBS_TTL_MS` 调 500–60000 ms）、或本批前面的动作已经改变 UI 后又用旧坐标做第二次指针动作，都会失败关闭为 `StaleObservation`，不执行旧坐标，并立刻返回新截图和新的 `observation_id`/token 让模型下一轮重试。旧的 id/token 在生成新观察后立即失效。
+- **分层记忆（工作记忆 + 情节摘要，不增加模型调用）**：实时回路只把最近 N 轮（默认 4，范围 2–8，可用 `DSH_OPENSKY_MEMORY_WINDOW` 或 `live.memoryWindow` 调整）的截图、动作和结果原样保留在上下文里；更早的轮次由确定性模板压缩成 `[LIVE MEMORY SUMMARY ...]`，包含目标、用户约束（如“不许删除/必须保留”）、已完成里程碑、失败/无效动作（避免盲目重复）、当前窗口与最新 Observation ID、待办提醒，附加在初始目标消息后。摘要每完成 2–20 轮（默认 6，推荐 5–8，`DSH_OPENSKY_MEMORY_EVERY`/`live.summaryEvery`）或上下文超过字符预算（默认 24000，`DSH_OPENSKY_MEMORY_MAX_CHARS`/`live.memoryMaxChars`）时自动更新，预算超限时会进一步收窄工作窗口。每次任务结束/取消/出错后清空记忆并重置当前观察绑定；设 `DSH_OPENSKY_MEMORY=0` 可关闭。
 - 新增只读动作 `waitFor`：`{"action":"waitFor","expect":{"text":"发送","role":"button"},"timeoutMs":3000,"effect":"none"}` 会在控件出现时立即返回；`"state":"disappear"` 等待控件消失；`expect.title` 等待标题包含指定文字；`expect.change:true` 等待屏幕/指定区域发生可见变化；`expect.stable:true` 等待画面连续两帧一致；`expect.ocr:true` 在 UIA 稀疏时启用节流 OCR 回退。轮询默认约 180 ms，命中即返回，超时会跳过本批剩余步骤并把最后状态返回给模型。它解决“固定 wait 秒数要么慢要么不够”的问题。
 - **批次失败检测与反思闭环**：实时模式默认在每批动作前后各取一次轻量状态（`beforeObsId` / `afterObsId`，对比前台窗口、焦点、UIA 摘要和目标区域像素），返回结构化结果 `Changed` / `NoVisibleChange` / `WindowChanged` / `BlockedByDialog`。同一动作在 30 s 内连续 2 次无可见变化时返回 `SwitchStrategy`，要求模型看新截图换策略（`ocr`、精确控件名、不同按键等），不再盲目重试；全局连续 3 次无可见进展时返回 `PauseForHuman` 并立即暂停本次运行，提示人工接管。若某一步触发了新窗口/对话框/页面切换，会立刻截断本批剩余动作，禁止按旧截图坐标继续盲连击。该检测只在 live 默认 `stepVerify:false` 时按批次运行（不逐帧校验、不额外 OCR），`stepVerify:true` 时沿用每步 3-strike 判定，本地快路径 `opensky_command` 不受影响。模型每轮都会在工具结果和系统提示里看到反思结果与应对规则，`live.log` 的 `round-actions` 也会记录精简反思摘要。
-- **局部放大 `zoom`（只读）**：当小字、密集表格或图标按钮看不清、连续点偏时，模型可调用 `{"action":"zoom","x":<中心X>,"y":<中心Y>,"w":420,"h":320,"effect":"none"}`（也可传 `x,y` 为区域左上角 + `w,h`；省略 `w,h` 时 `x,y` 作为中心取默认 420×320 区域）。宿主从当前屏幕裁出该区域并在内存里放大（最长边 1024、小区域最高 4 倍、高质量双三次、JPEG），作为额外图片附在本轮工具结果里（排在最新整屏截图之前），不落盘、不移动鼠标、不改界面；坐标仍按整屏 0–1000 网格换算。实测 500×300 区域放大到 1024×614 约 100 ms / 30 KB。
+- **局部放大 `zoom` / `zoomTo` 与紧凑状态 `get_state`（只读）**：当小字、密集表格或图标按钮看不清、连续点偏时，模型可调用 `{"action":"zoom","x":<中心X>,"y":<中心Y>,"w":420,"h":320,"effect":"none"}`（也可传 `x,y` 为区域左上角 + `w,h`；省略 `w,h` 时 `x,y` 作为中心取默认 420×320 区域），或直接放大某个控件：`{"action":"zoomTo","text":"控件名","effect":"none"}` / `{"action":"zoomTo","id":N,"effect":"none"}`（按当前观察解析控件，自动外扩一圈并按控件中心居中裁剪）。宿主直接从当前屏幕裁出目标矩形并在内存里放大（最长边 1024、小区域最高 4 倍、高质量双三次、JPEG），不落盘、不移动鼠标、不改界面；坐标仍按整屏 0–1000 网格换算。实测 500×300 区域放大到 1024×614 约 100 ms / 30 KB。`{"action":"get_state","effect":"none"}` 只返回精简摘要——`Window:`（标题、真实进程名 exe、窗口类、pid、hwnd、rect、DPI）、`Focus:`（当前 UIA 焦点控件，密码/敏感字段自动脱敏并提示禁止输入），以及最多 24 个 `Actionable controls`（名称、角色、invokable/settable/focused 标记与 0–1000 坐标），不返回整棵 UIA 树；它只读当前状态、不替换已绑定的截图与 id/token。**仅由 `zoom` / `zoomTo` / `get_state` 组成的调用完全不重抓整屏、不做稳定等待、不刷新 `observation_id`**，工具结果只附放大的裁剪图并注明 `Observation ID unchanged`，下一轮继续沿用当前截图；只有放大失败或混入改动动作时才重新截图。
 - **低干扰 / 借用执行模式（默认 `borrow`）**：见下方「低干扰执行模式」；同时新增后台 `ValuePattern` 动作 `{"action":"setValue","id":N,"text":"..."}`，可用编号直接填入「可setValue」输入框而不移动鼠标、不切换焦点；密码/敏感字段硬拒绝自动 `type` 与 `setValue`。
 
 `label/box/line` 除了进入返回值 `marks`，还会立刻在屏幕上绘制**点击穿透的透明覆盖层**（`scripts/overlay.ps1`，WinForms 透明置顶窗口，不抢焦点）：蓝色 `#1763e6` + 白色描边胶囊 label、外扩 10px 圆角 box、从 (x,y) 到 (x+w,y+h) 的斜线 line，7 秒自动消失（新覆盖层会替换旧实例）；`show numbers` 的编号徽标显示 20 秒。尺寸随屏幕宽度相对 1920 自动放大（4K/2880 屏可读）。
@@ -143,8 +151,17 @@ node setup.js disable    # 从 profile 中停用（保留 vendor 文件）
 - **内存前后帧验证（`mark` / `diffmark` RPC）**：动作前把屏幕抓进助手进程内存（`MarkScreen`，实测 ~107 ms），动作后 `DiffMarkRegion` 再抓一次并在内存里与 mark 逐像素比较（~134 ms）——不再每步写 0.5 MB PNG 到磁盘（旧的 `captureFrame` ~196 ms + `compare` ~72 ms + 读盘）。`guard.before` 实测 138 ms（旧 ~330 ms），`guard.after` 命中画面变化即返回（~180 ms，旧固定 420 ms 等待 + 271 ms 截屏比较 = ~700 ms）。
 - **自适应 settle**：`guard.after` 不再死等 420 ms，而是动作后 45 ms 起用 `diffmark` 轮询（间隔 75 ms，考虑单次 diff 耗时），一检测到可见变化立即返回；无变化时最多到 `settle` 窗口（默认 320 ms）为止。`No visible change` 按 2 次 `SwitchStrategy` / 3 次 `PauseForHuman` 的反思规则处理，不再一遇到无变化就盲目重试。
 - **快照编码加速**：`snap` 缩放从 HighQualityBicubic 改为 Bilinear，实测从 ~234 ms 降到 ~149 ms（1024px JPEG，约 80 KB）。
+- **实时截图管线（v0.1.2）**：预览默认 900px；前台窗口明显小于屏幕时只截窗口区域（DWM 实际边框），坐标网格自动映射到该窗口；win-host 用后台线程截屏与 UIA 扫描并行（单次 RPC）；窗口/标题/UIA 树/粗粒度画面指纹都没变时复用上一张截图（实测静态小窗口首拍 ~414 ms、复用回合 60 ms；窗口裁剪后 JPEG 21 KB，整屏 55 KB）；同一控件跨回合保留原编号，新控件用最小空闲编号。
 - **助手预热**：插件加载 0.8 s 后在后台启动常驻 PowerShell 助手（可用 `DSH_OPENSKY_PREWARM=0` 关闭），首次操作不再付 ~1.1 s 的冷启动。
 - 其余：仍只有 `label/box/line` 标注（覆盖层进程 ~1 s 启动）与敏感动作审批面板（~1.2 s 启动）会临时起新 PowerShell 进程，这两处本轮未常驻化。
+
+## 多显示器与按窗口绑定
+
+- **虚拟桌面与每台显示器**：`scripts/win-host.ps1` 的 `info` 返回 `primary`、`virtualScreen`（整个虚拟桌面的绝对边界，可为负坐标）和 `monitors[]`（每台显示器的 `index`、`name`、`primary`、`bounds`、`workArea`）。进程启动即启用 Per-Monitor V2 DPI 感知（回退 Per-Monitor → System），混合缩放时坐标与 UIA 矩形都是物理像素。
+- **截图选择显示器**：`snap` / `capture` / `mark` / `ocr` / `zoom` 都接受绝对桌面矩形；`snap` 另有 `monitor` 参数：`auto`（默认，跟随前台窗口所在显示器）/ `foreground` / `primary` / `all`（整个虚拟桌面）/ 1-based 序号（如 `"2"` 或 `"display2"`）。未知值回退 `primary`。返回的 `monitor {index,name,primary,mode,left,top,width,height}`、`capture {x,y,w,h,mode}`、`monitors`、`virtualScreen` 可用来确认当前看到的是哪块屏。
+- **单一坐标系统**：界面动作内部一律使用**桌面绝对物理像素**；模型侧 0–1000 网格始终映射到“当前截图的捕获区域”（单台显示器、整个虚拟桌面或自动裁剪的前台窗口），不混用窗口本地坐标。截图复用时会校验显示器序号，切换显示器会强制重新截图。
+- **实时模式切换**：`desktop` 调用顶层可传 `"monitor":"all"` / `"monitor":"2"` / `"monitor":"primary"` / `"monitor":"auto"`，下一次截图与随后坐标网格就切到对应捕获区域；每轮工具结果会写明当前截图来自哪台显示器及其边界。
+- **按窗口绑定（防点错窗口）**：物理/键盘动作步骤（`click/double_click/right_click/drag/move/scroll/press/type/setValue/copy_region`）可带 `"window":{"hwnd":"12345"}`、`{"pid":28100}`、`{"title":"豆包"}`（可组合；校验器也兼容纯数字 hwnd 或标题字符串）。动作前通过 `window` 查询验证目标仍存在、可见且是前台窗口；若已关闭/隐藏报 `WindowTargetLost`，若已失去前台报 `WindowTargetChanged`，整批以 `stale` 中止并返回新截图，不会把旧坐标落到别的窗口上。`guard.before` 之后、真正注入前还会再次校验前台 hwnd。`open` 步骤禁止带 `window`（它本身启动新窗口）。
 
 ## 低干扰执行模式（`mode`，默认 `borrow`）
 
@@ -197,6 +214,8 @@ node setup.js disable    # 从 profile 中停用（保留 vendor 文件）
 | `hud.messageWaitMs` / `DSH_OPENSKY_HUD_WAIT_MS` | `6000` | 接管后等待用户在面板“发送消息/结束接管”的最长毫秒数（0–30000；`0` 不等待，立即返回） |
 
 限制：低级键盘钩子只覆盖普通桌面，UAC/安全桌面/锁屏下不工作；`Ctrl+Alt+Del` 始终由系统处理。WinForms 浮层仅显示在主屏右上角。
+
+**钩子自动化验证**：`node --test test/hook.test.mjs`（或 `npm run test:hook`）会启动真实的 `takeover.ps1` `hookTest` 进程安装 `WH_KEYBOARD_LL`，通过 Win32 `keybd_event` 注入按键，覆盖三条路径：① 生产模式（默认 `AllowInjected=false`）忽略注入的 `Esc` 与 `Ctrl+Alt+Shift+F12`；② `Esc` 写入独立停止文件（`source:"esc"`、`takeover:true`）；③ `Ctrl+Alt+Shift+F12` 触发紧急停止，再按一次置位 `ResumeRequested`。测试进程仅在 `hookTest` 时临时允许注入事件，生产 helper 始终忽略注入输入。非 Windows 平台自动跳过。由于低级键盘钩子是全局的，测试文件会在整个运行期间持有跨进程锁（系统临时目录下的 `dsh-opensky-realkey-hook.lock`），避免多个测试/多个代理同时运行时互相收到对方注入的 `Esc`/`F12`；需要与 takeover 测试一起跑时可使用 `npm run test:keyboard`（`--test-concurrency=1`）。
 
 自测渲染（`node --test test/takeover.test.mjs` 每次都会重新生成并校验）：
 
@@ -274,9 +293,37 @@ node setup.js disable    # 从 profile 中停用（保留 vendor 文件）
 - 匹配字段：`exe`、`exePath`、窗口类 `process`、窗口标题 `title`、`desktopName`；支持精确名、通配符 `*` / `?`（如 `powershell*`），也支持友好名/别名（如 `豆包`）。
 - `allowedApps`：非空时，前台应用必须匹配其中一项，否则返回 `AppPolicyBlocked`；`open` 目标也必须匹配（已知别名会展开，例如 `open 豆包` 会按 `Doubao.exe` 校验）。
 - `denyApps`：始终拒绝列出的应用及对应的 `open` 目标。
-- `appPolicies`：`readonly` 只允许只读观察动作（`wait`、`waitFor`、`ocr`、`label`、`box`、`line`），其他动作返回 `AppPolicyBlocked`（错误码 `APP_READONLY`）；`ask` 对改动动作强制弹出审批面板（即使 `review:"never"`）；`auto` 默认放行。多个规则同时匹配时按配置顺序先匹配先生效。
+- `appPolicies`：`readonly` 只允许只读观察动作（`wait`、`waitFor`、`ocr`、`label`、`box`、`line`、`zoom`、`zoomTo`、`get_state`），其他动作返回 `AppPolicyBlocked`（错误码 `APP_READONLY`）；`ask` 对改动动作强制弹出审批面板（即使 `review:"never"`）；`auto` 默认放行。多个规则同时匹配时按配置顺序先匹配先生效。
 
 修改配置后重启 DSH 生效。
+
+## 工作流录制与回放（Record & Replay）
+
+实时模式可以把一次成功操作沉淀成可复用、可校验的工作流。
+
+**录制**：调用 `opensky_live` 时传 `record: true`（可同时传 `workflowName`，如 `send-daily-report`；不传则自动生成 `draft-<目标>` 草稿名）。每轮成功后，插件根据动作 trace 与动作前后的界面观察记录：
+
+- 可执行动作：`open / click / double_click / right_click / drag / scroll / press / type / setValue`；自动跳过 `label / box / line / zoom / ocr / wait / waitFor / record / move`、纯等待和**密码/敏感字段**动作。
+- 目标控件选择器：`name`、`role`、`automationId`（来自 UIA；浏览器 CDP 通道记录 `source:'cdp'` 与 `browserName`/`browserRole`），并保留录制时的窗口标题、窗口句柄 `windowId`（均取每步执行前的前台窗口，因此同一批里跨窗口如“点打开→在文件对话框中输入”也能记录正确的窗口）与坐标 `coords` 作为最终视觉回退。
+- 每步预期结果 `expect`：窗口标题变化 → `{title}`（仅记在该批第一步）；出现新控件或输入后的文本 → `{text, role, ocr:true}`；否则 `{stable:true}` 表示界面稳定校验。
+- 停止后草稿写入 `~/.dsh/plugin-data/dsh-opensky/workflows.json`，标记 `draft:true`，不覆盖已有工作流（重名自动加数字后缀），并在工具结果的 `workflowDraft` 与 `notes` 中返回草稿名、步骤数和可设置的变量。录制跨多个实时轮次进行，不受单批 8 步限制，最多保存 120 步；超出时保留前 120 步并自动截断，草稿标记 `truncated:true`，不会因录制过长而保存失败。
+
+**命名与变量编辑**（通过 `opensky_command`）：
+
+- `list workflows`：列出工作流，草稿显示为 `name (draft)`。
+- `name workflow <草稿名> <新名>`（别名 `rename workflow`）：给草稿命名并转为正式工作流。
+- `set workflow <名称> input <步骤号> <变量名>`：把某个 `type` / `setValue` 步骤的文本设为变量 `{{变量名}}`，变量名需为小写字母/数字/下划线。绑定变量的步骤及其它步骤中依赖原输入文本的 `expect.text` / `expect.title`（如消息气泡文字、含搜索词的窗口标题）会自动降级为界面稳定校验 `{stable:true}`，避免替换变量值后误报偏差。
+- `unset workflow <名称> input <步骤号>`：取消该步骤的变量。
+
+**回放**：`run workflow <名称> [with 变量1=值1, 变量2=值2]`（或 `run workflow <名称> with 值1, 值2`）：
+
+- 每步前对选择器执行 `waitFor`（默认 2500ms）定位控件；`open` 后清空窗口预期。新窗口标题与录制该步时的窗口标题一致时自动切换窗口预期，否则报 `The active window changed.`。首个会改变界面的步骤（点击、拖拽、滚动、`type`/`press`/`setValue`）执行前也会校验前台窗口：句柄 `windowId` 与录制时一致即视为同一窗口（即使标题里的文档名/标签名变了），句柄不同或旧录制没有 `windowId` 时才比对窗口标题，不一致报 `The active window changed.`，避免在别的窗口里按录制坐标盲点或盲打。
+- 点击类优先用 UIA `InvokePattern` 或控件中心坐标；UIA 未命中时先用 OCR 定位（记 `OcrFallback`），再回退录制坐标（记 `VisualCoordinateFallback`，直接按坐标点击，不按名称重新解析）。没有选择器的纯坐标点击直接按坐标执行，不计为偏差。
+- `setValue` 优先后台 UIA 赋值，不支持时降级为点击 + 输入（记 `SetValueFallbackClickType`）。
+- 每步后按 `expect` 执行 `waitFor` 校验；`expect` 带 `role` 且 `ocr:true` 时，OCR 命中（`role: ocr-text`）同样视为满足，不再因控件类型不同而等到超时；超时后尝试 OCR 查找文本（记 `ExpectOcrFallback`）或退回视觉判断界面是否稳定（记 `ExpectMissedVisualFallback`），不中断流程。
+- 富工作流已自带前/后 `waitFor` 校验，执行时关闭引擎的每步像素前后帧比对（`verify:false`），每步约省 0.25–0.5 s；安全策略与审批仍由引擎执行。
+- 所有降级与偏差写入 `~/.dsh/plugin-data/dsh-opensky/workflow-deviations.log`，返回结果汇总为 `Workflow complete with N fallback(s): ...`；无偏差时为 `Workflow complete`。
+- 旧版字符串数组格式的工作流继续兼容。
 
 ## 审批（仿 Opensky 确认面板）
 
@@ -329,6 +376,10 @@ node setup.js disable    # 从 profile 中停用（保留 vendor 文件）
 | `<dataDir>/config.json` 的 `live.hedge` | — | 对冲用的备用视觉路由 `{provider, model}`（须在 profile 里声明 image 输入、支持直连） |
 | `DSH_OPENSKY_UIA_HINTS` / `live.uiaHints` | `1` / `true` | 是否在每次工具结果后附前台窗口命名控件清单（`0`/`false` 关闭） |
 | `DSH_OPENSKY_SOM` / `live.som` | `1` / `true` | 是否在每轮实时截图上绘制蓝色编号徽标（Set-of-Mark）并返回带编号的控件列表与 `click id` 映射（`0`/`false` 关闭，退回纯 UIA 文字清单） |
+| `DSH_OPENSKY_CROP` / `live.snapCrop` | `auto` | 截图裁剪：`auto` 前台窗口占屏幕 6%–78% 时只截该窗口，否则整屏；`window` 始终截窗口；`full`/`0` 始终整屏。窗口裁剪后点击坐标由插件自动映射回屏幕物理像素 |
+| `desktop` 顶层 `monitor` | `auto` | 下一次截图捕获哪台显示器：`auto` 跟随前台窗口所在显示器、`primary`、`all`（整个虚拟桌面）、`1`..`N` 或 `displayN`。切换显示器会强制刷新截图；0–1000 网格始终对应当前截图区域 |
+| 步骤 `window` | — | 可选目标窗口绑定 `{hwnd?, pid?, title?}`：动作前要求窗口仍存在、可见且在前台，否则以 `WindowTargetLost` / `WindowTargetChanged` 中止批次（`open` 不允许） |
+| `live.snapMaxEdge` / `live.snapQuality` | `900` / `68` | 实时预览长边与 JPEG 质量；需要看清小字时模型调用只读 `zoom` 拉取局部高清图（默认长边 1024 / 质量 88） |
 | `DSH_OPENSKY_KEEP_IMAGES` | 全部保留 | 只保留最近 N（1–10）张截图，其余替换为文本占位（默认不裁剪以保留前缀缓存） |
 | `DSH_OPENSKY_STEP_VERIFY` / `live.stepVerify` | `0` / `false` | live 模式每步是否做内存前后帧校验（默认关闭以省时；`1`/`true` 恢复） |
 | `DSH_OPENSKY_INVOKE` | `1` | `0` 关闭 UIA InvokePattern 直接触发，全部点击都走鼠标 |
@@ -342,12 +393,16 @@ node setup.js disable    # 从 profile 中停用（保留 vendor 文件）
 ## 验证
 
 ```powershell
-node --test test/unit.test.js   # 70 个用例：解析/校验/风险分类/审批/像素验证/工作流/编号/覆盖层/拖动/重复按键/录屏/裁剪/接管暂停/wait.seconds/waitFor/局部放大 zoom 区域校验与取图/编号点击与旧编号失效/live 零校验快路径/InvokePattern 直接触发与回退（含同名子文本优先取可 Invoke 按钮、坐标点击 hitInvokable）/UIA 控件树跨轮复用/OCR 文本定位回退/scroll 指定坐标/批量状态反思（Changed、NoVisibleChange 2 次换策略、3 次暂停、变化重置、WindowChanged、BlockedByDialog）/盲目连点拦截/borrow 借还（含激活失败拒绝注入、UIA 后台不借用）/setValue 后台赋值与敏感字段拒绝/密码框拒绝 type/安全策略（配置归一化、UAC/安全桌面与 DSH 自身窗口硬拒绝、allowedApps/denyApps/readonly/ask/auto、密码框识别与脱敏、安全导航键）
-node --test test/live.test.mjs  # 24 个用例（假 llm/engine/driver）：流未结束即执行首个完整调用、无效调用整批拒绝、轮数上限、用户接管暂停、外部取消、时限、流错误、消息形状、直连 fastStream、UIA 控件提示、编号 Set-of-Mark 快照与提示词/控件列表一致、旧编号错误可恢复、按名点击失败可恢复、live 默认开启批次反思并在每次运行重置、反思暂停时不再请求下一轮模型、zoom 放大图排在最新整屏截图之前、独立 HUD 外部停止信号、流式思考进度节流
-node --test test/takeover.test.mjs  # 5 个用例：HUD 进度映射、状态文件/独立停止/接管消息、等待超时与 resume、关闭开关、takeover.ps1 自测渲染 HUD 与面板 PNG
-node --test test/fast.test.mjs  # 12 个用例（含 resolveLiveRoute 自动跟随/回退、hedgedStream 对冲/主路快速直通/无备路重试/对冲失败上报）：provider 配置解析、消息转换、SSE 解析（reasoning/tool_calls/finish）、非 2xx 回退标记、ResponsesClient（消息映射 + 事件解析 + 选型）
-node --test test/browser-cdp.test.mjs  # 7 个用例：Chromium 前台标题匹配、页面快捷键走 CDP 而浏览器 chrome 键留系统通道、observe 绑定 Observation ID 与 CDP 点击、旧 ref 过期拒绝（StaleObservation）、密码框拒绝输入、browser_ref 校验、live 提示与 click-by-label 优先 DOM
-node --test test/takeover.test.mjs     # 5 个用例：HUD 状态推进（thinking/call-start/round）、独立 helper 写入暂停状态并返回接管消息、等待用户消息/继续接管超时、禁用时不启动 helper、takeover.ps1 浮层与接管面板 PNG 自测
+node --test test/unit.test.js   # 88 个用例：解析/校验/风险分类/审批/像素验证/工作流（含富工作流录制器选择器与预期推导、每步窗口标题记录、首步坐标/键盘动作前的窗口句柄/标题校验、截断边界、敏感步骤跳过、草稿保存/命名/变量、变量绑定后文本/标题预期降级、OCR 与坐标降级回放、纯坐标点击无偏差日志、跨窗口与超 8 步录制回放、经 Engine.runCommand 端到端回放）/编号/覆盖层/拖动/重复按键/录屏/裁剪/接管暂停/wait.seconds/waitFor（含 OCR 命中忽略 role 限制）/局部放大 zoom 区域校验与取图/编号点击与旧编号失效/live 零校验快路径/InvokePattern 直接触发与回退（含同名子文本优先取可 Invoke 按钮、坐标点击 hitInvokable）/UIA 控件树跨轮复用/OCR 文本定位回退/scroll 指定坐标/批量状态反思（Changed、NoVisibleChange 2 次换策略、3 次暂停、变化重置、WindowChanged、BlockedByDialog）/盲目连点拦截/borrow 借还（含激活失败拒绝注入、UIA 后台不借用）/setValue 后台赋值与敏感字段拒绝/密码框拒绝 type/安全策略（配置归一化、UAC/安全桌面与 DSH 自身窗口硬拒绝、allowedApps/denyApps/readonly/ask/auto、密码框识别与脱敏、安全导航键）
+node --test test/live.test.mjs  # 31 个用例（假 llm/engine/driver）：流未结束即执行首个完整调用、无效调用整批拒绝、轮数上限、用户接管暂停、外部取消、时限、流错误、消息形状、直连 fastStream、UIA 控件提示、编号 Set-of-Mark 快照与提示词/控件列表一致、旧编号错误可恢复、按名点击失败可恢复、live 默认开启批次反思并在每次运行重置、反思暂停时不再请求下一轮模型、zoom 放大图排在最新整屏截图之前、独立 HUD 外部停止信号、流式思考进度节流、录制开关生成工作流草稿
+node --test test/takeover.test.mjs  # 6 个用例：HUD 进度映射、状态文件/独立停止/接管消息、等待超时与 resume、关闭开关、不同运行 IPC 文件隔离、takeover.ps1 自测渲染 HUD 与面板 PNG
+node --test test/hook.test.mjs      # 3 个用例（真实键盘钩子）：生产模式忽略注入输入、Esc 写停止文件、Ctrl+Alt+Shift+F12 急停与二次按键 resume
+node --test test/fast.test.mjs  # 15 个用例（含 resolveLiveRoute 自动跟随/回退、hedgedStream 对冲/主路快速直通/无备路重试/对冲失败上报）：provider 配置解析、消息转换、SSE 解析（reasoning/tool_calls/finish）、非 2xx 回退标记、ResponsesClient（消息映射 + 事件解析 + 选型）
+node --test test/browser-cdp.test.mjs  # 11 个用例：Chromium 前台标题匹配、页面快捷键走 CDP 而浏览器 chrome 键留系统通道、observe 绑定 Observation ID 与 CDP 点击、旧 ref 过期拒绝（StaleObservation）、密码框/OTP/明文显示密码框拒绝输入、activeFocus 与 get_state 焦点联动、browser_ref 校验、live 提示与 click-by-label 优先 DOM
+node --test test/window-monitor.test.mjs  # 7 个用例：window 目标归一化/校验与 open 拒绝、只读动作禁止 window 绑定、非法/空 HWND 回归、verifyWindowTarget/assertWindowForeground 丢失/隐藏/失焦中止、负坐标副屏 surface 往返映射、live monitor 透传与退出清理、desktop schema 与提示词包含 monitor/window
+node --test test/perf-pipeline.test.mjs   # 2 个用例：未变化截图复用附件并刷新 Observation、窗口裁剪后的 0–1000 坐标映射
+node --test test/review-fixes.test.mjs    # 10 个用例：open URL 命令转义拒绝、zoom 校验与重复动作、zoomTo/get_state 只读策略、成功后标题变化容忍、旧 OCR 过期、工作流录制截断/文件锁、输入后坐标点击拦截、发送按钮转 Enter、大段文本分片不拆代理对
+node --test test/fixes-regression.test.mjs # 12 个用例：空控件快照清空 fullItems、快照失败回退刷新控件、helper 启动/spawn 失败/握手失败/异步 stdin 报错/停止/超时/取消重启、敏感字段录制跳过、工作流可中断 wait 与命名变量输入
 node test/live-bench.mjs        # 实测 helper 冷启动与 snap（1024px 内存 JPEG）延迟、JPEG 有效性
 node test/latency.mjs           # 速度对比基准：mark/diffMark vs 旧 PNG capture+compare、guard.before/after 耗时（只读，不注入输入）
 node test/live-wiring.mjs       # 以模拟 DSH ctx（llm.stream + attachments）加载真实插件跑一轮 opensky_live（只读快照，不注入输入）
@@ -355,6 +410,8 @@ node test/ui.mjs                # 覆盖层与审批面板：渲染 PNG 自测�
 node test/smoke.mjs             # 真实桌面只读冒烟：截图、JPEG、像素 diff、UIA、焦点、光标、activity、crop、1 秒 GIF 录制（不点击不输入）
 node test/integration.mjs       # 以最小 DSH ctx 加载插件：工具注册（仅 opensky_command + opensky_live，opensky_desktop 已移除）、systemPrompt 触发规则、show numbers、live 参数校验
 ```
+
+分项脚本：`npm test`、`npm run test:live`、`test:fast`、`test:browser`、`test:monitor`、`test:perf`、`test:review`、`test:regression`、`test:keyboard`（接管 + 键盘钩子串行）、`test:wiring`、`integration`、`smoke`。本次发布共 185 个自动化用例（unit 88、live 31、fast 15、browser-cdp 11、window-monitor 7、perf-pipeline 2、review-fixes 10、fixes-regression 12、takeover 6、hook 3），另加 `live-wiring`、`integration`、`smoke` 与 `live-bench`。
 
 本机实测（2880×1920，Windows PowerShell 5.1 助手）：
 - 助手首次启动约 3–6 s（Add-Type 编译 + UIA 加载），之后单次调用毫秒级；
@@ -365,7 +422,7 @@ node test/integration.mjs       # 以最小 DSH ctx 加载插件：工具注册�
 
 ## 局限
 
-- 仅 Windows 主屏；仅主屏录制与截图，多显示器未支持。
+- 仅 Windows；支持多显示器截图/坐标与按窗口绑定（`monitor` 参数与步骤 `window` 校验），但 `record` 录屏 GIF 仍只抓主屏；`show numbers` 等本地命令与实时截图默认仍聚焦前台窗口所在显示器。
 - 浏览器 CDP 通道是可选的增强路径，不是内置浏览器：不会自动以调试端口启动 Chrome/Edge（需按上文手动启动一次，Chrome 136+ 必须用独立 `--user-data-dir`）；只附着前台标题匹配的单个标签，不支持多标签切换/iframe 内部元素/Canvas/WebGL 页面（这些回退 UIA + 截图 + OCR）；跨域 iframe 内的元素不会被列出。CDP 依赖本机调试端口，若浏览器没开端口则完全按原路径工作。
 - 低干扰/隔离执行模式目前实现 `borrow`（短暂借用前台与光标并恢复，UIA 后台触发/赋值）与 `local`；`hidden-desktop`（独立隐藏桌面）与 `vm`（Windows Sandbox/Hyper-V/VirtualBox 等虚拟机隔离）尚未实现，设置后返回明确错误。`borrow` 在动作执行期间仍会短暂占用真实鼠标键盘（物理输入动作），不是完全后台；打开菜单/弹窗/新窗口的那一步不恢复用户前台。`open` 启动应用仍会把新窗口带到前台。
 - 录屏是动画 GIF（216 色 + 灰阶，4–10 fps），不是 Opensky 的 `.webm`（本机无 ffmpeg）。

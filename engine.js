@@ -57,15 +57,18 @@ export class Engine {
   }
 
   // Screen-pixel marks for the overlay, matching Opensky overlay.js coordinates.
+  // The 0-1000 grid maps to the current observation surface (captured monitor
+  // or foreground-window crop), falling back to driver bounds locally.
   markPx(step) {
-    const toPx = (v) => Math.round((v / 1000) * this.guard.bounds.width) + this.guard.bounds.x
-    const toPy = (v) => Math.round((v / 1000) * this.guard.bounds.height) + this.guard.bounds.y
+    const b = this.guard.view ? this.guard.view() : this.guard.bounds
+    const toPx = (v) => Math.round((v / 1000) * b.width) + b.x
+    const toPy = (v) => Math.round((v / 1000) * b.height) + b.y
     if (step.action === 'label') return { action: 'label', x: toPx(step.x ?? 500), y: toPy(step.y ?? 400), text: step.text }
     return {
       action: step.action,
       x: toPx(step.x ?? 0), y: toPy(step.y ?? 0),
-      w: Math.round(((step.w ?? 0) / 1000) * this.guard.bounds.width),
-      h: Math.round(((step.h ?? 0) / 1000) * this.guard.bounds.height),
+      w: Math.round(((step.w ?? 0) / 1000) * b.width),
+      h: Math.round(((step.h ?? 0) / 1000) * b.height),
       ...(step.text ? { text: step.text } : {}),
     }
   }
@@ -108,6 +111,73 @@ export class Engine {
     return this.guard.toPx(step.x ?? 0, step.y ?? 0)
   }
 
+  // Steps whose physical/keyboard effect depends on the foreground window.
+  // A step can pin its target with step.window = {hwnd?, pid?, title?}; before
+  // acting we verify that window still exists, is visible and is foreground.
+  static windowActions() {
+    return ['click', 'double_click', 'right_click', 'drag', 'move', 'scroll', 'press', 'type', 'setValue', 'copy_region']
+  }
+
+  windowTargetError(message) {
+    const err = Error(message)
+    err.code = 'WINDOW_TARGET_STALE'
+    return err
+  }
+
+  async verifyWindowTarget(step, { check = () => this.check(), requireForeground = true } = {}) {
+    const spec = step?.window
+    if (!spec || typeof spec !== 'object') return null
+    check()
+    const label = [
+      spec.hwnd ? `hwnd ${spec.hwnd}` : '',
+      spec.pid ? `pid ${spec.pid}` : '',
+      spec.title ? `title "${String(spec.title).slice(0, 60)}"` : '',
+    ].filter(Boolean).join(', ') || '(unspecified)'
+    let info = null
+    if (typeof this.driver?.window === 'function') {
+      try { info = await this.driver.window(spec) } catch (e) {
+        throw this.windowTargetError(`WindowTargetLost: target window ${label} could not be queried (${e?.message || e}). Nothing was executed; take a fresh screenshot and retry.`)
+      }
+    } else {
+      // Minimal/fake drivers: compare against the foreground window identity.
+      let fg = null
+      try { fg = await this.driver.foreground() } catch {}
+      if (!fg || fg.hwnd == null) info = { exists: false, reason: 'not-found' }
+      else {
+        const okH = !spec.hwnd || String(fg.hwnd) === String(spec.hwnd)
+        const okP = !spec.pid || Number(fg.pid) === Number(spec.pid)
+        const okT = !spec.title || String(fg.title || '').toLowerCase().includes(String(spec.title).toLowerCase())
+        info = okH && okP && okT
+          ? { ...fg, exists: true, visible: true, foreground: true }
+          : { ...fg, exists: false, reason: 'identity-mismatch' }
+      }
+    }
+    if (!info || info.exists === false) {
+      const reason = info?.reason ? ` (${info.reason})` : ''
+      throw this.windowTargetError(`WindowTargetLost: target window ${label} no longer exists${reason}. Nothing was executed; take a fresh screenshot and check the window.`)
+    }
+    if (info.visible === false || info.iconic === true) {
+      const why = info.iconic === true ? 'is minimized' : 'exists but is not visible (hidden)'
+      throw this.windowTargetError(`WindowTargetLost: target window ${label}${info.title ? ` ("${String(info.title).slice(0, 60)}")` : ''} ${why}. Nothing was executed; restore the window and take a fresh screenshot.`)
+    }
+    if (requireForeground && info.foreground === false) {
+      throw this.windowTargetError(`WindowTargetChanged: target window ${label}${info.title ? ` ("${String(info.title).slice(0, 60)}")` : ''} is visible but no longer the foreground window. Nothing was executed; another window took focus — use the fresh screenshot and target the current foreground window.`)
+    }
+    return info
+  }
+
+  async assertWindowForeground(info, { check = () => this.check() } = {}) {
+    if (!info?.hwnd) return info
+    check()
+    let fg = null
+    try { fg = await this.driver.foreground() } catch {}
+    if (!fg || String(fg.hwnd) !== String(info.hwnd)) {
+      const now = fg ? `now ${fg.hwnd ?? 'none'}${fg.title ? ` "${String(fg.title).slice(0, 50)}"` : ''}` : 'foreground unavailable'
+      throw this.windowTargetError(`WindowTargetChanged: target window hwnd ${info.hwnd}${info.title ? ` ("${String(info.title).slice(0, 60)}")` : ''} lost foreground right before the action (${now}). Nothing was executed.`)
+    }
+    return fg
+  }
+
   // A click on a send/submit/search style button right after typing in the
   // same batch is almost always just "send the message"; the keyboard does
   // the same thing faster and without pixel aiming, so perform Enter instead.
@@ -133,6 +203,15 @@ export class Engine {
     const wantedText = typeof exp.text === 'string' ? exp.text.trim() : ''
     const wantedRole = typeof exp.role === 'string' ? exp.role.trim().toLowerCase() : ''
     const wantedTitle = typeof exp.title === 'string' ? exp.title.trim() : ''
+    // OCR lines only carry role "ocr-text" (no control type), so a role-filtered
+    // expectation such as {text, role:"button", ocr:true} must still accept an
+    // OCR hit instead of timing out on the role mismatch.
+    const roleMatches = (it) => {
+      if (!wantedRole || !it) return true
+      const role = String(it.role || '').toLowerCase()
+      if (role === wantedRole) return true
+      return exp.ocr === true && (role === 'ocr-text' || it.source === 'ocr')
+    }
     const desc = []
     if (wantedText) desc.push(`${wantedRole ? wantedRole + ' ' : ''}"${wantedText}" ${state}`)
     if (wantedTitle) desc.push(`title contains "${wantedTitle}"`)
@@ -225,7 +304,7 @@ export class Engine {
               item = this.guard.findLabel(wantedText)
             }
           } catch {}
-          if (item && wantedRole && String(item.role || '').toLowerCase() !== wantedRole) item = null
+          if (!roleMatches(item)) item = null
           if (!item && exp.ocr === true && typeof this.guard.refreshOcr === 'function') {
             const nowMs = performance.now()
             if (nowMs - ocrAt >= 900) {
@@ -234,7 +313,7 @@ export class Engine {
                 await this.guard.refreshOcr({ force: true })
                 item = this.guard.findLabel(wantedText, probe || undefined)
               } catch {}
-              if (item && wantedRole && String(item.role || '').toLowerCase() !== wantedRole) item = null
+              if (!roleMatches(item)) item = null
             }
           }
           const present = !!item
@@ -267,7 +346,7 @@ export class Engine {
   }
 
   isMutating(step) {
-    return !!step && !['wait', 'waitFor', 'ocr', 'label', 'box', 'line', 'move', 'copy_region', 'record'].includes(step.action)
+    return !!step && !['wait', 'waitFor', 'ocr', 'zoom', 'zoomTo', 'get_state', 'label', 'box', 'line', 'move', 'copy_region', 'record'].includes(step.action)
   }
 
   // A coordinate/token pointer action that relies on the screenshot from the
@@ -297,12 +376,12 @@ export class Engine {
   async zoomRegion(step, check = () => this.check()) {
     check()
     if (typeof this.driver?.zoom !== 'function') return 'Zoom is not available in this host.'
-    const bounds = this.guard?.bounds || { x: 0, y: 0, width: 1, height: 1 }
     const a = this.guard.toPx(step.x ?? 0, step.y ?? 0)
     const b = this.guard.toPx((step.x ?? 0) + (step.w ?? 0), (step.y ?? 0) + (step.h ?? 0))
+    // zoom takes absolute desktop physical pixels (works on every monitor).
     const rect = {
-      x: Math.round(a.x - (bounds.x || 0)),
-      y: Math.round(a.y - (bounds.y || 0)),
+      x: Math.round(a.x),
+      y: Math.round(a.y),
       w: Math.max(1, Math.round(b.x - a.x)),
       h: Math.max(1, Math.round(b.y - a.y)),
     }
@@ -317,11 +396,45 @@ export class Engine {
         height: img.height || rect.h,
         rect,
         grid: { x: step.x, y: step.y, w: step.w, h: step.h },
+        ...(step.label ? { label: step.label } : {}),
       }
-      return `Zoomed region x=${step.x} y=${step.y} w=${step.w} h=${step.h} (enlarged ${img.width || rect.w}x${img.height || rect.h} image attached before the fresh full screenshot; coordinates stay on the full-screen 0–1000 grid).`
+      const what = step.label ? `Zoomed control "${String(step.label).slice(0, 60)}" region` : 'Zoomed region'
+      return `${what} x=${step.x} y=${step.y} w=${step.w} h=${step.h} (enlarged ${img.width || rect.w}x${img.height || rect.h} image attached; coordinates stay on the current screenshot's 0–1000 grid, not the zoom crop).`
     } catch (e) {
       return `Zoom failed: ${e?.message || e}`
     }
+  }
+
+  // Read-only zoomTo: resolve a control (by numbered id or name) in the bound
+  // observation and magnify a padded region around its exact centre.
+  async zoomToRegion(step, check = () => this.check(), obs = null) {
+    check()
+    let item = null
+    if (step.id != null) {
+      try {
+        item = this.guard.resolveId(step.id, obs || undefined)
+      } catch (e) {
+        return `Zoom failed: ${e?.message || e}`
+      }
+    } else {
+      const label = String(step.text || '').trim()
+      if (!label) return 'Zoom failed: zoomTo needs a control name (text) or id.'
+      item = this.guard.findLabel(label, obs || undefined)
+      if (!item && !obs) {
+        try {
+          const scan = await this.guard.scanItems()
+          item = this.guard.findLabel(label, scan)
+        } catch {}
+      }
+      if (!item) return `Zoom failed: no control matching "${label.slice(0, 60)}" in the current observation.`
+    }
+    const gw = Number.isFinite(item.w) && item.w > 0 ? item.w : 60
+    const gh = Number.isFinite(item.h) && item.h > 0 ? item.h : 30
+    const w = Math.round(Math.max(180, Math.min(800, gw + Math.max(90, gw * 0.9))))
+    const h = Math.round(Math.max(120, Math.min(600, gh + Math.max(70, gh * 1.2))))
+    const x = Math.round(Math.max(0, Math.min(1000 - w, (Number(item.x) || 0) - w / 2)))
+    const y = Math.round(Math.max(0, Math.min(1000 - h, (Number(item.y) || 0) - h / 2)))
+    return this.zoomRegion({ ...step, x, y, w, h, label: item.name || 'control' }, check)
   }
 
   async runSteps(steps, { skipReview = false, verify = true, reflect = false, check = () => this.check(), observationId = null, requireObservation = false } = {}) {
@@ -331,11 +444,13 @@ export class Engine {
     const notes = []
     const marks = []
     const overlayMarks = []
+    const trace = []
     const strict = requireObservation === true || observationId != null
     const useBatchReflect = reflect === true && !verify && !skipReview
     let roundObs = null
     let aborted = null
     let mutated = false
+    let interfaceChanged = false
     let batch = null
     let batchRan = false
     let batchStopped = null
@@ -394,6 +509,24 @@ export class Engine {
         }
         if (step.action === 'zoom') {
           lines.push(await this.zoomRegion(step, check))
+          continue
+        }
+        if (step.action === 'zoomTo') {
+          lines.push(await this.zoomToRegion(step, check, strict ? roundObs : null))
+          continue
+        }
+        if (step.action === 'get_state') {
+          let cdpFocus = null
+          if (this.browser && this.browser.enabled !== false && typeof this.browser.activeFocus === 'function') {
+            try {
+              // Use the live foreground window (not an older round's app) so a
+              // DOM focus value can never come from a different window than the
+              // Window line reported by stateInfo.
+              const fg = await this.driver.foreground()
+              if (fg && await this.browserAttached(fg)) cdpFocus = await this.browser.activeFocus()
+            } catch {}
+          }
+          lines.push((await this.guard.stateInfo({ cdpFocus })).text)
           continue
         }
         if (['label', 'box', 'line'].includes(step.action)) {
@@ -463,6 +596,7 @@ export class Engine {
               effect: current.effect || 'none',
               item,
               token: rawToken,
+              ...(current.window ? { window: current.window } : {}),
             }
           } catch (e) {
             if (strict && (e?.code === 'STALE_OBSERVATION' || /^StaleObservation/.test(e?.message || ''))) {
@@ -500,7 +634,7 @@ export class Engine {
         // Keyboard-first: typing then clicking Send/发送/搜索 in one batch becomes Enter.
         if (current.action === 'click' && justTyped && current.text && Engine.isSendLike(current.text)) {
           notes.push(`Used Enter instead of clicking "${String(current.text).slice(0, 40)}"`)
-          current = { action: 'press', text: 'enter', effect: current.effect || 'send' }
+          current = { action: 'press', text: 'enter', effect: current.effect || 'send', ...(current.window ? { window: current.window } : {}) }
         }
         // "click <label>" inside a workflow/numbered click carries an item.
         if (!current.item && current.text && current.action === 'click') {
@@ -568,7 +702,7 @@ export class Engine {
                 throw Error(`No control named "${String(current.text).slice(0, 60)}" in the active window. Use pixel x,y or an exact name from the Controls list.`)
               }
             }
-            current = { action: 'click', x: item.x, y: item.y, text: current.text, effect: current.effect || 'none', item, ...(rawToken ? { token: rawToken } : {}) }
+            current = { action: 'click', x: item.x, y: item.y, text: current.text, effect: current.effect || 'none', item, ...(rawToken ? { token: rawToken } : {}), ...(current.window ? { window: current.window } : {}) }
           }
         }
         if (current.action === 'click' && justTyped) {
@@ -576,20 +710,19 @@ export class Engine {
           if (!label && current.x != null && typeof this.guard.hit === 'function') {
             if (strict) {
               try {
-                const p = this.toPx(current)
-                label = this.guard.hit(p.x, p.y, roundObs)?.name || ''
+                // hit() takes the same 0–1000 grid coordinates as step.x/y.
+                label = this.guard.hit(current.x, current.y, roundObs)?.name || ''
               } catch {}
             } else if (typeof this.guard.map === 'function') {
               try {
                 await this.guard.map({ fresh: true })
-                const p = this.toPx(current)
-                label = this.guard.hit(p.x, p.y)?.name || ''
+                label = this.guard.hit(current.x, current.y)?.name || ''
               } catch {}
             }
           }
           if (Engine.isSendLike(label)) {
             notes.push(`Used Enter instead of clicking "${String(label).slice(0, 40)}"`)
-            current = { action: 'press', text: 'enter', effect: current.effect || 'send' }
+            current = { action: 'press', text: 'enter', effect: current.effect || 'send', ...(current.window ? { window: current.window } : {}) }
           }
         }
 
@@ -599,7 +732,7 @@ export class Engine {
         // already changed the UI in this same batch.
         if (strict && ['click', 'double_click', 'right_click', 'drag', 'scroll', 'type', 'press', 'setValue'].includes(current.action)) {
           try {
-            await this.guard.verifyObservation(roundObs, { id: roundObs.id, check })
+            await this.guard.verifyObservation(roundObs, { id: roundObs.id, check, allowTitleChange: mutated })
           } catch (e) {
             if (e?.code === 'STALE_OBSERVATION') {
               const remaining = steps.length - i
@@ -611,11 +744,29 @@ export class Engine {
           }
           const pointerAction = ['click', 'double_click', 'right_click', 'drag', 'scroll'].includes(current.action) &&
             !(current.action === 'scroll' && current.x == null && current.y == null)
-          if (mutated && pointerAction) {
+          if (interfaceChanged && pointerAction) {
             const remaining = steps.length - i
             notes.push(`StaleObservation: the interface already changed earlier in this batch, so old screenshot coordinates/tokens cannot be reused for another pointer action. Stopped before step ${i + 1}; ${remaining} action(s) were skipped. Use the fresh screenshot.`)
             aborted = 'stale'
             break
+          }
+        }
+
+        // Explicit window binding: the step names its target window (HWND/PID/
+        // title). Verify it still exists, is visible and is foreground before
+        // any approval/input; stale coordinates must never hit another window.
+        let windowTarget = null
+        if (current.window && Engine.windowActions().includes(current.action)) {
+          try {
+            windowTarget = await this.verifyWindowTarget(current, { check })
+          } catch (e) {
+            if (e?.code === 'WINDOW_TARGET_STALE') {
+              const remaining = steps.length - i
+              notes.push(`${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped.`)
+              aborted = 'stale'
+              break
+            }
+            throw e
           }
         }
 
@@ -643,17 +794,39 @@ export class Engine {
           before = await this.guard.before(current, { check, light: !verify })
         }
         check()
+        let resolvedTarget = windowTarget
+        if (windowTarget) {
+          try {
+            await this.assertWindowForeground(windowTarget, { check })
+          } catch (e) {
+            if (e?.code === 'WINDOW_TARGET_STALE') {
+              const remaining = steps.length - i
+              notes.push(`${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped.`)
+              aborted = 'stale'
+              break
+            }
+            throw e
+          }
+        }
+        const targetHwnd = resolvedTarget?.hwnd || current.item?.target?.window || roundObs?.window || this.guard.observation?.window || null
         const actedAt = performance.now()
         let result
         try {
           result = await this.perform(current, check, {
-            targetHwnd: current.item?.target?.window || this.guard.observation?.window || null,
+            targetHwnd,
+            explicitWindow: !!resolvedTarget,
             observationId: strict ? (roundObs?.id || null) : null,
           })
         } catch (e) {
-          // A DOM ref/element that disappeared during the step is a stale
-          // observation: stop the batch cleanly so the live loop returns a fresh
-          // screenshot + fresh Browser DOM list instead of crashing the session.
+          // A DOM ref/element or target window that disappeared during the step
+          // is a stale observation: stop the batch cleanly so the live loop
+          // returns a fresh screenshot instead of crashing the session.
+          if (e?.code === 'WINDOW_TARGET_STALE' || /^WindowTarget(?:Lost|Changed):/.test(String(e?.message || ''))) {
+            const remaining = steps.length - i
+            notes.push(`${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped.`)
+            aborted = 'stale'
+            break
+          }
           if (e?.code === 'STALE_OBSERVATION' || /^StaleObservation/.test(String(e?.message || ''))) {
             const remaining = steps.length - i
             notes.push(`${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped. Use the fresh screenshot and its new Observation ID / Browser DOM list.`)
@@ -666,6 +839,12 @@ export class Engine {
         const mutatingActions = ['click', 'double_click', 'right_click', 'drag', 'press', 'open', 'scroll', 'type', 'setValue']
         const mutatedThisStep = this.isMutating(current)
         if (mutatingActions.includes(current.action)) mutated = true
+        // Any mutating input action can change the layout: clicks/press can open
+        // menus or dialogs, and typing/setValue can trigger search suggestions,
+        // autocomplete popups or dynamic form changes. Follow-up pointer actions
+        // must therefore use a fresh screenshot. (A send-like click right after
+        // typing was already converted to Enter above and is not a pointer action.)
+        if (['click', 'double_click', 'right_click', 'drag', 'press', 'open', 'scroll', 'type', 'setValue'].includes(current.action)) interfaceChanged = true
         if (useBatchReflect && batch && mutatedThisStep) {
           batchRan = true
           executedMutating.push(current)
@@ -681,6 +860,27 @@ export class Engine {
           this.guard.ocr = null
         }
         if (result) lines.push(result)
+        // Recording support: keep a compact record of each executed step plus
+        // its resolved control (name/role/automationId) for the live recorder.
+        try {
+          let traceItem = current.item || before?.item || null
+          if (!traceItem && ['click', 'double_click', 'right_click'].includes(current.action) && current.text) {
+            traceItem = this.guard.findLabel(current.text) || null
+          }
+          const { item: _omitItem, ...plainStep } = current
+          const beforeTitle = String(before?.app?.title ?? this.guard.observation?.title ?? '').replace(/\s+/g, ' ').trim()
+          const beforeHwnd = before?.app?.hwnd ?? before?.app?.window ?? null
+          const beforeWindowId = beforeHwnd == null ? '' : String(beforeHwnd).trim()
+          trace.push({
+            action: current.action,
+            step: plainStep,
+            item: traceItem ? { ...traceItem } : null,
+            result: typeof result === 'string' ? result.slice(0, 300) : '',
+            mutated: mutatedThisStep,
+            ...(beforeTitle ? { windowTitle: beforeTitle.slice(0, 120) } : {}),
+            ...(beforeWindowId ? { windowId: beforeWindowId.slice(0, 32) } : {}),
+          })
+        } catch {}
         if (skipReview || !verify) {
           // Local commands / live fast path take no per-step verification
           // screenshot: the next round's fresh screenshot shows the outcome.
@@ -776,7 +976,9 @@ export class Engine {
       result: summary,
       notes,
       marks,
+      trace,
       ...(this.guard.lastZoom ? { zoom: this.guard.lastZoom } : {}),
+      ...(mutated ? { mutated: true } : {}),
       ...(aborted === 'stale' ? { stale: true } : {}),
       ...(reflection ? { reflection } : {}),
     }
@@ -874,6 +1076,21 @@ export class Engine {
           await driver.click({ ...p, button: 'left', count: 1 })
         })
         await this.guard.ownInput()
+        {
+          let tap = step.item || null
+          if (!tap && step.x != null && typeof this.guard.hit === 'function') {
+            try {
+              const obs = this.guard.observation
+              if (obs && this.guard.now() - obs.at < 15000) tap = this.guard.hit(step.x, step.y)
+            } catch {}
+          }
+          if (tap && (/^(?:edit|document|combobox|textbox)$/i.test(String(tap.role || '')) || tap.settable)) {
+            this.guard.noteLastInput({
+              kind: 'click', name: tap.name || step.text || 'input', role: tap.role || 'input',
+              x: step.x, y: step.y, window: tap.target?.window || target,
+            })
+          }
+        }
         return step.number != null ? 'Clicked ' + step.number : (step.text ? 'Clicked ' + step.text : 'Clicked')
       }
       case 'double_click': {
@@ -911,7 +1128,9 @@ export class Engine {
       }
       case 'scroll': {
         // Web pages: wheel the DOM page directly through CDP (no OS pointer).
-        if (this.browser && this.browser.enabled !== false) {
+        // An explicit grid point (x/y) asks to scroll under that element/sidebar,
+        // which CDP's viewport-center wheel cannot honour — use the native lane.
+        if (this.browser && this.browser.enabled !== false && step.x == null && step.y == null) {
           try {
             const att = await this.browserAttached()
             if (att) {
@@ -951,6 +1170,7 @@ export class Engine {
           const att = await this.browserAttached()
           if (!att) throw Error('StaleObservation: the foreground browser page is no longer attached over CDP.')
           await this.browser.typeRef(bref, step.text, { screenObsId: ctx.observationId || null })
+          this.guard.noteLastInput({ kind: 'type', name: step.browserName || 'browser field', role: 'browser', window: target })
           return `Typed ${step.text.length} characters into browser field`
         }
         if (this.browser && this.browser.enabled !== false) {
@@ -959,7 +1179,17 @@ export class Engine {
           if (att) {
             try {
               const typed = await this.browser.typeActive?.(step.text)
-              if (typed) return `Typed ${step.text.length} characters (browser page)`
+              if (typed) {
+                let bf = null
+                try { bf = await this.browser.activeFocus?.() } catch {}
+                this.guard.noteLastInput({
+                  kind: 'type',
+                  name: bf?.label || 'browser active input',
+                  role: bf?.role || bf?.tag || 'dom',
+                  window: target,
+                })
+                return `Typed ${step.text.length} characters (browser page)`
+              }
             } catch (e) {
               if (/^(?:Refused|StaleObservation|SensitiveFieldRefused)/.test(String(e?.message || ''))) throw e
             }
@@ -983,6 +1213,21 @@ export class Engine {
             await this.guard.stays()
           }
         })
+        {
+          let lx = step.x, ly = step.y
+          const fr = field?.rect
+          if (Array.isArray(fr) && fr.length >= 4 && fr[2] > 0 && fr[3] > 0) {
+            const c = this.guard.toStep(fr[0] + fr[2] / 2, fr[1] + fr[3] / 2)
+            if (!c.clamped) { lx = c.x; ly = c.y }
+          }
+          let liName = String(field?.name || step.item?.name || '').trim()
+          const fgTitle = String(this.guard.observation?.title || '').trim()
+          if (!liName || (String(field?.role || '') === 'document' && fgTitle && liName === fgTitle)) liName = 'focused input'
+          this.guard.noteLastInput({
+            kind: 'type', name: liName, role: field?.role || 'input',
+            x: lx, y: ly, window: this.guard.focusBefore?.hwnd || target,
+          })
+        }
         return 'Typed ' + text.length + ' characters'
       }
       case 'setValue': {
@@ -1009,6 +1254,10 @@ export class Engine {
         await this.guard.ownInput()
         if (ok === null) return `Set value of "${name}" requested (still processing — check the next screenshot)`
         if (!ok) throw Error(`Background setValue did not work for "${name}". Click it and use type instead.`)
+        this.guard.noteLastInput({
+          kind: 'setValue', name: item.name || 'control', role: item.role || 'edit',
+          x: item.x, y: item.y, window: item.target?.window || target,
+        })
         return `Set value of "${name}" (background ValuePattern)`
       }
       case 'copy_region': {
@@ -1089,7 +1338,7 @@ export class Engine {
       if (!items.length) return { matched: true, result: 'No named controls in the active window.' }
       // Opensky overlay: numbered badges at each control for 20 seconds.
       try {
-        const b = this.guard.bounds
+        const b = this.guard.view ? this.guard.view() : this.guard.bounds
         const points = items.map((it) => ({
           x: Math.round(b.x + (it.x / 1000) * b.width),
           y: Math.round(b.y + (it.y / 1000) * b.height),
@@ -1116,8 +1365,8 @@ export class Engine {
         guard: this.guard,
         signal: this.signal,
         check,
-        runStep: async (step) => {
-          const out = await this.runSteps([step], { check, skipReview: false })
+        runStep: async (step, opts = {}) => {
+          const out = await this.runSteps([step], { check, skipReview: false, ...opts })
           return out
         },
       })

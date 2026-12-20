@@ -21,18 +21,24 @@ function encode(obj) {
   return Buffer.from(JSON.stringify(obj), 'utf8').toString('base64')
 }
 
-export function takeoverPaths(dataDir) {
+// Each helper invocation gets its own IPC file scope (runId), so an old
+// helper's delayed finish timer can never write/delete the next run's files.
+export function takeoverPaths(dataDir, runId = '') {
   const dir = join(dataDir)
+  const base = runId ? `takeover-${runId}` : 'takeover'
+  const pidBase = runId ? `hud-${runId}` : 'hud'
   return {
     dir,
-    state: join(dir, 'takeover-state.json'),
-    stop: join(dir, 'takeover.stop'),
-    close: join(dir, 'takeover.close'),
-    resolution: join(dir, 'takeover-resolution.json'),
-    pid: join(dir, 'hud.pid'),
-    ready: join(dir, 'hud.ready'),
+    state: join(dir, `${base}-state.json`),
+    stop: join(dir, `${base}.stop`),
+    close: join(dir, `${base}.close`),
+    resolution: join(dir, `${base}-resolution.json`),
+    pid: join(dir, `${pidBase}.pid`),
+    ready: join(dir, `${pidBase}.ready`),
   }
 }
+
+const activeHelpers = new Map() // dataDir -> latest TakeoverHelper
 
 function readJson(file) {
   try {
@@ -138,7 +144,8 @@ export class TakeoverHelper {
     this.now = now
     this.pollMs = pollMs
     this.scriptPath = scriptPath
-    this.paths = dataDir ? takeoverPaths(dataDir) : null
+    this.runId = `${process.pid.toString(36)}-${this.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    this.paths = dataDir ? takeoverPaths(dataDir, this.runId) : null
     this.child = null
     this.started = false
     this.finished = false
@@ -183,9 +190,14 @@ export class TakeoverHelper {
     if (this.started) return true
     try {
       mkdirSync(this.paths.dir, { recursive: true })
-      // Remove leftovers from a crashed previous run. Do not kill an old helper
-      // here: takeover.ps1 itself replaces the pid recorded in hud.pid.
-      for (const f of [this.paths.state, this.paths.stop, this.paths.close, this.paths.resolution, this.paths.ready]) {
+      // One HUD/capture-hook at a time per dataDir: replace the previous run's
+      // helper (which may still be in its short final-state hold) immediately.
+      const prev = activeHelpers.get(this.paths.dir)
+      if (prev && prev !== this) {
+        try { prev.stop() } catch {}
+      }
+      // Remove leftovers from a crashed previous run of this same scope.
+      for (const f of [this.paths.state, this.paths.stop, this.paths.close, this.paths.resolution, this.paths.pid, this.paths.ready]) {
         try { rmSync(f, { force: true }) } catch {}
       }
       this.state = {
@@ -211,6 +223,8 @@ export class TakeoverHelper {
         stopFile: this.paths.stop,
         closeFile: this.paths.close,
         resolutionFile: this.paths.resolution,
+        pidFile: this.paths.pid,
+        readyFile: this.paths.ready,
         parentPid: process.pid,
         escStops: this.escStops,
       })
@@ -223,6 +237,7 @@ export class TakeoverHelper {
       child?.on?.('error', () => {})
       try { child?.unref?.() } catch {}
       this.started = true
+      activeHelpers.set(this.paths.dir, this)
       this.pollTimer = setInterval(() => {
         try { this.pollStop() } catch {}
       }, this.pollMs)
@@ -294,6 +309,10 @@ export class TakeoverHelper {
     if (!this.paths) return null
     const doc = readJson(this.paths.resolution)
     if (!doc || typeof doc !== 'object') return null
+    // Consume once: a resolution belongs to exactly one takeover wait. Without
+    // this, a second wait on the same helper would immediately re-read the old
+    // action even though the user already answered.
+    try { rmSync(this.paths.resolution, { force: true }) } catch {}
     return {
       action: String(doc.action || ''),
       text: String(doc.text || ''),
@@ -339,6 +358,7 @@ export class TakeoverHelper {
   stop() {
     if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null }
     if (this.finishTimer) { clearTimeout(this.finishTimer); this.finishTimer = null }
+    if (this.paths && activeHelpers.get(this.paths.dir) === this) activeHelpers.delete(this.paths.dir)
     if (!this.started) { this._cleanupFiles(); return }
     this.started = false
     try {

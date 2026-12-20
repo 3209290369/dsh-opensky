@@ -214,14 +214,14 @@ export function quickCommand(text) {
 
 export const actions = [
   'open', 'move', 'click', 'double_click', 'right_click', 'drag', 'scroll', 'press', 'type', 'setValue',
-  'label', 'box', 'line', 'copy_region', 'zoom', 'record', 'wait', 'waitFor', 'ocr',
+  'label', 'box', 'line', 'copy_region', 'zoom', 'zoomTo', 'get_state', 'record', 'wait', 'waitFor', 'ocr',
 ]
 export const maxSteps = 8
 const number = { type: 'number', minimum: 0, maximum: 1000 }
 export const tool = {
   type: 'function',
   name: 'desktop',
-  description: `Perform 1–${maxSteps} ordered actions per call, including waits. All positions and dimensions use 0 to 1000 on each axis. Inspect the new screen before the next batch. For small text/controls, action "zoom" returns an enlarged crop of a region alongside the fresh screenshot.`,
+  description: `Perform 1–${maxSteps} ordered actions per call, including waits. All positions and dimensions use 0 to 1000 on each axis. Inspect the new screen before the next batch. For small text/controls, read-only actions "zoom" (x,y,w,h region) and "zoomTo" (text = control name or id = numbered control; magnifies that control with padding) return an enlarged crop; "get_state" returns the foreground window, live focus (CDP/UIA with source and confidence) and a compact actionable-control summary. Read-only zoom/zoomTo/get_state never change the screen or the bound observation_id.`,
   parameters: {
     type: 'object',
     required: ['steps'],
@@ -240,9 +240,19 @@ export const tool = {
             y: { ...number, description: 'zoom: region top edge (0–1000). If w/h are omitted, x,y is the CENTER of a default 420x320 zoom box.' },
             w: { ...number, description: 'box/line/copy_region/zoom: region width on the 0–1000 grid (zoom requires > 0 unless using the x,y center shortcut)' },
             h: { ...number, description: 'box/line/copy_region/zoom: region height on the 0–1000 grid (zoom requires > 0 unless using the x,y center shortcut)' },
-            id: { type: 'integer', minimum: 1, maximum: 60, description: 'click/double_click/right_click: numbered control id from the latest screenshot or Numbered controls line; setValue: numbered id of an editable field (background ValuePattern fill)' },
+            id: { type: 'integer', minimum: 1, maximum: 60, description: 'click/double_click/right_click: numbered control id from the latest screenshot or Numbered controls line; setValue: numbered id of an editable field (background ValuePattern fill); zoomTo: numbered control id to magnify (read-only)' },
             token: { type: 'string', description: 'click: element token {eN_M} from the latest Named controls list; bound to one observation and rejected when stale.' },
             browser_ref: { type: 'string', description: 'Browser DOM element ref like b1_3 from the latest "Browser DOM (CDP)" line. Only when the foreground Chromium page has a CDP lane; click/double_click/right_click/type. Bound to the latest screenshot and rejected when stale.' },
+            window: {
+              type: 'object',
+              description: 'Optional target-window binding for this step: verify this window still exists, is visible and is the foreground window before acting (HWND + PID + title + rect). Give {"hwnd":"123"} or {"pid":123,"title":"豆包"}; a plain string/number is also accepted (numeric = hwnd, other = title substring). If the window closed, was hidden, or another window took foreground, the batch stops with WindowTargetLost / WindowTargetChanged and nothing is clicked.',
+              properties: {
+                hwnd: { type: 'string', description: 'Window handle (HWND) from the latest screenshot/tool result' },
+                pid: { type: 'integer', description: 'Process id of the target window' },
+                title: { type: 'string', description: 'Window title or substring (case-insensitive)' },
+              },
+              additionalProperties: false,
+            },
             expect: {
               type: 'object',
               description: 'waitFor: condition to wait for',
@@ -261,7 +271,7 @@ export const tool = {
             text: {
               type: 'string',
               description:
-                'Literal typing, label, shortcut or app name: ' + appNames.join(', '),
+                'Literal typing, label, shortcut or app name: ' + appNames.join(', ') + '; zoomTo: exact/partial control name to magnify (read-only)',
             },
             dy: { type: 'integer', description: 'Scroll amount. Positive down.' },
             seconds: { type: 'number', description: 'record: recording length 1–15 s. wait: how long to wait 0–15 s (default 0.4)' },
@@ -278,6 +288,61 @@ export const tool = {
       },
     },
   },
+}
+
+// Normalize a step's optional "window" target into {hwnd?, pid?, title?}.
+// Accepts {hwnd,pid,title}, a numeric hwnd (number/string) or a title string.
+export function normalizeWindowTarget(value, at = 'window') {
+  const fail = (msg) => { throw Error(`Invalid window at ${at}: ${msg}`) }
+  // Windows HWND must fit a signed 64-bit integer (the host parses it with Int64.Parse).
+  const MAX_HWND = 9223372036854775807n
+  const validHwnd = (raw) => {
+    const s = String(raw).trim()
+    if (!/^[1-9]\d*$/.test(s)) return null
+    try {
+      const n = BigInt(s)
+      if (n <= 0n || n > MAX_HWND) return null
+    } catch { return null }
+    return s
+  }
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value <= 0) fail('hwnd must be a positive integer')
+    const h = validHwnd(value)
+    if (!h) fail('hwnd is out of range')
+    return { hwnd: h }
+  }
+  if (typeof value === 'string') {
+    const t = value.trim()
+    if (!t) fail('expected a non-empty title, hwnd or {hwnd,pid,title} object')
+    if (/^\d+$/.test(t)) {
+      const h = validHwnd(t)
+      if (!h) fail('hwnd must be a positive 64-bit integer without leading zeros')
+      return { hwnd: h }
+    }
+    if (t.length > 200) fail('title is too long')
+    return { title: t }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) fail('expected {hwnd,pid,title}, a hwnd or a window title')
+  const out = {}
+  if (value.hwnd !== undefined && value.hwnd !== null && String(value.hwnd).trim() !== '') {
+    const h = validHwnd(value.hwnd)
+    if (!h) fail('hwnd must be a positive 64-bit integer without leading zeros')
+    out.hwnd = h
+  }
+  if (value.pid !== undefined && value.pid !== null) {
+    const pid = Number(value.pid)
+    if (!Number.isInteger(pid) || pid <= 0 || pid > 2147483647) fail('pid must be a positive integer')
+    out.pid = pid
+  }
+  if (value.title !== undefined && value.title !== null) {
+    if (typeof value.title !== 'string') fail('title must be a string')
+    const t = value.title.trim()
+    if (!t) fail('title must not be empty')
+    if (t.length > 200) fail('title is too long')
+    out.title = t
+  }
+  if (!out.hwnd && !out.pid && !out.title) fail('provide at least one of hwnd, pid or title')
+  return out
 }
 
 // Validation mirrors Opensky validate(): whole batch is checked before the first step runs.
@@ -298,7 +363,12 @@ export function validate(steps) {
     if (a === 'type' && s.text.length > 5000) throw Error(`Invalid text at ${at}: too long`)
     if (a === 'open') {
       const raw = s.text.trim()
-      if (/^https?:\/\//i.test(raw)) { s.text = raw }
+      if (/^https?:\/\//i.test(raw)) {
+        // The URL is opened through `cmd /c start "" "<url>"`; quotes or
+        // control characters could break out of the quoting.
+        if (/[\u0000-\u001f\u007f"]/.test(raw)) throw Error('Invalid URL: quotes and control characters are not allowed')
+        s.text = raw
+      }
       else if (/^(?:[a-zA-Z]:[\\/]|\\\\)/.test(raw)) { s.text = raw }
       else {
         const name = appName(raw)
@@ -318,8 +388,8 @@ export function validate(steps) {
     if (a === 'wait' && s.seconds !== undefined && (!Number.isFinite(s.seconds) || s.seconds < 0 || s.seconds > 15))
       throw Error('Wait 0–15 seconds')
     if (s.id !== undefined) {
-      if (!['click', 'double_click', 'right_click', 'setValue'].includes(a))
-        throw Error(`Invalid id at ${at}: "id" is only valid for click, double_click, right_click or setValue`)
+      if (!['click', 'double_click', 'right_click', 'setValue', 'zoomTo'].includes(a))
+        throw Error(`Invalid id at ${at}: "id" is only valid for click, double_click, right_click, setValue or zoomTo`)
       if (!Number.isInteger(s.id) || s.id < 1 || s.id > 60)
         throw Error(`Invalid control id at ${at}: expected an integer 1–60`)
     }
@@ -339,6 +409,14 @@ export function validate(steps) {
       if (s.id !== undefined || s.token !== undefined)
         throw Error(`Invalid browser_ref at ${at}: use either "browser_ref" or "id"/"token", not both`)
       s.browser_ref = s.browser_ref.trim()
+    }
+    if (s.window !== undefined) {
+      if (a === 'open') throw Error(`Invalid window at ${at}: "open" launches a new window, so it cannot target an existing one`)
+      const bindable = ['click', 'double_click', 'right_click', 'drag', 'move', 'scroll', 'press', 'type', 'setValue', 'copy_region']
+      if (!bindable.includes(a)) {
+        throw Error(`Invalid window at ${at}: "window" binding is only supported on input/read-region actions (${bindable.join(', ')}); "${a}" does not act on the bound window`)
+      }
+      s.window = normalizeWindowTarget(s.window, at)
     }
     if (a === 'waitFor') {
       const exp = s.expect
@@ -385,8 +463,17 @@ export function validate(steps) {
       if (![zw, zh].every((n) => Number.isFinite(n) && n > 0) || zx + zw > 1000 || zy + zh > 1000)
         throw Error(`Invalid zoom region at ${at}: x,y,w,h must fit inside the 0–1000 grid`)
       s.x = Math.round(zx); s.y = Math.round(zy); s.w = Math.round(zw); s.h = Math.round(zh)
-      continue
+      // Rounding .5 upwards can push the rounded region one grid unit past 1000.
+      if (s.x + s.w > 1000) s.w = 1000 - s.x
+      if (s.y + s.h > 1000) s.h = 1000 - s.y
+      if (s.w <= 0 || s.h <= 0) throw Error(`Invalid zoom region at ${at}: region is too small`)
     }
+    if (a === 'zoomTo') {
+      const hasLabel = typeof s.text === 'string' && s.text.trim().length > 0
+      const hasId = Number.isInteger(s.id) && s.id >= 1 && s.id <= 60
+      if (!hasLabel && !hasId) throw Error(`Invalid zoomTo at ${at}: provide "text" (control name) or "id" (numbered control)`)
+    }
+    if (a === 'get_state') { /* read-only: generic field validation still applies below */ }
     if (s.repeat !== undefined && (a !== 'press' || !Number.isInteger(s.repeat) || s.repeat < 1 || s.repeat > 20))
       throw Error('Invalid repeat')
     if (s.hold !== undefined && (a !== 'press' || !Number.isFinite(s.hold) || s.hold < 0 || s.hold > 2000))
@@ -402,6 +489,8 @@ export function validate(steps) {
     )
       throw Error('Invalid region')
   }
+  const zooms = steps.filter((s) => s.action === 'zoom' || s.action === 'zoomTo').length
+  if (zooms > 1) throw Error('Use at most one zoom/zoomTo action per batch')
   return steps
 }
 

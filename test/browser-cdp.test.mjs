@@ -11,7 +11,7 @@ const fgChrome = {
   rect: [0, 0, 1200, 900], dpi: 96,
 }
 
-function makeFakeCdp({ elements, text = '你好 世界', password = false } = {}) {
+function makeFakeCdp({ elements, text = '你好 世界', password = false, focus = null } = {}) {
   const methods = []
   let page = null
   const socket = {
@@ -40,6 +40,8 @@ function makeFakeCdp({ elements, text = '你好 世界', password = false } = {}
           value = { width: 1000, height: 800, dpr: 1 }
         } else if (expr.includes('window.screenX')) {
           value = { sx: 0, sy: 0, ow: 1200, oh: 900 }
+        } else if (expr.includes('focusedByClass')) {
+          value = focus
         } else if (expr.includes('document.body')) {
           value = text
         } else if (expr.includes('document.activeElement')) {
@@ -142,6 +144,102 @@ test('browser-cdp: typing into a password field is refused before any CDP input 
   const ref = page.elements[0].ref
   await assert.rejects(() => browser.typeRef(ref, 'secret', { screenObsId: 'obs_pw' }), /Refused: password field/)
   assert.equal(fake.methods.some((m) => m.method === 'Input.insertText'), false)
+})
+
+test('browser-cdp: text-type sensitive fields (OTP / shown password) are detected in observe, focus and active typing', async () => {
+  const attrs = { 'aria-label': '验证码', placeholder: '请输入验证码', name: 'otp', autocomplete: 'one-time-code', role: '' }
+  const el = {
+    tagName: 'INPUT', type: 'text', isConnected: true, isContentEditable: false, value: '123456',
+    getAttribute(n) { return Object.hasOwn(attrs, n) ? attrs[n] : null },
+    setAttribute(n, v) { attrs[n] = String(v) },
+    removeAttribute(n) { delete attrs[n] },
+    getBoundingClientRect() { return { left: 10, top: 10, right: 110, bottom: 40, width: 100, height: 30 } },
+    scrollIntoView() {}, focus() {}, select() {},
+  }
+  const doc = {
+    querySelector(sel) { return String(sel).includes('data-dsh-ref') ? el : null },
+    querySelectorAll(sel) { return String(sel) === '[data-dsh-ref]' ? [] : [el] },
+    getElementById() { return null }, activeElement: el, title: 'Test', body: { innerText: 'ok' },
+  }
+  const run = (expr) => new Function(
+    'document', 'getComputedStyle', 'innerWidth', 'innerHeight', 'devicePixelRatio', 'scrollX', 'scrollY', 'location',
+    `return ${expr}`,
+  )(doc, () => ({ display: 'block', visibility: 'visible', opacity: '1' }), 1000, 800, 1, 0, 0, { href: 'https://example.com/' })
+
+  const fake = makeFakeCdp()
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  await browser.observe(fgChrome, { observationId: 'obs_otp' })
+  const observeExpr = fake.methods.filter((m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('data-dsh-ref') && String(m.params?.expression || '').includes('const prefix')).pop()?.params.expression
+  const page = run(observeExpr)
+  assert.equal(page.elements[0].sensitive, true, 'text input labelled as OTP must be marked sensitive')
+  assert.equal(page.elements[0].value, '', 'sensitive value must be cleared in DOM observation')
+  assert.equal(page.elements[0].name, '[password field]', 'sensitive label must not leak')
+
+  await browser._focusRef('b1_1').catch(() => {})
+  const focusExpr = fake.methods.filter((m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('data-dsh-ref') && String(m.params?.expression || '').includes('querySelector')).pop()?.params.expression
+  assert.equal(run(focusExpr).sensitive, true, 'ref focus must refuse a sensitive text field before selecting/clearing')
+  assert.equal(el.value, '123456', 'sensitive field value must not be modified by the focus refusal')
+
+  await browser.typeActive('654321')
+  const activeExpr = fake.methods.filter((m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('document.activeElement')).pop()?.params.expression
+  assert.equal(run(activeExpr).sensitive, true, 'active typing must refuse a sensitive text field')
+})
+
+test('browser-cdp: activeFocus returns DOM focus details and compiles inside the page', async () => {
+  const focus = { tag: 'div', type: '', role: '', editable: true, sensitive: false, label: '输入消息', className: 'tiptap ProseMirror ProseMirror-focused', contentEditable: true, focusedByClass: true }
+  const fake = makeFakeCdp({ focus })
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  await browser.observe(fgChrome, { observationId: 'obs_focus' })
+  const got = await browser.activeFocus()
+  assert.deepEqual(got, focus)
+  const evalCall = fake.methods.filter((m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('focusedByClass')).pop()
+  assert.ok(evalCall, 'activeFocus must evaluate a DOM expression')
+  assert.doesNotThrow(() => new Function('document', `return ${evalCall.params.expression}`))
+})
+
+test('engine: get_state prefers CDP activeFocus for the Focus line when a page is attached', async () => {
+  const focus = { tag: 'div', type: '', role: '', editable: true, sensitive: false, label: '输入消息', className: 'tiptap ProseMirror ProseMirror-focused', contentEditable: true, focusedByClass: true }
+  const fake = makeFakeCdp({ focus })
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  const fg = { ...fgChrome, hwnd: '123', title: '豆包 - Google Chrome' }
+  const driver = {
+    slow: false,
+    async foreground() { return fg },
+    async focus() { return { hwnd: fg.hwnd, field: { name: fg.title, role: 'document', className: 'Chrome_RenderWidgetHostHWND', editable: false, containerOnly: true, rect: [0, 0, 1000, 900] } } },
+    async uia() { return [] },
+    async activity() { return { idle: 999999 } },
+  }
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 1200, height: 900 }, review: 'never', settle: 0, platform: 'win32' })
+  guard.dataDir = 'C:/Temp/dsh-opensky-test'
+  const engine = new Engine({ driver, guard, platform: 'win32', dataDir: guard.dataDir, browser, overlay: () => true })
+  await browser.observe(fg, { observationId: null })
+  const out = await engine.runSteps([{ action: 'get_state', effect: 'none' }], { skipReview: true, verify: false })
+  assert.match(out.result, /Focus: contenteditable "输入消息".*\[source=cdp, confidence=high\]/)
+  assert.doesNotMatch(out.result, /UIA only returned the document container/)
+})
+
+test('engine: get_state does not attach stale CDP focus from an older window than the current foreground', async () => {
+  const focus = { tag: 'div', editable: true, sensitive: false, label: '旧页面输入框', className: 'ProseMirror', contentEditable: true }
+  const fake = makeFakeCdp({ focus })
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  const oldFg = { ...fgChrome, hwnd: '123', title: '豆包 - Google Chrome' }
+  const newFg = { hwnd: '555', title: '记事本', process: 'Notepad', exe: 'notepad.exe', pid: 77, rect: [0, 0, 800, 600], dpi: 96 }
+  const driver = {
+    slow: false,
+    async foreground() { return newFg },
+    async focus() { return { hwnd: newFg.hwnd, field: { name: '', role: 'edit', className: '', editable: true, rect: [10, 10, 100, 30] } } },
+    async uia() { return [] },
+    async activity() { return { idle: 999999 } },
+  }
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 800, height: 600 }, review: 'never', settle: 0, platform: 'win32' })
+  guard.dataDir = 'C:/Temp/dsh-opensky-test'
+  guard.observation = { id: 'obs_old', window: oldFg.hwnd, title: oldFg.title, app: oldFg, items: [] }
+  const engine = new Engine({ driver, guard, platform: 'win32', dataDir: guard.dataDir, browser, overlay: () => true })
+  await browser.observe(oldFg, { observationId: 'obs_old' })
+  const out = await engine.runSteps([{ action: 'get_state', effect: 'none' }], { skipReview: true, verify: false })
+  assert.match(out.result, /Window: "记事本"/)
+  assert.match(out.result, /\[source=uia, confidence=high\]/)
+  assert.doesNotMatch(out.result, /旧页面输入框|source=cdp/)
 })
 
 test('commands: browser_ref is validated and rejected on unsupported actions', () => {

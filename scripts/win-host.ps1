@@ -22,6 +22,7 @@ using System.Text;
 public static class OSK {
   [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)] public struct GUITHREADINFO { public int cbSize; public uint flags; public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret; public RECT rcCaret; }
   [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr dwExtraInfo; }
   [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public IntPtr dwExtraInfo; }
   [StructLayout(LayoutKind.Sequential)] public struct HARDWAREINPUT { public uint uMsg; public ushort wParamL, wParamH; }
@@ -29,10 +30,13 @@ public static class OSK {
   [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public INPUTUNION u; }
 
   [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+  [DllImport("shcore.dll")] static extern int SetProcessDpiAwareness(int value);
   [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
   [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -61,8 +65,53 @@ public static class OSK {
   [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
   [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref int lpdwSize);
   [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr hObject);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+  delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
-  public static void Init() { try { SetProcessDPIAware(); } catch {} }
+  // Per-monitor DPI aware (v2) so coordinates and UIA rects stay in physical
+  // pixels on every monitor even when displays use different scaling factors.
+  public static void Init() {
+    try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
+    try { if (SetProcessDpiAwareness(2) == 0) return; } catch {}
+    try { SetProcessDPIAware(); } catch {}
+  }
+
+  public static bool WindowExists(long h) { return h != 0 && IsWindow(new IntPtr(h)); }
+  public static bool WindowVisible(long h) { return h != 0 && IsWindowVisible(new IntPtr(h)); }
+  public static bool WindowIconic(long h) { return h != 0 && IsIconic(new IntPtr(h)); }
+
+  // Find a visible top-level window matching process id and/or title substring.
+  // Prefers the current foreground window, then the largest non-minimized one.
+  public static long FindWindow(int pid, string titleSub) {
+    long best = 0;
+    long bestScore = -1;
+    IntPtr fg = GetForegroundWindow();
+    try {
+      EnumWindows((h, l) => {
+        if (!IsWindowVisible(h)) return true;
+        var sb = new StringBuilder(512);
+        GetWindowTextW(h, sb, sb.Capacity);
+        string t = sb.ToString();
+        if (string.IsNullOrEmpty(t)) return true;
+        uint wpid = 0;
+        GetWindowThreadProcessId(h, out wpid);
+        if (pid > 0 && (int)wpid != pid) return true;
+        if (!string.IsNullOrEmpty(titleSub) && t.IndexOf(titleSub, StringComparison.OrdinalIgnoreCase) < 0) return true;
+        RECT r;
+        long area = 0;
+        if (GetWindowRect(h, out r)) {
+          long w = Math.Max(0, r.Right - r.Left), hh = Math.Max(0, r.Bottom - r.Top);
+          area = w * hh;
+        }
+        long score = area;
+        if (h == fg) score += (1L << 40);
+        if (IsIconic(h)) score -= (1L << 30);
+        if (score > bestScore) { bestScore = score; best = h.ToInt64(); }
+        return true;
+      }, IntPtr.Zero);
+    } catch {}
+    return best;
+  }
 
   // Milliseconds since the last mouse/keyboard input in this desktop session (ours included).
   public static uint IdleMs() {
@@ -248,21 +297,31 @@ public static class OSK {
   // In-memory before/after frames for fast verification: no PNG encode, no disk.
   static byte[] markBuf; static int markW, markH, markStride;
 
+  static Rectangle ClampToVirtual(int x, int y, int w, int h) {
+    var v = System.Windows.Forms.SystemInformation.VirtualScreen;
+    int x1 = Math.Max(v.Left, x), y1 = Math.Max(v.Top, y);
+    int x2 = Math.Min(v.Right, x + Math.Max(1, w)), y2 = Math.Min(v.Bottom, y + Math.Max(1, h));
+    if (x2 <= x1) x2 = Math.Min(v.Right, x1 + 1);
+    if (y2 <= y1) y2 = Math.Min(v.Bottom, y1 + 1);
+    return new Rectangle(x1, y1, Math.Max(1, x2 - x1), Math.Max(1, y2 - y1));
+  }
+
   static Bitmap CapturePrimary(out Rectangle r) {
     var b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
     r = new Rectangle(b.X, b.Y, b.Width, b.Height);
-    var bmp = new Bitmap(b.Width, b.Height, PixelFormat.Format24bppRgb);
-    using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(b.Location, Point.Empty, b.Size);
-    return bmp;
+    return CaptureRect(r);
   }
 
-  // Capture the screen into a reusable in-memory buffer (the "before" reference).
-  public static int[] MarkScreen() {
-    Rectangle r;
-    using (var bmp = CapturePrimary(out r)) {
+  static int markX = 0, markY = 0;
+
+  // Capture a desktop rectangle into the reusable in-memory buffer (before reference).
+  public static int[] MarkScreenRect(int x, int y, int w, int h) {
+    Rectangle r = ClampToVirtual(x, y, w, h);
+    using (var bmp = CaptureRect(r)) {
       var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
       try {
         markStride = data.Stride; markW = bmp.Width; markH = bmp.Height;
+        markX = r.X; markY = r.Y;
         markBuf = new byte[markStride * markH];
         Marshal.Copy(data.Scan0, markBuf, 0, markBuf.Length);
       } finally { bmp.UnlockBits(data); }
@@ -270,11 +329,15 @@ public static class OSK {
     }
   }
 
-  // Capture the screen again and diff it against the mark inside (rx,ry,rw,rh).
+  public static int[] MarkScreen() {
+    var b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
+    return MarkScreenRect(b.X, b.Y, b.Width, b.Height);
+  }
+
+  // Capture the same rectangle again and diff it against the mark inside (rx,ry,rw,rh).
   public static string DiffMarkRegion(int rx, int ry, int rw, int rh) {
     if (markBuf == null) return "nomark";
-    Rectangle r;
-    using (var bmp = CapturePrimary(out r)) {
+    using (var bmp = CaptureRect(new Rectangle(markX, markY, markW, markH))) {
       if (bmp.Width != markW || bmp.Height != markH) return "size-mismatch";
       if (rw <= 0 || rh <= 0) { rx = 0; ry = 0; rw = markW; rh = markH; }
       rx = Math.Max(0, Math.Min(rx, markW)); ry = Math.Max(0, Math.Min(ry, markH));
@@ -302,12 +365,11 @@ public static class OSK {
     }
   }
 
-  // Live-mode snapshot: capture the primary screen and return a downscaled JPEG in memory.
+  // Live-mode snapshot: capture a desktop rectangle and return a downscaled JPEG in memory.
   // No PNG, no disk write - one call ~130-160 ms at 2880x1920 -> 1024 wide.
-  public static byte[] SnapJpeg(int maxEdge, int quality) {
-    var b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
-    using (var full = new Bitmap(b.Width, b.Height, PixelFormat.Format24bppRgb)) {
-      using (var g = Graphics.FromImage(full)) g.CopyFromScreen(b.Location, Point.Empty, b.Size);
+  public static byte[] SnapJpegRect(int rx, int ry, int rw, int rh, int maxEdge, int quality) {
+    Rectangle b = ClampToVirtual(rx, ry, rw, rh);
+    using (var full = CaptureRect(b)) {
       int nw = b.Width, nh = b.Height;
       if (Math.Max(nw, nh) > maxEdge) {
         double s = (double)maxEdge / Math.Max(nw, nh);
@@ -330,23 +392,22 @@ public static class OSK {
     }
   }
 
-  // Zoom/read-only crop: capture the requested screen rectangle and return an
-  // enlarged JPEG (fit inside maxEdge, up to 4x for very small regions). Used
-  // when small text or dense controls need a closer look without another round.
-  // Returns "outW,outH,<base64 jpeg>".
-  public static string ZoomJpeg(int rx, int ry, int rw, int rh, int maxEdge, int quality) {
+  public static byte[] SnapJpeg(int maxEdge, int quality) {
     var b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
-    int x0 = Math.Max(0, Math.Min(b.Width - 1, rx));
-    int y0 = Math.Max(0, Math.Min(b.Height - 1, ry));
-    int w0 = rw > 0 ? rw : b.Width - x0;
-    int h0 = rh > 0 ? rh : b.Height - y0;
-    if (x0 + w0 > b.Width) w0 = b.Width - x0;
-    if (y0 + h0 > b.Height) h0 = b.Height - y0;
-    if (w0 < 1) w0 = 1;
-    if (h0 < 1) h0 = 1;
+    return SnapJpegRect(b.X, b.Y, b.Width, b.Height, maxEdge, quality);
+  }
+
+  // Zoom/read-only crop: capture the requested ABSOLUTE desktop rectangle and
+  // return an enlarged JPEG (fit inside maxEdge, up to 4x for very small regions).
+  // Works on any monitor of the virtual desktop. Returns "outW,outH,<base64 jpeg>".
+  public static string ZoomJpeg(int ax, int ay, int aw, int ah, int maxEdge, int quality) {
+    var v = System.Windows.Forms.SystemInformation.VirtualScreen;
+    if (aw <= 0) aw = Math.Max(1, v.Width);
+    if (ah <= 0) ah = Math.Max(1, v.Height);
+    Rectangle src = ClampToVirtual(ax, ay, aw, ah);
+    int w0 = src.Width, h0 = src.Height;
     if (maxEdge < 64) maxEdge = 64;
-    using (var full = new Bitmap(b.Width, b.Height, PixelFormat.Format24bppRgb)) {
-      using (var g = Graphics.FromImage(full)) g.CopyFromScreen(b.Location, Point.Empty, b.Size);
+    using (var full = CaptureRect(src)) {
       int maxDim = Math.Max(w0, h0);
       double scale = (double)maxEdge / maxDim;
       if (scale > 4.0) scale = 4.0;
@@ -361,7 +422,7 @@ public static class OSK {
         using (var g2 = Graphics.FromImage(crop)) {
           g2.InterpolationMode = InterpolationMode.HighQualityBicubic;
           g2.PixelOffsetMode = PixelOffsetMode.HighQuality;
-          g2.DrawImage(full, new Rectangle(0, 0, nw, nh), new Rectangle(x0, y0, w0, h0), GraphicsUnit.Pixel);
+          g2.DrawImage(full, new Rectangle(0, 0, nw, nh), new Rectangle(0, 0, w0, h0), GraphicsUnit.Pixel);
         }
         ImageCodecInfo jpg = null;
         foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.MimeType == "image/jpeg") jpg = c;
@@ -485,7 +546,9 @@ public static class OSK {
   public static int BorrowEnd() {
     if (!bActive) return 0;
     bActive = false;
-    RememberCursor();
+    // Keep bLastX/bLastY from our last input action on purpose: if the user
+    // moved the pointer while we borrowed it, cur != bLast and we must leave
+    // their cursor where they put it instead of snapping it back.
     POINT cur;
     GetCursorPos(out cur);
     IntPtr fg = GetForegroundWindow();
@@ -509,14 +572,19 @@ public static class OSK {
     return flags;
   }
 
-  // End of a tool call: always put the user back if we still hold their foreground/cursor.
+  // End of a tool call: put the user back if we still hold their foreground/cursor,
+  // but never steal focus from an unrelated window the user switched to.
   public static int BorrowRelease() {
     int flags = 0;
     bActive = false;
     POINT cur;
     GetCursorPos(out cur);
     if (bUserFg != IntPtr.Zero) {
-      if (GetForegroundWindow() == bUserFg || ForceForeground(bUserFg.ToInt64())) flags |= 1;
+      IntPtr fg = GetForegroundWindow();
+      if (fg == bUserFg) flags |= 1;
+      else if (fg == IntPtr.Zero || (bTargetFg != IntPtr.Zero && (fg == bTargetFg || SameProcess(fg, bTargetFg)))) {
+        if (ForceForeground(bUserFg.ToInt64())) flags |= 1;
+      }
       bUserFg = IntPtr.Zero;
     }
     if (bHaveOrigCursor) {
@@ -597,6 +665,19 @@ public static class OSK {
 
   public static int ForegroundHandle() { return IntPtr.Size == 8 ? (int)GetForegroundWindow().ToInt64() : (int)GetForegroundWindow(); }
   public static long ForegroundLong() { return GetForegroundWindow().ToInt64(); }
+  public static long FocusedHwnd() {
+    try {
+      IntPtr fg = GetForegroundWindow();
+      if (fg == IntPtr.Zero) return 0;
+      uint pid = 0;
+      uint tid = GetWindowThreadProcessId(fg, out pid);
+      if (tid == 0) return 0;
+      GUITHREADINFO g = new GUITHREADINFO();
+      g.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+      if (GetGUIThreadInfo(tid, ref g) && g.hwndFocus != IntPtr.Zero) return g.hwndFocus.ToInt64();
+    } catch {}
+    return 0;
+  }
   public static string WindowTitle(long h) {
     var sb = new StringBuilder(512); GetWindowTextW(new IntPtr(h), sb, sb.Capacity); return sb.ToString();
   }
@@ -680,11 +761,193 @@ public static class OSK {
     }
   }
 
+  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out RECT r, int size);
+  public static int[] FrameRect(long h) {
+    IntPtr w = new IntPtr(h);
+    RECT r;
+    try {
+      if (DwmGetWindowAttribute(w, 9, out r, Marshal.SizeOf(typeof(RECT))) == 0 && r.Right > r.Left && r.Bottom > r.Top) {
+        return new int[] { r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top };
+      }
+    } catch {}
+    return WindowRect(h);
+  }
+
+  // Background screen capture for the live snapshot pipeline: the capture
+  // thread starts CopyFromScreen while PowerShell scans UIA on the main thread.
+  static Bitmap pBmp = null;
+  static string pErr = null;
+  static System.Threading.Thread pThread = null;
+  static System.Threading.ManualResetEvent pDone = null;
+  static Rectangle pRect = Rectangle.Empty;
+
+  static Bitmap CaptureRect(Rectangle r) {
+    var bmp = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb);
+    try {
+      using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(r.X, r.Y, 0, 0, new Size(r.Width, r.Height), CopyPixelOperation.SourceCopy);
+      return bmp;
+    } catch { bmp.Dispose(); throw; }
+  }
+
+  public static void SnapStart(int x, int y, int w, int h) {
+    try {
+      Rectangle b = ClampToVirtual(x, y, w, h);
+      int x0 = b.X, y0 = b.Y;
+      int x1 = b.Right, y1 = b.Bottom;
+      pRect = new Rectangle(x0, y0, x1 - x0, y1 - y0);
+      try { if (pBmp != null) pBmp.Dispose(); } catch {}
+      pBmp = null; pErr = null;
+      if (pDone != null) { try { pDone.Close(); } catch {} }
+      pDone = new System.Threading.ManualResetEvent(false);
+      var capRect = pRect;
+      pThread = new System.Threading.Thread(() => {
+        try { pBmp = CaptureRect(capRect); }
+        catch (Exception e) { pErr = e.Message; }
+        finally { try { pDone.Set(); } catch {} }
+      });
+      pThread.IsBackground = true;
+      pThread.Start();
+    } catch (Exception e) { pErr = e.Message; }
+  }
+
+  static bool SnapWait() {
+    try { if (pDone != null) pDone.WaitOne(8000); } catch {}
+    return pBmp != null && pErr == null;
+  }
+
+  // Wait up to ms for the capture worker to finish. Used to skip the expensive
+  // UIA scan when the pixels (and window/capture rect) are unchanged.
+  public static bool SnapPendingReady(int ms) {
+    try { return pDone != null && pDone.WaitOne(ms); } catch { return false; }
+  }
+
+  // Coarse 48x27 visual fingerprint used to reuse the previous screenshot when
+  // the window and UIA tree did not change at all. Tiny caret changes do not
+  // flip a cell because cell averages are quantized.
+  public static string SnapPendingHash() {
+    if (!SnapWait()) return "err:" + (pErr ?? "capture failed");
+    try {
+      var bmp = pBmp;
+      int gw = 48, gh = 27;
+      ulong h = 1469598103934665603UL;
+      for (int gy = 0; gy < gh; gy++) {
+        for (int gx = 0; gx < gw; gx++) {
+          int x0 = gx * bmp.Width / gw, x1 = Math.Max(x0 + 1, (gx + 1) * bmp.Width / gw);
+          int y0 = gy * bmp.Height / gh, y1 = Math.Max(y0 + 1, (gy + 1) * bmp.Height / gh);
+          long sum = 0; int n = 0;
+          int stepX = Math.Max(1, (x1 - x0) / 6), stepY = Math.Max(1, (y1 - y0) / 6);
+          for (int yy = y0; yy < y1; yy += stepY) {
+            for (int xx = x0; xx < x1; xx += stepX) {
+              Color c = bmp.GetPixel(xx, yy);
+              sum += (c.R * 3 + c.G * 6 + c.B); n++;
+            }
+          }
+          int q = n > 0 ? (int)(sum / n / 24) : 0;
+          h ^= (ulong)(q & 0xff); h *= 1099511628211UL;
+        }
+      }
+      return h.ToString("x16");
+    } catch (Exception e) { return "err:" + e.Message; }
+  }
+
+  // Exact fingerprint of every pixel in the pending capture (via LockBits, so
+  // it is fast). Screenshot reuse requires this to match: the coarse visual
+  // hash alone can miss small typed text, caret/focus rings or disabled states,
+  // which would show the model a stale screenshot.
+  public static string SnapPendingExactHash() {
+    if (!SnapWait()) return "err:" + (pErr ?? "capture failed");
+    try {
+      var bmp = pBmp;
+      var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+      var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, bmp.PixelFormat);
+      try {
+        int bpp = Math.Max(1, Image.GetPixelFormatSize(bmp.PixelFormat) / 8);
+        int rowBytes = bmp.Width * bpp;
+        // Only hash top-down rows with enough stride space; a negative stride
+        // (unusual bottom-up GDI+ bitmap) would make row offsets underflow
+        // Scan0, so fail the hash cleanly and let the caller render normally.
+        if (data.Stride < rowBytes) return "err:unsupported stride";
+        byte[] row = new byte[rowBytes];
+        ulong h = 1469598103934665603UL;
+        for (int y = 0; y < bmp.Height; y++) {
+          Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, rowBytes);
+          for (int i = 0; i < rowBytes; i++) { h ^= row[i]; h *= 1099511628211UL; }
+        }
+        return h.ToString("x16") + "-" + bmp.Width + "x" + bmp.Height;
+      } finally { try { bmp.UnlockBits(data); } catch {} }
+    } catch (Exception e) { return "err:" + e.Message; }
+  }
+
+  public static void SnapPendingClear() {
+    try { if (pDone != null) pDone.WaitOne(2000); } catch {}
+    try { if (pBmp != null) pBmp.Dispose(); } catch {}
+    pBmp = null;
+  }
+
+  // Render the pending capture (cropped or full screen), draw numbered badges
+  // using capture-relative offsets, and return "outW,outH,<base64 jpeg>".
+  public static string SnapPendingJpeg(int maxEdge, int quality, int[] xs, int[] ys, int[] ws, int[] hs, int[] ids) {
+    if (!SnapWait()) return "ERR:" + (pErr ?? "capture failed");
+    try {
+      int sw = pBmp.Width, sh = pBmp.Height;
+      int nw = sw, nh = sh;
+      if (Math.Max(nw, nh) > maxEdge) {
+        double s = (double)maxEdge / Math.Max(nw, nh);
+        nw = Math.Max(2, (int)Math.Round(sw * s)); nh = Math.Max(2, (int)Math.Round(sh * s));
+      }
+      using (var small = new Bitmap(nw, nh, PixelFormat.Format24bppRgb)) {
+        using (var g2 = Graphics.FromImage(small)) {
+          g2.InterpolationMode = InterpolationMode.Bilinear;
+          g2.DrawImage(pBmp, 0, 0, nw, nh);
+          if (xs != null && ids != null && xs.Length > 0) {
+            g2.SmoothingMode = SmoothingMode.AntiAlias;
+            g2.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            double sx = (double)nw / sw, sy = (double)nh / sh;
+            int count = Math.Min(ids.Length, Math.Min(xs.Length, Math.Min(ys.Length, Math.Min(ws.Length, hs.Length))));
+            float fontSize = Math.Max(9f, Math.Min(15f, nw / 78f));
+            using (var font = new Font("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var boxPen = new Pen(Color.FromArgb(235, 23, 99, 230), 2f))
+            using (var badgeBrush = new SolidBrush(Color.FromArgb(250, 23, 99, 230)))
+            using (var borderPen = new Pen(Color.White, 1f))
+            using (var labelBrush = new SolidBrush(Color.White))
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) {
+              for (int i = 0; i < count; i++) {
+                int rx = (int)Math.Round((xs[i] - pRect.X) * sx);
+                int ry = (int)Math.Round((ys[i] - pRect.Y) * sy);
+                int rw = Math.Max(2, (int)Math.Round(ws[i] * sx));
+                int rh = Math.Max(2, (int)Math.Round(hs[i] * sy));
+                rx = Math.Max(0, Math.Min(nw - 2, rx)); ry = Math.Max(0, Math.Min(nh - 2, ry));
+                rw = Math.Max(2, Math.Min(rw, nw - rx)); rh = Math.Max(2, Math.Min(rh, nh - ry));
+                g2.DrawRectangle(boxPen, rx, ry, rw, rh);
+                string txt = ids[i].ToString();
+                int bw = (int)Math.Ceiling(g2.MeasureString(txt, font).Width) + 6;
+                int bh = (int)Math.Ceiling((double)font.Height) + 2;
+                int bx = Math.Max(0, Math.Min(nw - bw, rx));
+                int by = ry - bh >= 0 ? ry - bh : ry;
+                g2.FillRectangle(badgeBrush, bx, by, bw, bh);
+                g2.DrawRectangle(borderPen, bx, by, bw, bh);
+                g2.DrawString(txt, font, labelBrush, new RectangleF(bx, by, bw, bh), sf);
+              }
+            }
+          }
+        }
+        ImageCodecInfo jpg = null;
+        foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.MimeType == "image/jpeg") jpg = c;
+        using (var ms = new System.IO.MemoryStream()) {
+          var ep = new EncoderParameters(1);
+          ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+          small.Save(ms, jpg, ep);
+          return nw + "," + nh + "," + Convert.ToBase64String(ms.ToArray());
+        }
+      }
+    } catch (Exception e) { return "ERR:" + e.Message; }
+    finally { SnapPendingClear(); }
+  }
+
   // Capture the primary screen, downscale, draw numbered boxes/badges, return JPEG bytes.
-  public static byte[] SnapJpegMarked(int maxEdge, int quality, int[] xs, int[] ys, int[] ws, int[] hs, int[] ids) {
-    var b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
-    using (var full = new Bitmap(b.Width, b.Height, PixelFormat.Format24bppRgb)) {
-      using (var g = Graphics.FromImage(full)) g.CopyFromScreen(b.Location, Point.Empty, b.Size);
+  public static byte[] SnapJpegMarked(int cx, int cy, int cw, int ch, int maxEdge, int quality, int[] xs, int[] ys, int[] ws, int[] hs, int[] ids) {
+    Rectangle b = ClampToVirtual(cx, cy, cw, ch);
+    using (var full = CaptureRect(b)) {
       int nw = b.Width, nh = b.Height;
       if (Math.Max(nw, nh) > maxEdge) {
         double s = (double)maxEdge / Math.Max(nw, nh);
@@ -707,18 +970,18 @@ public static class OSK {
           using (var labelBrush = new SolidBrush(Color.White))
           using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) {
             for (int i = 0; i < count; i++) {
-              int rx = (int)Math.Round((xs[i] - b.X) * sx);
-              int ry = (int)Math.Round((ys[i] - b.Y) * sy);
-              int rw = Math.Max(2, (int)Math.Round(ws[i] * sx));
-              int rh = Math.Max(2, (int)Math.Round(hs[i] * sy));
-              rx = Math.Max(0, Math.Min(nw - 2, rx)); ry = Math.Max(0, Math.Min(nh - 2, ry));
-              rw = Math.Max(2, Math.Min(rw, nw - rx)); rh = Math.Max(2, Math.Min(rh, nh - ry));
-              g2.DrawRectangle(boxPen, rx, ry, rw, rh);
+              int crx = (int)Math.Round((xs[i] - b.X) * sx);
+              int cry = (int)Math.Round((ys[i] - b.Y) * sy);
+              int crw = Math.Max(2, (int)Math.Round(ws[i] * sx));
+              int crh = Math.Max(2, (int)Math.Round(hs[i] * sy));
+              crx = Math.Max(0, Math.Min(nw - 2, crx)); cry = Math.Max(0, Math.Min(nh - 2, cry));
+              crw = Math.Max(2, Math.Min(crw, nw - crx)); crh = Math.Max(2, Math.Min(crh, nh - cry));
+              g2.DrawRectangle(boxPen, crx, cry, crw, crh);
               string txt = ids[i].ToString();
               int bw = (int)Math.Ceiling(g2.MeasureString(txt, font).Width) + 6;
               int bh = (int)Math.Ceiling((double)font.Height) + 2;
-              int bx = Math.Max(0, Math.Min(nw - bw, rx));
-              int by = ry - bh >= 0 ? ry - bh : ry;
+              int bx = Math.Max(0, Math.Min(nw - bw, crx));
+              int by = cry - bh >= 0 ? cry - bh : cry;
               g2.FillRectangle(badgeBrush, bx, by, bw, bh);
               g2.DrawRectangle(borderPen, bx, by, bw, bh);
               g2.DrawString(txt, font, labelBrush, new RectangleF(bx, by, bw, bh), sf);
@@ -773,22 +1036,22 @@ function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd) {
         $r = $cur.BoundingRectangle
         if (-not $cur.IsOffscreen -and -not $r.IsEmpty -and $r.Width -gt 2 -and $r.Height -gt 2 -and -not [double]::IsInfinity($r.Width)) {
           $role = ($cur.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower()
+          $autoId = ''
+          try { $autoId = [string]$cur.AutomationId } catch {}
           $name = $cur.Name
           if (-not $name -or $name.Trim().Length -eq 0) { try { $name = $cur.HelpText } catch {} }
           $editable = ($role -eq 'edit' -or $role -eq 'document' -or $role -eq 'combobox')
           $sensitive = $false
           try { $sensitive = [bool]$cur.IsPassword } catch {}
           if (-not $sensitive -and ($role -eq 'edit' -or $role -eq 'document')) {
-            $aidProbe = ''
-            try { $aidProbe = [string]$cur.AutomationId } catch {}
-            if ($aidProbe -match '(?i)pass(?:word|wd|code)?|pwd|\u5bc6\u7801|\u5bc6\u78bc') { $sensitive = $true }
+            if ($autoId -match '(?i)pass(?:word|wd|code)?|pwd|\u5bc6\u7801|\u5bc6\u78bc') { $sensitive = $true }
             elseif ($name -and $name -match '(?i)^\s*(?:password|passwd|pwd|\u5bc6\u7801|\u5bc6\u78bc|\u53e3\u4ee4|passcode|pin)\s*$') { $sensitive = $true }
           }
           if (-not $name -or $name.Trim().Length -eq 0) {
             if ($editable) {
               if ($sensitive) { $name = 'Password field' } else { $name = 'Text input' }
             } else {
-              try { $name = $cur.AutomationId } catch {}
+              try { $name = $autoId } catch {}
             }
           }
           $displayName = ''
@@ -835,7 +1098,8 @@ function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd) {
               name = $displayName; role = $role; focused = $focused;
               x = [int][Math]::Round($r.X); y = [int][Math]::Round($r.Y);
               w = [int][Math]::Round($r.Width); h = [int][Math]::Round($r.Height);
-              invoke = $canInvoke; settable = $canSet; sensitive = $sensitive; isPassword = $sensitive; iid = $iid
+              invoke = $canInvoke; settable = $canSet; sensitive = $sensitive; isPassword = $sensitive; iid = $iid;
+              automationId = $autoId
             })
           }
         }
@@ -848,11 +1112,13 @@ function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd) {
 }
 
 # Build the numbered Set-of-Mark list for a live snapshot: named, reasonable-size
-# controls inside the primary screen, de-duplicated by label + coarse position,
+# controls inside the captured area, de-duplicated by label + coarse position,
 # preferring InvokePattern-capable controls.
-function Get-NumberedItems([int]$maxItems) {
+function Get-NumberedItems([int]$maxItems, $cap = $null) {
   $raw = Uia-Items 300 64 0
   $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $bx = [int]$b.X; $by = [int]$b.Y; $bw = [int]$b.Width; $bh = [int]$b.Height
+  if ($null -ne $cap) { $bx = [int]$cap.x; $by = [int]$cap.y; $bw = [int]$cap.w; $bh = [int]$cap.h }
   $cand = New-Object System.Collections.ArrayList
   $index = @{}
   foreach ($it in $raw) {
@@ -860,9 +1126,9 @@ function Get-NumberedItems([int]$maxItems) {
     if (-not $name -or $name.Length -gt 48) { continue }
     $w = [int]$it.w; $h = [int]$it.h
     if ($w -lt 8 -or $h -lt 8) { continue }
-    if (($w * $h) -gt ($b.Width * $b.Height * 0.8)) { continue }
+    if (($w * $h) -gt ($bw * $bh * 0.8)) { continue }
     $cx = [int]$it.x + [int]($w / 2); $cy = [int]$it.y + [int]($h / 2)
-    if ($cx -lt $b.X -or $cy -lt $b.Y -or $cx -gt ($b.X + $b.Width) -or $cy -gt ($b.Y + $b.Height)) { continue }
+    if ($cx -lt $bx -or $cy -lt $by -or $cx -gt ($bx + $bw) -or $cy -gt ($by + $bh)) { continue }
     $key = "$($name.ToLowerInvariant())@$([Math]::Round($cx / 28)):$([Math]::Round($cy / 28))"
     if ($index.ContainsKey($key)) {
       $at = [int]$index[$key]
@@ -881,10 +1147,184 @@ function Get-NumberedItems([int]$maxItems) {
       id = $n; name = ([string]$it.name -replace '\s+', ' ').Trim(); role = $it.role; focused = [bool]$it.focused;
       x = [int]$it.x; y = [int]$it.y; w = [int]$it.w; h = [int]$it.h;
       invoke = [bool]$it.invoke; settable = [bool]$it.settable; sensitive = [bool]$it.sensitive; isPassword = [bool]$it.isPassword;
+      automationId = [string]$it.automationId;
       iid = $it.iid; source = 'uia'
     })
   }
   return $out
+}
+
+# ---- Multi-monitor geometry ----
+function Get-VirtualScreenRect {
+  $v = [System.Windows.Forms.SystemInformation]::VirtualScreen
+  return [pscustomobject]@{ left = [int]$v.X; top = [int]$v.Y; width = [int]$v.Width; height = [int]$v.Height }
+}
+
+function Get-MonitorList {
+  $out = New-Object System.Collections.ArrayList
+  $i = 0
+  foreach ($s in [System.Windows.Forms.Screen]::AllScreens) {
+    $i++
+    $b = $s.Bounds
+    $w = $s.WorkingArea
+    [void]$out.Add([pscustomobject]@{
+      index = $i; name = [string]$s.DeviceName; primary = [bool]$s.Primary
+      bounds = [pscustomobject]@{ left = [int]$b.X; top = [int]$b.Y; width = [int]$b.Width; height = [int]$b.Height }
+      workArea = [pscustomobject]@{ left = [int]$w.X; top = [int]$w.Y; width = [int]$w.Width; height = [int]$w.Height }
+    })
+  }
+  return $out
+}
+
+# Resolve a monitor spec: auto/foreground (default) = monitor holding the
+# foreground window; primary; all/virtual/desktop = whole virtual desktop;
+# 1..N or \\.\DISPLAYn = one monitor. Unknown values fall back to primary.
+function Resolve-MonitorSpec($spec, $fg) {
+  $mons = @(Get-MonitorList)
+  $raw = ''
+  if ($null -ne $spec) { $raw = ([string]$spec).Trim().ToLowerInvariant() }
+  if ($raw -eq 'all' -or $raw -eq 'virtual' -or $raw -eq 'desktop') {
+    $v = Get-VirtualScreenRect
+    return [pscustomobject]@{
+      left = [int]$v.left; top = [int]$v.top; width = [int]$v.width; height = [int]$v.height
+      index = 0; name = 'virtual'; primary = $false; mode = 'all'; monitors = $mons
+    }
+  }
+  $isAuto = ($raw -eq '' -or $raw -eq 'auto' -or $raw -eq 'foreground' -or $raw -eq 'fg')
+  $picked = $null
+  if (-not $isAuto) {
+    if ($raw -eq 'primary' -or $raw -eq 'main') {
+      foreach ($m in $mons) { if ($m.primary) { $picked = $m; break } }
+    } else {
+      $n = 0
+      if ([int]::TryParse($raw, [ref]$n)) {
+        foreach ($m in $mons) { if ($m.index -eq $n) { $picked = $m; break } }
+      } else {
+        foreach ($m in $mons) { if ($m.name.ToLowerInvariant() -eq $raw) { $picked = $m; break } }
+        if ($null -eq $picked -and $raw -match '^display(\d+)$') {
+          $n = [int]$Matches[1]
+          foreach ($m in $mons) { if ($m.name.ToLowerInvariant() -match ("\\display$n$")) { $picked = $m; break } }
+          if ($null -eq $picked) { foreach ($m in $mons) { if ($m.index -eq $n) { $picked = $m; break } } }
+        }
+      }
+    }
+  }
+  if ($null -eq $picked -and $isAuto -and $null -ne $fg -and $null -ne $fg.rect -and @($fg.rect).Count -ge 4) {
+    try {
+      $fx = [int]$fg.rect[0]; $fy = [int]$fg.rect[1]; $fw = [int]$fg.rect[2]; $fh = [int]$fg.rect[3]
+      $cx = $fx + [int]($fw / 2); $cy = $fy + [int]($fh / 2)
+      $bestScore = -1.0
+      foreach ($m in $mons) {
+        $mb = $m.bounds
+        $ix0 = [Math]::Max($fx, [int]$mb.left); $iy0 = [Math]::Max($fy, [int]$mb.top)
+        $ix1 = [Math]::Min($fx + $fw, [int]$mb.left + [int]$mb.width); $iy1 = [Math]::Min($fy + $fh, [int]$mb.top + [int]$mb.height)
+        $score = 0.0
+        if ($ix1 -gt $ix0 -and $iy1 -gt $iy0) { $score = [double]($ix1 - $ix0) * [double]($iy1 - $iy0) }
+        if ($cx -ge [int]$mb.left -and $cx -lt ([int]$mb.left + [int]$mb.width) -and $cy -ge [int]$mb.top -and $cy -lt ([int]$mb.top + [int]$mb.height)) { $score += 1e15 }
+        if ($score -gt $bestScore) { $bestScore = $score; $picked = $m }
+      }
+    } catch {}
+  }
+  if ($null -eq $picked) { foreach ($m in $mons) { if ($m.primary) { $picked = $m; break } } }
+  if ($null -eq $picked -and $mons.Count -gt 0) { $picked = $mons[0] }
+  if ($null -eq $picked) {
+    $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    return [pscustomobject]@{
+      left = [int]$b.X; top = [int]$b.Y; width = [int]$b.Width; height = [int]$b.Height
+      index = 1; name = [string]$b.DeviceName; primary = $true; mode = 'monitor'; monitors = $mons
+    }
+  }
+  $b2 = $picked.bounds
+  return [pscustomobject]@{
+    left = [int]$b2.left; top = [int]$b2.top; width = [int]$b2.width; height = [int]$b2.height
+    index = [int]$picked.index; name = [string]$picked.name; primary = [bool]$picked.primary; mode = 'monitor'; monitors = $mons
+  }
+}
+
+# Decide the capture rectangle for the live snapshot. "full" keeps the whole
+# selected monitor area; "window" tightens to the foreground window; "auto"
+# crops to the foreground window only when it covers a meaningful part of that
+# area but clearly is not a maximized/full-screen window.
+function Get-CaptureRect($fg, [string]$mode, $area = $null) {
+  if ($null -ne $area) {
+    $ax = [int]$area.left; $ay = [int]$area.top; $aw = [int]$area.width; $ah = [int]$area.height
+  } else {
+    $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $ax = [int]$b.X; $ay = [int]$b.Y; $aw = [int]$b.Width; $ah = [int]$b.Height
+  }
+  if ($aw -lt 1) { $aw = 1 }
+  if ($ah -lt 1) { $ah = 1 }
+  $full = [pscustomobject]@{ x = $ax; y = $ay; w = $aw; h = $ah; mode = 'full' }
+  if ($mode -ne 'window' -and $mode -ne 'auto') { return $full }
+  if ($null -eq $fg -or -not $fg.hwnd) { return $full }
+  $hw = [long]$fg.hwnd
+  if ($hw -eq 0) { return $full }
+  $fr = $null
+  try { $fr = [OSK]::FrameRect($hw) } catch { return $full }
+  if ($null -eq $fr -or $fr.Length -lt 4) { return $full }
+  $x0 = [Math]::Max($ax, [int]$fr[0]); $y0 = [Math]::Max($ay, [int]$fr[1])
+  $x1 = [Math]::Min($ax + $aw, [int]$fr[0] + [int]$fr[2]); $y1 = [Math]::Min($ay + $ah, [int]$fr[1] + [int]$fr[3])
+  if (($x1 - $x0) -lt 64 -or ($y1 - $y0) -lt 64) { return $full }
+  $ratio = ([double]($x1 - $x0) * [double]($y1 - $y0)) / ([double]$aw * [double]$ah)
+  if ($mode -eq 'auto' -and ($ratio -ge 0.78 -or $ratio -lt 0.06)) { return $full }
+  return [pscustomobject]@{ x = $x0; y = $y0; w = ($x1 - $x0); h = ($y1 - $y0); mode = 'window' }
+}
+
+# Keep Set-of-Mark ids stable across observations: controls that still exist
+# at the same place keep their old number; new controls take the lowest free
+# id. Frees the model from re-reading a reshuffled numbering every round.
+function Assign-StableIds($items, $prev) {
+  $list = @($items)
+  $prevList = @()
+  if ($null -ne $prev) { $prevList = @($prev) }
+  $taken = @{}
+  $used = @{}
+  $assigned = @{}
+  for ($ii = 0; $ii -lt $list.Count; $ii++) {
+    $it = $list[$ii]
+    $best = -1; $bestD = 1e9
+    $ik = ("{0}|{1}|{2}|{3}" -f ([string]$it.name).ToLowerInvariant(), [string]$it.role, [Math]::Round(([int]$it.x + [int]$it.w / 2) / 8), [Math]::Round(([int]$it.y + [int]$it.h / 2) / 8))
+    for ($pi = 0; $pi -lt $prevList.Count; $pi++) {
+      if ($taken.ContainsKey($pi)) { continue }
+      $pv = $prevList[$pi]
+      $pk = ("{0}|{1}|{2}|{3}" -f ([string]$pv.name).ToLowerInvariant(), [string]$pv.role, [Math]::Round(([int]$pv.x + [int]$pv.w / 2) / 8), [Math]::Round(([int]$pv.y + [int]$pv.h / 2) / 8))
+      if ($pk -eq $ik) { $best = $pi; $bestD = 0; break }
+      if (([string]$pv.name).ToLowerInvariant() -eq ([string]$it.name).ToLowerInvariant() -and [string]$pv.role -eq [string]$it.role) {
+        $dx = [Math]::Abs(([int]$pv.x + [int]$pv.w / 2) - ([int]$it.x + [int]$it.w / 2))
+        $dy = [Math]::Abs(([int]$pv.y + [int]$pv.h / 2) - ([int]$it.y + [int]$it.h / 2))
+        $d = $dx + $dy
+        if ($d -le 32 -and $d -lt $bestD) { $best = $pi; $bestD = $d }
+      }
+    }
+    if ($best -ge 0) {
+      $prevId = [int]$prevList[$best].id
+      if ($prevId -ge 1 -and $prevId -le 60 -and -not $used.ContainsKey($prevId)) {
+        $taken[$best] = $true; $used[$prevId] = $true; $it.id = $prevId; $assigned[$ii] = $true
+      }
+    }
+  }
+  $next = 1
+  for ($ii = 0; $ii -lt $list.Count; $ii++) {
+    if ($assigned.ContainsKey($ii)) { continue }
+    while ($next -le 60 -and $used.ContainsKey($next)) { $next++ }
+    if ($next -le 60) { $list[$ii].id = $next; $used[$next] = $true; $next++ }
+  }
+  return $list
+}
+
+function Get-ItemsSignature($items) {
+  $sb = New-Object System.Text.StringBuilder
+  foreach ($it in @($items)) {
+    [void]$sb.Append([int]$it.id).Append('|').Append(([string]$it.name).ToLowerInvariant()).Append('|').Append([string]$it.role).Append('|')
+    [void]$sb.Append([int]$it.x).Append(',').Append([int]$it.y).Append(',').Append([int]$it.w).Append(',').Append([int]$it.h).Append('|')
+    [void]$sb.Append([int][bool]$it.focused).Append([int][bool]$it.invoke).Append([int][bool]$it.settable).Append([int][bool]$it.sensitive).Append('|')
+    [void]$sb.Append([string]$it.automationId).Append(';')
+  }
+  try {
+    $sha = [System.Security.Cryptography.SHA1]::Create()
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($sb.ToString())
+    return ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLowerInvariant()
+  } catch { return [string]$sb.Length }
 }
 
 # ---- Windows built-in OCR (Windows.Media.Ocr, WinRT) ----
@@ -936,17 +1376,31 @@ function Await-WinRt($op, $type) {
   return $netTask.Result
 }
 
-function Ocr-Screen([int]$maxEdge) {
+function Ocr-Screen([int]$maxEdge, $rect = $null) {
   if (-not (Initialize-Ocr)) { throw 'Screen OCR is not available on this system.' }
   if ($maxEdge -lt 320) { $maxEdge = 320 }
   if ($maxEdge -gt 2000) { $maxEdge = 2000 }
-  $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-  $scale = [Math]::Min(1.0, ($maxEdge / [double][Math]::Max($b.Width, $b.Height)))
-  $nw = [Math]::Max(2, [int][Math]::Round($b.Width * $scale))
-  $nh = [Math]::Max(2, [int][Math]::Round($b.Height * $scale))
-  $full = New-Object System.Drawing.Bitmap($b.Width, $b.Height, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+  $pb = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $bx = [int]$pb.X; $by = [int]$pb.Y; $bw = [int]$pb.Width; $bh = [int]$pb.Height
+  if ($null -ne $rect) {
+    try {
+      if ($rect -is [array] -and @($rect).Count -ge 4) {
+        $bx = [int]$rect[0]; $by = [int]$rect[1]; $bw = [int]$rect[2]; $bh = [int]$rect[3]
+      } elseif ($null -ne $rect.left -and $null -ne $rect.top) {
+        $bx = [int]$rect.left; $by = [int]$rect.top; $bw = [int]$rect.width; $bh = [int]$rect.height
+      } elseif ($null -ne $rect.x -and $null -ne $rect.y) {
+        $bx = [int]$rect.x; $by = [int]$rect.y; $bw = [int]$rect.width; $bh = [int]$rect.height
+      }
+    } catch {}
+  }
+  if ($bw -lt 1) { $bw = 1 }
+  if ($bh -lt 1) { $bh = 1 }
+  $scale = [Math]::Min(1.0, ($maxEdge / [double][Math]::Max($bw, $bh)))
+  $nw = [Math]::Max(2, [int][Math]::Round($bw * $scale))
+  $nh = [Math]::Max(2, [int][Math]::Round($bh * $scale))
+  $full = New-Object System.Drawing.Bitmap($bw, $bh, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
   $g = [System.Drawing.Graphics]::FromImage($full)
-  try { $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size) } finally { $g.Dispose() }
+  try { $g.CopyFromScreen($bx, $by, 0, 0, (New-Object System.Drawing.Size($bw, $bh))) } finally { $g.Dispose() }
   $small = New-Object System.Drawing.Bitmap($nw, $nh, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
   $g2 = [System.Drawing.Graphics]::FromImage($small)
   try {
@@ -964,8 +1418,8 @@ function Ocr-Screen([int]$maxEdge) {
     $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
     $sb = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
     $res = Await-WinRt ($script:ocrEngine.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult])
-    $sx = $b.Width / [double]$nw
-    $sy = $b.Height / [double]$nh
+    $sx = $bw / [double]$nw
+    $sy = $bh / [double]$nh
     foreach ($line in $res.Lines) {
       $minX = 1e9; $minY = 1e9; $maxX = -1.0; $maxY = -1.0
       $parts = New-Object System.Collections.ArrayList
@@ -991,8 +1445,8 @@ function Ocr-Screen([int]$maxEdge) {
       if ($txt.Length -gt 80) { $txt = $txt.Substring(0, 80) }
       [void]$out.Add([pscustomobject]@{
         text = $txt
-        x = [int][Math]::Round($b.X + $minX * $sx)
-        y = [int][Math]::Round($b.Y + $minY * $sy)
+        x = [int][Math]::Round($bx + $minX * $sx)
+        y = [int][Math]::Round($by + $minY * $sy)
         w = [int][Math]::Round(($maxX - $minX) * $sx)
         h = [int][Math]::Round(($maxY - $minY) * $sy)
       })
@@ -1004,7 +1458,7 @@ function Ocr-Screen([int]$maxEdge) {
   }
   return [pscustomobject]@{
     lines = @($out)
-    screen = [pscustomobject]@{ left = $b.X; top = $b.Y; width = $b.Width; height = $b.Height }
+    screen = [pscustomobject]@{ left = $bx; top = $by; width = $bw; height = $bh }
     scaled = [pscustomobject]@{ width = $nw; height = $nh }
   }
 }
@@ -1030,23 +1484,87 @@ function Get-ForegroundInfo {
 function Get-FocusedFieldInfo {
   $field = $null
   try {
-    $el = [System.Windows.Automation.AutomationElement]::FocusedElement
+    $el = $null
+    try { $el = [System.Windows.Automation.AutomationElement]::FocusedElement } catch { $el = $null }
+    $fh = 0
+    $fgHwnd = 0
+    $fgClass = ''
+    try { $fgHwnd = [long][OSK]::ForegroundLong() } catch {}
+    try { if ($fgHwnd -ne 0) { $fgClass = [string][OSK]::WindowClass($fgHwnd) } } catch {}
+    $chromiumFg = ($fgClass -match '(?i)Chrome_WidgetWin|Electron')
+    try { $fh = [long][OSK]::FocusedHwnd() } catch {}
+    if ($fh -ne 0) {
+      $useHandle = ($null -eq $el) -or ($fh -ne $fgHwnd)
+      if ($useHandle) {
+        try {
+          $fhEl = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$fh)
+          if ($null -ne $fhEl) { $el = $fhEl }
+        } catch {}
+      }
+    }
     if ($null -ne $el) {
+      # Drill down from a document/pane container to the real focused control
+      # (rich edit, contenteditable host, etc.) when Windows exposes it.
+      $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+      for ($depth = 0; $depth -lt 6; $depth++) {
+        $role0 = ''
+        try { $role0 = ($el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower() } catch {}
+        $klass0 = ''
+        try { $klass0 = [string]$el.Current.ClassName } catch {}
+        $editable0 = ($role0 -eq 'edit' -or $role0 -eq 'combobox') -or ($klass0 -match '(?i)Edit|RichEdit|ProseMirror|tiptap|CodeMirror|monaco|Scintilla|contenteditable')
+        if ($editable0) { break }
+        $child = $null
+        try {
+          $cand = $walker.GetFirstChild($el)
+          while ($null -ne $cand) {
+            $kf = $false
+            try { $kf = [bool]$cand.Current.HasKeyboardFocus } catch {}
+            $kh = 0
+            try { $kh = [long]$cand.Current.NativeWindowHandle } catch {}
+            if ($kf -or ($fh -ne 0 -and $kh -eq $fh)) { $child = $cand; break }
+            $cand = $walker.GetNextSibling($cand)
+          }
+        } catch {}
+        if ($null -eq $child -and $chromiumFg) {
+          # Chromium/Electron exposes a very small UIA tree, so this descendant
+          # probe is cheap there. Skip it for large document trees (Word/Office).
+          try {
+            $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::HasKeyboardFocusProperty, $true)
+            $deep = $el.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+            if ($null -ne $deep -and -not $deep.Equals($el)) { $child = $deep }
+          } catch {}
+        }
+        if ($null -eq $child) { break }
+        $el = $child
+      }
       $r = $el.Current.BoundingRectangle
       if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0 -and -not [double]::IsInfinity($r.Width)) {
         $rid = ''
         try { $rid = ($el.GetRuntimeId() -join '.') } catch {}
-        $name = [string]$el.Current.Name
+        $name = ''
+        try { $name = [string]$el.Current.Name } catch {}
         $role = ''
         try { $role = ($el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower() } catch {}
+        $klass = ''
+        try { $klass = [string]$el.Current.ClassName } catch {}
+        $aid = ''
+        try { $aid = [string]$el.Current.AutomationId } catch {}
+        $kfocus = $false
+        try { $kfocus = [bool]$el.Current.IsKeyboardFocusable } catch {}
+        $hfocus = $false
+        try { $hfocus = [bool]$el.Current.HasKeyboardFocus } catch {}
+        $nh = 0
+        try { $nh = [long]$el.Current.NativeWindowHandle } catch {}
         $isPass = $false
         try { $isPass = [bool]$el.Current.IsPassword } catch {}
         if (-not $isPass -and ($role -eq 'edit' -or $role -eq 'document')) {
-          $aid = ''
-          try { $aid = [string]$el.Current.AutomationId } catch {}
           if ($aid -match '(?i)pass(?:word|wd|code)?|pwd|\u5bc6\u7801|\u5bc6\u78bc') { $isPass = $true }
           elseif ($name -match '(?i)^\s*(?:password|passwd|pwd|\u5bc6\u7801|\u5bc6\u78bc|\u53e3\u4ee4|passcode|pin)\s*$') { $isPass = $true }
         }
+        $editableByClass = ($klass -match '(?i)Edit|RichEdit|ProseMirror|tiptap|CodeMirror|monaco|Scintilla|contenteditable')
+        $chromiumContainer = ($klass -match '(?i)Chrome_RenderWidgetHostHWND|Chrome_WidgetWin|Intermediate D3D Window')
+        $editable = ($role -eq 'edit' -or $role -eq 'combobox') -or $editableByClass -or ($role -eq 'document' -and ($kfocus -or $hfocus) -and (-not $chromiumContainer) -and (-not $chromiumFg))
+        $container = ($role -eq 'document' -or $role -eq 'pane' -or $role -eq 'group' -or $role -eq 'custom' -or $role -eq 'window') -and (-not $editable)
         $display = ($name -replace '\s+', ' ').Trim()
         if ($isPass) {
           $base = ($display -replace '\s*\[(?:password field|sensitive)[^\]]*\]\s*$', '').Trim()
@@ -1058,7 +1576,9 @@ function Get-FocusedFieldInfo {
           if ($display.Length -gt 96) { $display = $display.Substring(0, 96) }
         }
         $field = [pscustomobject]@{
-          id = $rid; name = $display; role = $role; sensitive = $isPass; isPassword = $isPass;
+          id = $rid; name = $display; role = $role; className = $klass; automationId = $aid;
+          sensitive = $isPass; isPassword = $isPass; editable = $editable; containerOnly = $container;
+          isKeyboardFocusable = $kfocus; hasKeyboardFocus = $hfocus; nativeHwnd = "$nh";
           rect = @([int][Math]::Round($r.X), [int][Math]::Round($r.Y), [int][Math]::Round($r.Width), [int][Math]::Round($r.Height))
         }
       }
@@ -1067,17 +1587,118 @@ function Get-FocusedFieldInfo {
   return $field
 }
 
+function Get-WindowInfoForHandle([long]$hwnd) {
+  if ($hwnd -eq 0 -or -not [OSK]::WindowExists($hwnd)) {
+    return [pscustomobject]@{
+      exists = $false; visible = $false; iconic = $false; foreground = $false
+      hwnd = "$hwnd"; title = ''; pid = 0; process = ''; exe = ''; exePath = ''
+      rect = @(0, 0, 0, 0); dpi = 0; reason = 'not-found'
+    }
+  }
+  $procId = 0
+  try { $procId = [OSK]::WindowPid($hwnd) } catch {}
+  $exePath = ''
+  try { $exePath = [OSK]::ProcessPath($procId) } catch {}
+  $exe = ''
+  if ($exePath) { try { $exe = [System.IO.Path]::GetFileName($exePath) } catch {} }
+  $fgHwnd = 0
+  try { $fgHwnd = [OSK]::ForegroundLong() } catch {}
+  $rect = @(0, 0, 0, 0)
+  try { $rect = [OSK]::WindowRect($hwnd) } catch {}
+  $dpi = 0
+  try { $dpi = [OSK]::Dpi($hwnd) } catch {}
+  $title = ''
+  try { $title = [OSK]::WindowTitle($hwnd) } catch {}
+  $klass = ''
+  try { $klass = [OSK]::WindowClass($hwnd) } catch {}
+  return [pscustomobject]@{
+    exists = $true
+    visible = [bool][OSK]::WindowVisible($hwnd)
+    iconic = [bool][OSK]::WindowIconic($hwnd)
+    foreground = ($fgHwnd -eq $hwnd)
+    hwnd = "$hwnd"; title = $title; pid = [int]$procId; process = $klass
+    exe = $exe; exePath = $exePath; rect = $rect; dpi = [int]$dpi
+  }
+}
+
 function Handle-Request($req) {
   switch ($req.action) {
     'info' {
       $fg = Get-ForegroundInfo
       $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
       $c = [OSK]::Cursor()
+      $mon = @(Get-MonitorList)
       return [pscustomobject]@{
         screen = [pscustomobject]@{ left = $b.X; top = $b.Y; width = $b.Width; height = $b.Height }
+        primary = [pscustomobject]@{ left = $b.X; top = $b.Y; width = $b.Width; height = $b.Height }
+        virtualScreen = (Get-VirtualScreenRect)
+        monitors = $mon
         cursor = [pscustomobject]@{ x = $c[0]; y = $c[1] }
         foreground = $fg
       }
+    }
+    'window' {
+      $hw = [long]0
+      $hwSpecified = $false
+      if ($null -ne $req.hwnd) {
+        $rawHw = ([string]$req.hwnd).Trim()
+        if ($rawHw -ne '') {
+          $hwSpecified = $true
+          $tmp = [long]0
+          if ([long]::TryParse($rawHw, [ref]$tmp) -and $tmp -gt 0) { $hw = $tmp }
+        }
+      }
+      $wantPid = 0
+      if ($null -ne $req.pid) { try { $wantPid = [int]$req.pid } catch { $wantPid = 0 } }
+      $wantTitle = ''
+      if ($null -ne $req.title) { $wantTitle = ([string]$req.title).Trim() }
+      if (-not $hwSpecified -and $wantPid -le 0 -and -not $wantTitle) {
+        return [pscustomobject]@{
+          exists = $false; visible = $false; iconic = $false; foreground = $false
+          hwnd = '0'; title = ''; pid = 0; process = ''; exe = ''; exePath = ''
+          rect = @(0, 0, 0, 0); dpi = 0; reason = 'empty-target'
+        }
+      }
+      if ($hwSpecified -and $hw -le 0) {
+        return [pscustomobject]@{
+          exists = $false; visible = $false; iconic = $false; foreground = $false
+          hwnd = ([string]$req.hwnd); title = ''; pid = 0; process = ''; exe = ''; exePath = ''
+          rect = @(0, 0, 0, 0); dpi = 0; reason = 'invalid-hwnd'
+        }
+      }
+      if ($hw -eq 0) {
+        try { $hw = [OSK]::FindWindow($wantPid, $wantTitle) } catch { $hw = 0 }
+      }
+      if ($hw -eq 0) {
+        return [pscustomobject]@{
+          exists = $false; visible = $false; iconic = $false; foreground = $false
+          hwnd = '0'; title = ''; pid = 0; process = ''; exe = ''; exePath = ''
+          rect = @(0, 0, 0, 0); dpi = 0; reason = 'not-found'
+        }
+      }
+      $info = Get-WindowInfoForHandle $hw
+      if (-not $info.exists) { return $info }
+      if ($wantPid -gt 0 -and [int]$info.pid -ne $wantPid) {
+        return [pscustomobject]@{
+          exists = $false; visible = $false; iconic = [bool]$info.iconic; foreground = $false
+          hwnd = "$hw"; title = [string]$info.title; pid = [int]$info.pid; process = [string]$info.process
+          exe = [string]$info.exe; exePath = [string]$info.exePath; rect = $info.rect; dpi = [int]$info.dpi
+          reason = 'pid-mismatch'
+        }
+      }
+      if ($wantTitle) {
+        $okTitle = $false
+        try { $okTitle = ([string]$info.title).IndexOf($wantTitle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } catch {}
+        if (-not $okTitle) {
+          return [pscustomobject]@{
+            exists = $false; visible = $false; iconic = [bool]$info.iconic; foreground = $false
+            hwnd = "$hw"; title = [string]$info.title; pid = [int]$info.pid; process = [string]$info.process
+            exe = [string]$info.exe; exePath = [string]$info.exePath; rect = $info.rect; dpi = [int]$info.dpi
+            reason = 'title-mismatch'
+          }
+        }
+      }
+      return $info
     }
     'cursor' { $c = [OSK]::Cursor(); return [pscustomobject]@{ x = $c[0]; y = $c[1] } }
     'move' { if ($req.dry) { return $true }; [OSK]::MoveTo([int]$req.x, [int]$req.y); return $true }
@@ -1129,7 +1750,15 @@ function Handle-Request($req) {
       if ($null -ne $req.uia) { $withUia = [bool]$req.uia }
       $mk = $null
       if ($withMark) {
-        $m = [OSK]::MarkScreen()
+        $m = $null
+        if ($null -ne $req.markRect -and @($req.markRect).Count -ge 4) {
+          $m = [OSK]::MarkScreenRect([int]$req.markRect[0], [int]$req.markRect[1], [int]$req.markRect[2], [int]$req.markRect[3])
+        } elseif ($null -ne $req.monitor) {
+          $mon = Resolve-MonitorSpec $req.monitor (Get-ForegroundInfo)
+          $m = [OSK]::MarkScreenRect($mon.left, $mon.top, $mon.width, $mon.height)
+        } else {
+          $m = [OSK]::MarkScreen()
+        }
         $mk = [pscustomobject]@{ left = $m[0]; top = $m[1]; width = $m[2]; height = $m[3] }
       }
       $hwnd = [OSK]::ForegroundLong()
@@ -1147,17 +1776,33 @@ function Handle-Request($req) {
       }
     }
     'capture' {
-      $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-      $bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+      if ($null -ne $req.rect -and @($req.rect).Count -ge 4) {
+        $cx = [int]$req.rect[0]; $cy = [int]$req.rect[1]; $cw = [int]$req.rect[2]; $ch = [int]$req.rect[3]
+      } elseif ($null -ne $req.monitor) {
+        $mon = Resolve-MonitorSpec $req.monitor (Get-ForegroundInfo)
+        $cx = [int]$mon.left; $cy = [int]$mon.top; $cw = [int]$mon.width; $ch = [int]$mon.height
+      } else {
+        $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+        $cx = [int]$b.X; $cy = [int]$b.Y; $cw = [int]$b.Width; $ch = [int]$b.Height
+      }
+      $bmp = New-Object System.Drawing.Bitmap($cw, $ch, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
       $g = [System.Drawing.Graphics]::FromImage($bmp)
-      $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+      $g.CopyFromScreen($cx, $cy, 0, 0, (New-Object System.Drawing.Size($cw, $ch)))
       $g.Dispose()
       $bmp.Save([string]$req.file, [System.Drawing.Imaging.ImageFormat]::Png)
       $bmp.Dispose()
-      return [pscustomobject]@{ left = $b.X; top = $b.Y; width = $b.Width; height = $b.Height }
+      return [pscustomobject]@{ left = $cx; top = $cy; width = $cw; height = $ch }
     }
     'mark' {
-      $r = [OSK]::MarkScreen()
+      $r = $null
+      if ($null -ne $req.rect -and @($req.rect).Count -ge 4) {
+        $r = [OSK]::MarkScreenRect([int]$req.rect[0], [int]$req.rect[1], [int]$req.rect[2], [int]$req.rect[3])
+      } elseif ($null -ne $req.monitor) {
+        $mon = Resolve-MonitorSpec $req.monitor (Get-ForegroundInfo)
+        $r = [OSK]::MarkScreenRect($mon.left, $mon.top, $mon.width, $mon.height)
+      } else {
+        $r = [OSK]::MarkScreen()
+      }
       return [pscustomobject]@{ left = $r[0]; top = $r[1]; width = $r[2]; height = $r[3] }
     }
     'diffmark' {
@@ -1181,45 +1826,104 @@ function Handle-Request($req) {
     'snap' {
       $maxEdge = 1024; if ($req.maxEdge) { $maxEdge = [int]$req.maxEdge }
       $quality = 68; if ($req.quality) { $quality = [int]$req.quality }
+      $fgSnap = Get-ForegroundInfo
+      $mon = Resolve-MonitorSpec $req.monitor $fgSnap
+      $mons = @($mon.monitors)
+      $monOut = [pscustomobject]@{
+        index = [int]$mon.index; name = [string]$mon.name; primary = [bool]$mon.primary; mode = [string]$mon.mode
+        left = [int]$mon.left; top = [int]$mon.top; width = [int]$mon.width; height = [int]$mon.height
+      }
       if ($req.numbers) {
-        $items = @(Get-NumberedItems 30)
-        $xs = New-Object 'System.Collections.Generic.List[int]'
-        $ys = New-Object 'System.Collections.Generic.List[int]'
-        $ws = New-Object 'System.Collections.Generic.List[int]'
-        $hs = New-Object 'System.Collections.Generic.List[int]'
-        $ids = New-Object 'System.Collections.Generic.List[int]'
-        foreach ($it in $items) {
-          $xs.Add([int]$it.x); $ys.Add([int]$it.y); $ws.Add([int]$it.w); $hs.Add([int]$it.h); $ids.Add([int]$it.id)
+        $cropMode = 'auto'
+        if ($req.crop -eq 'full' -or $req.crop -eq $false) { $cropMode = 'full' }
+        elseif ($req.crop -eq 'window') { $cropMode = 'window' }
+        # "auto" crop follows the implicit foreground monitor. When the caller
+        # explicitly asks for a monitor (primary/all/1..N), show that whole
+        # region instead of silently cropping it to the foreground window.
+        $explicitMon = $false
+        if ($null -ne $req.monitor) {
+          $mraw = ([string]$req.monitor).Trim().ToLowerInvariant()
+          if ($mraw -ne '' -and $mraw -ne 'auto' -and $mraw -ne 'foreground' -and $mraw -ne 'fg') { $explicitMon = $true }
         }
-        $bytes = [OSK]::SnapJpegMarked($maxEdge, $quality, $xs.ToArray(), $ys.ToArray(), $ws.ToArray(), $hs.ToArray(), $ids.ToArray())
+        if ($explicitMon -and $cropMode -eq 'auto') { $cropMode = 'full' }
+        $cap = Get-CaptureRect $fgSnap $cropMode $mon
+        # Capture on a worker thread; UIA scan below runs concurrently on this thread.
+        [OSK]::SnapStart([int]$cap.x, [int]$cap.y, [int]$cap.w, [int]$cap.h)
+        $prevList = @()
+        if ($null -ne $req.prevItems) { $prevList = @($req.prevItems) }
+        $reuse = $req.reuse
+        # Always rescan UIA so focus/name/enabled changes are not missed by the
+        # screenshot reuse check; reuse now only skips JPEG rendering/attachment.
+        $items = @(Get-NumberedItems 30 $cap)
+        $items = @(Assign-StableIds $items $prevList)
+        $vis = ''
+        try { $vis = [OSK]::SnapPendingHash() } catch {}
+        $pixelHash = ''
+        try { $pixelHash = [OSK]::SnapPendingExactHash() } catch {}
+        $itemsSig = Get-ItemsSignature $items
         $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-        $nw = $b.Width; $nh = $b.Height
+        $nw = [int]$cap.w; $nh = [int]$cap.h
         if ([Math]::Max($nw, $nh) -gt $maxEdge) {
           $sc = [double]$maxEdge / [Math]::Max($nw, $nh)
-          $nw = [Math]::Max(2, [int][Math]::Round($b.Width * $sc))
-          $nh = [Math]::Max(2, [int][Math]::Round($b.Height * $sc))
+          $nw = [Math]::Max(2, [int][Math]::Round([int]$cap.w * $sc))
+          $nh = [Math]::Max(2, [int][Math]::Round([int]$cap.h * $sc))
         }
-        $fgSnap = Get-ForegroundInfo
+        $unchanged = $false
+        if ($null -ne $reuse -and $reuse) {
+          $rc = $reuse.capture
+          if ($null -ne $rc -and [int]$rc.x -eq [int]$cap.x -and [int]$rc.y -eq [int]$cap.y -and [int]$rc.w -eq [int]$cap.w -and [int]$rc.h -eq [int]$cap.h -and
+              $pixelHash -and (-not $pixelHash.StartsWith('err:')) -and [string]$reuse.pixelHash -eq $pixelHash -and
+              [string]$reuse.visualHash -eq $vis -and [string]$reuse.itemsSig -eq $itemsSig -and
+              [string]$reuse.hwnd -eq "$($fgSnap.hwnd)" -and [string]$reuse.title -eq [string]$fgSnap.title -and
+              ([string]$reuse.monitorIndex -eq '' -or [int]$reuse.monitorIndex -eq [int]$mon.index)) {
+            $unchanged = $true
+          }
+        }
+        $jpeg = ''; $bytes = 0
+        if ($unchanged) {
+          [OSK]::SnapPendingClear()
+        } else {
+          $xs = New-Object 'System.Collections.Generic.List[int]'
+          $ys = New-Object 'System.Collections.Generic.List[int]'
+          $ws = New-Object 'System.Collections.Generic.List[int]'
+          $hs = New-Object 'System.Collections.Generic.List[int]'
+          $ids = New-Object 'System.Collections.Generic.List[int]'
+          foreach ($it in $items) {
+            $xs.Add([int]$it.x); $ys.Add([int]$it.y); $ws.Add([int]$it.w); $hs.Add([int]$it.h); $ids.Add([int]$it.id)
+          }
+          $rendered = [OSK]::SnapPendingJpeg($maxEdge, $quality, $xs.ToArray(), $ys.ToArray(), $ws.ToArray(), $hs.ToArray(), $ids.ToArray())
+          if ($rendered -and $rendered.StartsWith('ERR:')) {
+            $fb = [OSK]::SnapJpegMarked([int]$cap.x, [int]$cap.y, [int]$cap.w, [int]$cap.h, $maxEdge, $quality, $xs.ToArray(), $ys.ToArray(), $ws.ToArray(), $hs.ToArray(), $ids.ToArray())
+            $jpeg = [Convert]::ToBase64String($fb); $bytes = $fb.Length
+          } else {
+            $rp = $rendered.Split(',', 3)
+            $nw = [int]$rp[0]; $nh = [int]$rp[1]; $jpeg = $rp[2]; $bytes = $jpeg.Length
+          }
+        }
         return [pscustomobject]@{
-          jpeg = [Convert]::ToBase64String($bytes); bytes = $bytes.Length;
-          items = @($items);
+          jpeg = $jpeg; bytes = $bytes; unchanged = $unchanged;
+          items = @($items); itemsSig = $itemsSig; visualHash = $vis; pixelHash = $pixelHash;
+          capture = $cap;
           screen = [pscustomobject]@{ left = $b.X; top = $b.Y; width = $b.Width; height = $b.Height };
+          monitor = $monOut; monitors = $mons; virtualScreen = (Get-VirtualScreenRect);
           scaled = [pscustomobject]@{ width = $nw; height = $nh };
           foreground = $fgSnap
         }
       }
-      $bytes = [OSK]::SnapJpeg($maxEdge, $quality)
+      $bytes = [OSK]::SnapJpegRect([int]$mon.left, [int]$mon.top, [int]$mon.width, [int]$mon.height, $maxEdge, $quality)
       $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-      $nw = $b.Width; $nh = $b.Height
+      $cap = [pscustomobject]@{ x = [int]$mon.left; y = [int]$mon.top; w = [int]$mon.width; h = [int]$mon.height; mode = 'full' }
+      $nw = [int]$mon.width; $nh = [int]$mon.height
       if ([Math]::Max($nw, $nh) -gt $maxEdge) {
         $sc = [double]$maxEdge / [Math]::Max($nw, $nh)
-        $nw = [Math]::Max(2, [int][Math]::Round($b.Width * $sc))
-        $nh = [Math]::Max(2, [int][Math]::Round($b.Height * $sc))
+        $nw = [Math]::Max(2, [int][Math]::Round($nw * $sc))
+        $nh = [Math]::Max(2, [int][Math]::Round($nh * $sc))
       }
-      $fgSnap = Get-ForegroundInfo
       return [pscustomobject]@{
         jpeg = [Convert]::ToBase64String($bytes); bytes = $bytes.Length;
+        capture = $cap;
         screen = [pscustomobject]@{ left = $b.X; top = $b.Y; width = $b.Width; height = $b.Height };
+        monitor = $monOut; monitors = $mons; virtualScreen = (Get-VirtualScreenRect);
         scaled = [pscustomobject]@{ width = $nw; height = $nh };
         foreground = $fgSnap
       }
@@ -1312,7 +2016,13 @@ function Handle-Request($req) {
     }
     'ocr' {
       $maxEdge = 1024; if ($req.maxEdge) { $maxEdge = [int]$req.maxEdge }
-      return (Ocr-Screen $maxEdge)
+      $ocrRect = $null
+      if ($null -ne $req.rect) { $ocrRect = $req.rect }
+      elseif ($null -ne $req.monitor) {
+        $mon = Resolve-MonitorSpec $req.monitor (Get-ForegroundInfo)
+        $ocrRect = @($mon.left, $mon.top, $mon.width, $mon.height)
+      }
+      return (Ocr-Screen $maxEdge $ocrRect)
     }
     'focus' {
       $hwnd = [OSK]::ForegroundLong()

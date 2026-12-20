@@ -112,8 +112,9 @@ function doubaoPath() {
 }
 
 export class WindowsDriver {
-  constructor({ dataDir, slow = false, platform = process.platform } = {}) {
+  constructor({ dataDir, slow = false, platform = process.platform, spawnImpl = spawn } = {}) {
     this.dataDir = dataDir
+    this.spawnImpl = spawnImpl
     this.framesDir = join(dataDir, 'frames')
     this.slow = slow
     this.platform = platform
@@ -125,17 +126,37 @@ export class WindowsDriver {
     this.infoCache = null
     this.jpegCache = new Map()
     this.cancelled = false
+    this.cancelReason = null
+    this.suppressBorrow = false
   }
 
   async start() {
     if (this.child) return
+    this.cancelled = false
+    this.cancelReason = null
+    this.suppressBorrow = false
+    this.stderr = ''
+    this.infoCache = null
     mkdirSync(this.framesDir, { recursive: true })
-    const child = spawn(
+    const child = this.spawnImpl(
       powershellPath(),
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', hostScript],
       { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
     )
     this.child = child
+    // A spawn failure (powershell missing / permission denied) emits 'error' on
+    // the ChildProcess. Without this listener Node would crash the whole DSH
+    // process; treat it like a dead host so start() rejects and can be retried.
+    child.on('error', (err) => {
+      if (this.child !== child) return
+      this.abortHost(`desktop helper error: ${err?.message || err}`)
+    })
+    // Never let an EPIPE/EPIPE-like stdin error surface as an uncaught exception;
+    // treat it like a dead host so the next call cold-starts a new helper.
+    child.stdin?.on('error', (err) => {
+      if (this.child !== child) return
+      this.abortHost(`desktop helper stdin error: ${err?.message || err}`)
+    })
     child.stderr.on('data', (chunk) => {
       this.stderr = (this.stderr + chunk.toString()).slice(-4000)
     })
@@ -156,32 +177,91 @@ export class WindowsDriver {
       else waiter.reject(Error(message.error || 'desktop helper failed'))
     })
     child.on('exit', (code) => {
+      // A stale child that was already replaced (stop()/abortHost() followed by
+      // a cold start) must never fail waiters that belong to the new helper.
+      if (this.child !== child) return
       this.child = null
-      for (const waiter of this.pending.values()) waiter.reject(Error(`desktop helper exited (${code}) ${this.stderr.trim().slice(-400)}`))
+      const reason = `desktop helper exited (${code}) ${this.stderr.trim().slice(-400)}`
+      // A crash or external kill leaves the host unusable; ensureDriver() must
+      // cold-start a new helper instead of reusing a dead handle.
+      this.cancelled = true
+      this.cancelReason = reason
+      const waiters = [...this.pending.values()]
       this.pending.clear()
+      for (const waiter of waiters) {
+        try { waiter.reject(Error(reason)) } catch {}
+      }
     })
-    await this.call('info')
+    try {
+      await this.call('info')
+    } catch (e) {
+      // Startup handshake failed (RPC error, timeout or spawn error): never
+      // leave the spawned PowerShell host running orphaned behind this crash.
+      const msg = String(e?.message || e)
+      if (!this.cancelled) this.abortHost(`desktop helper init failed: ${msg}`)
+      else if (this.child) this.stop()
+      throw (e instanceof Error ? e : Error(msg))
+    }
   }
 
   stop() {
     const child = this.child
     this.child = null
+    // A direct stop (dispose / restart) must also mark the driver dead;
+    // otherwise ensureDriver() keeps reusing the cached bounds with no helper.
+    // abortHost() already set its own reason/cancelled flag before calling us.
+    if (!this.cancelled) {
+      this.cancelled = true
+      this.cancelReason = 'desktop helper stopped'
+    }
+    if (child) {
+      // stop() can be called directly (plugin dispose / restart). Reject and
+      // clear waiters here because the exit event of a detached child ignores
+      // stale children and would otherwise leave these promises pending.
+      const waiters = [...this.pending.values()]
+      this.pending.clear()
+      const err = Error('desktop helper stopped')
+      for (const waiter of waiters) {
+        try { waiter.reject(err) } catch {}
+      }
+    }
     try {
       child?.stdin?.end()
       child?.kill()
     } catch {}
   }
 
+  // Mark the current PowerShell host dead, kill it immediately and fail every
+  // queued RPC. The next ensureDriver() sees driver.cancelled and cold-starts.
+  abortHost(reason = 'desktop helper aborted') {
+    const msg = String(reason || 'desktop helper aborted')
+    this.cancelled = true
+    this.cancelReason = msg
+    const waiters = [...this.pending.values()]
+    this.pending.clear()
+    this.stop()
+    const err = Error(msg)
+    for (const waiter of waiters) {
+      try { waiter.reject(err) } catch {}
+    }
+  }
+
   // Abort every in-flight RPC immediately (used by the independent HUD/Esc
   // emergency stop so a slow or stuck win-host call cannot keep the live run
   // alive or chain further actions).
   cancelPending(reason = 'Cancelled') {
-    const err = Error(String(reason || 'Cancelled'))
+    const msg = String(reason || 'Cancelled')
+    const err = Error(msg)
     const waiters = [...this.pending.values()]
     this.pending.clear()
+    this.suppressBorrow = true
+    // The PowerShell host is single-threaded: cancelling while any RPC is in
+    // flight may leave it stuck on that request (InvokePattern, UIA, ...).
+    // Mark it for restart so the next call gets a fresh helper instead of
+    // hanging until the next RPC timeout.
     if (waiters.length) {
-      this.cancelled = true // host may still be stuck on that RPC; restart before next run
-      this.cancelReason = String(reason || 'Cancelled')
+      this.cancelled = true
+      this.cancelReason = msg
     }
     for (const waiter of waiters) {
       try { waiter.reject(err) } catch {}
@@ -195,13 +275,30 @@ export class WindowsDriver {
     const payload = JSON.stringify({ id, action, ...args })
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        if (this.pending.delete(id)) reject(Error(`desktop helper timed out: ${action}`))
+        if (!this.pending.has(id)) return
+        // The PowerShell host processes stdin synchronously on one thread: a
+        // timed-out RPC (hung InvokePattern/UIA scan) can block every later call
+        // forever. Mark the host dead, kill it and fail all waiters so the next
+        // ensureDriver() cold-starts a fresh helper.
+        this.abortHost(`desktop helper timed out: ${action} — restarting helper`)
       }, timeoutMs)
       this.pending.set(id, {
+        action,
+        startedAt: Date.now(),
         resolve: (value) => { clearTimeout(timer); resolve(value) },
         reject: (error) => { clearTimeout(timer); reject(error) },
       })
-      this.child.stdin.write(payload + '\n')
+      try {
+        this.child.stdin.write(payload + '\n')
+      } catch (e) {
+        // Write failed synchronously (binary already dead / stdin closed):
+        // remove our waiter + timer and fail the host so nothing is left behind.
+        this.pending.delete(id)
+        clearTimeout(timer)
+        const reason = `desktop helper write failed (${action}): ${e?.message || e}`
+        this.abortHost(reason)
+        reject(Error(this.cancelReason || reason))
+      }
     })
   }
 
@@ -228,8 +325,24 @@ export class WindowsDriver {
   // One-shot lightweight state for batch reflection: optional in-memory mark,
   // foreground/focus, and optionally a fresh UIA scan (skipped when the caller
   // reuses the observation from the latest screenshot).
-  async state({ mark = false, uia = true, maxItems = 64, maxNodes = 320 } = {}) {
-    return this.call('state', { mark, uia, maxItems, maxNodes }, 20000)
+  async state({ mark = false, uia = true, maxItems = 64, maxNodes = 320, markRect = null } = {}) {
+    const r = markRect
+    const mr = Array.isArray(r) ? r : (r && typeof r === 'object' ? [r.x, r.y, r.width, r.height] : null)
+    return this.call('state', { mark, uia, maxItems, maxNodes, ...(mr ? { markRect: mr.map((n) => Math.round(Number(n) || 0)) } : {}) }, 20000)
+  }
+
+  // Validate a target window by HWND / PID / title. Returns
+  // {exists, visible, iconic, foreground, hwnd, pid, title, process, exe, exePath, rect, dpi}.
+  async window(target = {}) {
+    const spec = (target && typeof target === 'object') ? target : { hwnd: target }
+    const payload = {}
+    if (spec.hwnd != null && String(spec.hwnd).trim() !== '') payload.hwnd = String(spec.hwnd).trim()
+    if (spec.pid != null && Number(spec.pid) > 0) payload.pid = Math.trunc(Number(spec.pid))
+    if (spec.title != null && String(spec.title).trim() !== '') payload.title = String(spec.title).trim()
+    if (!payload.hwnd && !payload.pid && !payload.title) {
+      return { exists: false, visible: false, iconic: false, foreground: false, hwnd: '0', title: '', pid: 0, process: '', exe: '', exePath: '', rect: [0, 0, 0, 0], dpi: 0, reason: 'empty-target' }
+    }
+    return this.call('window', payload, 5000)
   }
 
   // After launching an app/URL, wait until a different window (or a new title)
@@ -300,11 +413,12 @@ export class WindowsDriver {
   // before physical input, then put them back after the step (unless a menu,
   // dialog or new window opened and needs to stay in front).
   async borrowBegin(targetHwnd = null) {
+    this.suppressBorrow = false
     return this.call('borrow_begin', targetHwnd ? { targetHwnd: String(targetHwnd) } : {}, 8000)
   }
 
   async borrowEnd() {
-    if (this.cancelled) return null
+    if (this.cancelled || this.suppressBorrow) return null
     try {
       return await this.call('borrow_end', {}, 8000)
     } catch {
@@ -313,7 +427,7 @@ export class WindowsDriver {
   }
 
   async borrowRelease() {
-    if (this.cancelled) return null
+    if (this.cancelled || this.suppressBorrow) return null
     try {
       return await this.call('borrow_release', {}, 8000)
     } catch {
@@ -321,11 +435,14 @@ export class WindowsDriver {
     }
   }
 
-  // Windows built-in OCR of the primary screen. Returns physical-pixel line
-  // boxes {lines:[{text,x,y,w,h}], screen:{left,top,width,height}} or null.
-  async ocr({ maxEdge = 1024 } = {}) {
+  // Windows built-in OCR of a screen rectangle (absolute desktop pixels).
+  // Returns physical-pixel line boxes {lines:[{text,x,y,w,h}], screen:{...}} or null.
+  async ocr({ maxEdge = 1024, rect = null } = {}) {
     try {
-      const out = await this.call('ocr', { maxEdge }, 15000)
+      const r = rect && typeof rect === 'object'
+        ? { rect: [Math.round(rect.x ?? rect.left ?? 0), Math.round(rect.y ?? rect.top ?? 0), Math.round(rect.width ?? rect.w ?? 0), Math.round(rect.height ?? rect.h ?? 0)] }
+        : {}
+      const out = await this.call('ocr', { maxEdge, ...r }, 15000)
       if (!out || !Array.isArray(out.lines)) return null
       return out
     } catch {
@@ -377,10 +494,13 @@ export class WindowsDriver {
     }
   }
 
-  // In-memory before/after frames for fast verification: mark = grab the screen into the
-  // helper's memory; diffMark = grab again and diff (no PNG encode, no disk, one RPC).
-  async markScreen() {
-    return this.call('mark', {}, 15000)
+  // Grab a desktop rectangle (absolute physical pixels) into the helper's memory.
+  async markScreen({ rect = null, monitor = null } = {}) {
+    const payload = {}
+    if (rect && typeof rect === 'object') {
+      payload.rect = [rect.x ?? rect.left ?? 0, rect.y ?? rect.top ?? 0, rect.width ?? rect.w ?? 0, rect.height ?? rect.h ?? 0].map((n) => Math.round(Number(n) || 0))
+    } else if (monitor != null) payload.monitor = monitor
+    return this.call('mark', payload, 15000)
   }
 
   async diffMark(rect) {
@@ -391,16 +511,45 @@ export class WindowsDriver {
     return { mismatch: !!out.mismatch, changed, total, ratio: total ? changed / total : 1 }
   }
 
-  // Live-mode snapshot: in-memory downscaled JPEG of the primary screen (no disk write).
+  // Live-mode snapshot: in-memory downscaled JPEG (no disk write).
+  // monitor: "auto" (foreground window's monitor), "primary", "all" (virtual
+  // desktop) or a 1-based monitor index; null keeps the host default (primary).
   // numbers:true asks the host to scan UIA and draw numbered Set-of-Mark badges
   // for the first ≤30 actionable controls, returning the items alongside the JPEG.
-  async snap({ maxEdge = 1024, quality = 68, numbers = false } = {}) {
-    const out = await this.call('snap', { maxEdge, quality, ...(numbers ? { numbers: true } : {}) }, 20000)
+  async snap({ maxEdge = 1024, quality = 68, numbers = false, crop = null, prevItems = null, reuse = null, monitor = null } = {}) {
+    const payload = { maxEdge, quality }
+    if (numbers) payload.numbers = true
+    if (crop) payload.crop = crop
+    if (monitor != null && String(monitor).trim() !== '') payload.monitor = String(monitor).trim()
+    if (Array.isArray(prevItems) && prevItems.length) {
+      payload.prevItems = prevItems.slice(0, 60).map((it) => ({
+        id: it.id, name: it.name, role: it.role,
+        x: it.x, y: it.y, w: it.w, h: it.h,
+        focused: it.focused === true,
+        invoke: it.invoke === true,
+        settable: it.settable === true,
+        sensitive: it.sensitive === true,
+        isPassword: it.isPassword === true,
+        ...(it.automationId ? { automationId: it.automationId } : {}),
+        ...(it.iid ? { iid: it.iid } : {}),
+        ...(it.source ? { source: it.source } : {}),
+      }))
+    }
+    if (reuse && typeof reuse === 'object') payload.reuse = reuse
+    const out = await this.call('snap', payload, 20000)
     return {
-      jpeg: Buffer.from(out.jpeg, 'base64'),
+      jpeg: out.jpeg ? Buffer.from(out.jpeg, 'base64') : null,
+      unchanged: out.unchanged === true,
       bytes: out.bytes,
       ...(Array.isArray(out.items) ? { items: out.items } : {}),
+      ...(out.itemsSig ? { itemsSig: out.itemsSig } : {}),
+      ...(out.visualHash ? { visualHash: out.visualHash } : {}),
+      ...(out.pixelHash ? { pixelHash: out.pixelHash } : {}),
+      ...(out.capture ? { capture: out.capture } : {}),
       ...(out.screen ? { screen: out.screen } : {}),
+      ...(out.monitor ? { monitor: out.monitor } : {}),
+      ...(Array.isArray(out.monitors) ? { monitors: out.monitors } : {}),
+      ...(out.virtualScreen ? { virtualScreen: out.virtualScreen } : {}),
       ...(out.scaled ? { scaledWidth: out.scaled.width, scaledHeight: out.scaled.height } : {}),
       ...(out.foreground ? { foreground: out.foreground } : {}),
     }
@@ -410,7 +559,7 @@ export class WindowsDriver {
     return this.call('crop', { png, out, x: rectPx.x, y: rectPx.y, w: rectPx.w, h: rectPx.h })
   }
 
-  // Enlarged JPEG of one screen rectangle (primary-screen physical pixels),
+  // Enlarged JPEG of one screen rectangle (absolute desktop physical pixels, any monitor),
   // returned in memory so the live loop can show small text/controls up close.
   async zoom({ rect, maxEdge = 1024, quality = 88 } = {}) {
     const r = rect || {}
@@ -433,15 +582,27 @@ export class WindowsDriver {
 
   async type(text) {
     if (!text) return
-    // Send in bounded chunks so a huge string never overflows the helper pipe line.
-    for (let i = 0; i < text.length; i += 4000) {
-      await this.call('type', { text: text.slice(i, i + 4000) }, 60000)
+    // Send in bounded chunks so a huge string never overflows the helper pipe
+    // line. Never cut a UTF-16 surrogate pair across chunk boundaries.
+    for (let i = 0; i < text.length;) {
+      let end = Math.min(i + 4000, text.length)
+      if (end < text.length) {
+        const code = text.charCodeAt(end - 1)
+        if (code >= 0xd800 && code <= 0xdbff) end -= 1
+      }
+      if (end <= i) end = Math.min(i + 4002, text.length)
+      await this.call('type', { text: text.slice(i, end) }, 60000)
+      i = end
     }
   }
 
-  async captureFrame() {
+  async captureFrame({ rect = null, monitor = null } = {}) {
     const file = join(this.framesDir, `frame-${Date.now()}-${this.frameSeq++}.png`)
-    const out = await this.call('capture', { file }, 30000)
+    const payload = { file }
+    if (rect && typeof rect === 'object') {
+      payload.rect = [rect.x ?? rect.left ?? 0, rect.y ?? rect.top ?? 0, rect.width ?? rect.w ?? 0, rect.height ?? rect.h ?? 0].map((n) => Math.round(Number(n) || 0))
+    } else if (monitor != null) payload.monitor = monitor
+    const out = await this.call('capture', payload, 30000)
     this.pruneFrames()
     return { png: file, left: out.left, top: out.top, width: out.width, height: out.height, at: performance.now() }
   }
@@ -486,6 +647,8 @@ export class WindowsDriver {
   async openProgram(name) {
     // URLs and absolute paths are opened directly.
     if (/^https?:\/\//i.test(name)) {
+      // Defense in depth: this goes through `cmd /c start "" "<url>"`.
+      if (/[\u0000-\u001f\u007f"]/.test(name)) throw Error('Refusing to open a URL containing quotes or control characters.')
       await spawnDetached('cmd.exe', ['/c', 'start', '', `"${name}"`])
       return
     }

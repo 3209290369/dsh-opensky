@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
-  TakeoverHelper, applyProgress, takeoverPaths, takeoverSelftest, DEFAULT_MESSAGE_WAIT_MS,
+  TakeoverHelper, applyProgress, takeoverSelftest, DEFAULT_MESSAGE_WAIT_MS,
 } from '../takeover.js'
 
 function fakeChild() {
@@ -65,11 +65,11 @@ test('HUD helper writes state, receives an independent stop, and returns a takeo
   assert.match(calls[0].args.join(' '), /takeover\.ps1/)
   assert.equal(calls[0].opts.windowsHide, true)
   const payload = Buffer.from(calls[0].args.at(-1), 'base64').toString('utf8')
-  assert.match(payload, /takeover-state\.json/)
+  assert.match(payload, /takeover-[a-z0-9-]+-state\.json/)
 
   helper.begin('帮我在豆包发一条消息')
   helper.update({ phase: 'acting', round: 2, thought: '正在输入', action: 'click → type' }, true)
-  const paths = takeoverPaths(dir)
+  const paths = helper.paths
   let saved = JSON.parse(readFileSync(paths.state, 'utf8'))
   assert.equal(saved.active, true)
   assert.equal(saved.goal, '帮我在豆包发一条消息')
@@ -110,13 +110,43 @@ test('waitForResolution times out cleanly and resume resolution is read', async 
   const none = await helper.waitForResolution(60, null)
   assert.equal(none, null)
   assert.ok(Date.now() - t0 < 500)
-  writeFileSync(takeoverPaths(dir).resolution, JSON.stringify({
+  writeFileSync(helper.paths.resolution, JSON.stringify({
     action: 'resume', text: '', source: 'hotkey', at: Date.now(),
   }), 'utf8')
   const res = await helper.waitForResolution(100, null)
   assert.equal(res.action, 'resume')
   assert.equal(res.source, 'hotkey')
   helper.stop()
+})
+
+test('each helper run has isolated IPC files so a delayed old finish never breaks the next run', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-hud-iso-'))
+  const children = []
+  const spawnImpl = () => {
+    const c = fakeChild()
+    children.push(c)
+    return c
+  }
+  const now = () => 1700000000000
+  const h1 = new TakeoverHelper({ dataDir: dir, platform: 'win32', spawnImpl, pollMs: 15, now })
+  const h2 = new TakeoverHelper({ dataDir: dir, platform: 'win32', spawnImpl, pollMs: 15, now: () => now() + 1 })
+  await h1.start()
+  h1.begin('first')
+  assert.notEqual(h1.paths.state, h2.paths.state)
+  // Old run enters its short final-state hold, then a new run starts before
+  // the old timer fires: the new helper must not be killed or lose its files.
+  h1.finishAndStop({ phase: 'done', holdMs: 400 })
+  await h2.start()
+  h2.begin('second')
+  assert.equal(children[0].killed, true, 'previous helper process is replaced immediately')
+  await delay(120)
+  assert.equal(h2.started, true)
+  assert.equal(h2.finished, false)
+  assert.equal(existsSync(h2.paths.state), true)
+  const saved = JSON.parse(readFileSync(h2.paths.state, 'utf8'))
+  assert.equal(saved.goal, 'second')
+  assert.equal(existsSync(h1.paths.state), false)
+  h2.stop()
 })
 
 test('disabled helper never spawns and update is a no-op', async () => {
