@@ -37,13 +37,30 @@ public static class OSK {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
+  public static int Dpi(long h) { try { return (int)GetDpiForWindow(new IntPtr(h)); } catch { return 0; } }
   [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint mapType);
   [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
   [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
   [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr GetLastActivePopup(IntPtr h);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int nCmdShow);
+  [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
   [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
   [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO lii);
   [DllImport("kernel32.dll")] static extern uint GetTickCount();
+  [DllImport("user32.dll", SetLastError = true)] static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+  [DllImport("user32.dll", SetLastError = true)] static extern bool CloseDesktop(IntPtr hDesktop);
+  [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool GetUserObjectInformationW(IntPtr hObj, int nIndex, StringBuilder pvInfo, int nLength, out int lpnLengthNeeded);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref int lpdwSize);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr hObject);
 
   public static void Init() { try { SetProcessDPIAware(); } catch {} }
 
@@ -66,6 +83,7 @@ public static class OSK {
     }
     System.Threading.Thread.Sleep(40);
     mouse_event(0x0004u, 0, 0, 0, UIntPtr.Zero);
+    RememberCursor();
   }
   public static void KeyChordEx(int[] vks, int repeat, int holdMs) {
     if (repeat < 1) repeat = 1;
@@ -312,10 +330,55 @@ public static class OSK {
     }
   }
 
+  // Zoom/read-only crop: capture the requested screen rectangle and return an
+  // enlarged JPEG (fit inside maxEdge, up to 4x for very small regions). Used
+  // when small text or dense controls need a closer look without another round.
+  // Returns "outW,outH,<base64 jpeg>".
+  public static string ZoomJpeg(int rx, int ry, int rw, int rh, int maxEdge, int quality) {
+    var b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
+    int x0 = Math.Max(0, Math.Min(b.Width - 1, rx));
+    int y0 = Math.Max(0, Math.Min(b.Height - 1, ry));
+    int w0 = rw > 0 ? rw : b.Width - x0;
+    int h0 = rh > 0 ? rh : b.Height - y0;
+    if (x0 + w0 > b.Width) w0 = b.Width - x0;
+    if (y0 + h0 > b.Height) h0 = b.Height - y0;
+    if (w0 < 1) w0 = 1;
+    if (h0 < 1) h0 = 1;
+    if (maxEdge < 64) maxEdge = 64;
+    using (var full = new Bitmap(b.Width, b.Height, PixelFormat.Format24bppRgb)) {
+      using (var g = Graphics.FromImage(full)) g.CopyFromScreen(b.Location, Point.Empty, b.Size);
+      int maxDim = Math.Max(w0, h0);
+      double scale = (double)maxEdge / maxDim;
+      if (scale > 4.0) scale = 4.0;
+      int nw = Math.Max(2, (int)Math.Round(w0 * scale));
+      int nh = Math.Max(2, (int)Math.Round(h0 * scale));
+      if (Math.Max(nw, nh) > maxEdge) {
+        double s2 = (double)maxEdge / Math.Max(nw, nh);
+        nw = Math.Max(2, (int)Math.Round(nw * s2));
+        nh = Math.Max(2, (int)Math.Round(nh * s2));
+      }
+      using (var crop = new Bitmap(nw, nh, PixelFormat.Format24bppRgb)) {
+        using (var g2 = Graphics.FromImage(crop)) {
+          g2.InterpolationMode = InterpolationMode.HighQualityBicubic;
+          g2.PixelOffsetMode = PixelOffsetMode.HighQuality;
+          g2.DrawImage(full, new Rectangle(0, 0, nw, nh), new Rectangle(x0, y0, w0, h0), GraphicsUnit.Pixel);
+        }
+        ImageCodecInfo jpg = null;
+        foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.MimeType == "image/jpeg") jpg = c;
+        using (var ms = new System.IO.MemoryStream()) {
+          var ep = new EncoderParameters(1);
+          ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+          crop.Save(ms, jpg, ep);
+          return nw + "," + nh + "," + Convert.ToBase64String(ms.ToArray());
+        }
+      }
+    }
+  }
+
   public static int[] Cursor() {
     POINT p; GetCursorPos(out p); return new int[] { p.X, p.Y };
   }
-  public static void MoveTo(int x, int y) { SetCursorPos(x, y); }
+  public static void MoveTo(int x, int y) { SetCursorPos(x, y); RememberCursor(); }
 
   public static void Click(int x, int y, bool right, int count) {
     SetCursorPos(x, y);
@@ -326,6 +389,164 @@ public static class OSK {
       mouse_event(right ? 0x0010u : 0x0004u, 0, 0, 0, UIntPtr.Zero);
       if (i + 1 < count) System.Threading.Thread.Sleep(45);
     }
+    RememberCursor();
+  }
+
+  // Low-disruption borrow support: save the user's foreground window and
+  // cursor before physical input, then restore them if the action did not
+  // open a menu, dialog, or new window.
+  static IntPtr bUserFg = IntPtr.Zero, bTargetFg = IntPtr.Zero, bInvokeFg = IntPtr.Zero;
+  static bool bActive = false, bHaveOrigCursor = false, bHaveInvokeFg = false;
+  static int bOrigX = 0, bOrigY = 0, bLastX = 0, bLastY = 0;
+
+  static bool SameProcess(IntPtr a, IntPtr b) {
+    if (a == IntPtr.Zero || b == IntPtr.Zero) return false;
+    uint pa = 0, pb = 0;
+    GetWindowThreadProcessId(a, out pa);
+    GetWindowThreadProcessId(b, out pb);
+    return pa != 0 && pa == pb;
+  }
+
+  static bool HasOpenPopup(IntPtr h) {
+    try {
+      if (h != IntPtr.Zero) {
+        IntPtr p = GetLastActivePopup(h);
+        if (p != IntPtr.Zero && p != h && IsWindowVisible(p)) return true;
+      }
+      IntPtr cur = GetForegroundWindow();
+      if (cur != IntPtr.Zero) {
+        var sb = new StringBuilder(128);
+        GetClassNameW(cur, sb, sb.Capacity);
+        string cls = sb.ToString();
+        if (cls == "#32768" || cls == "ComboLBox" || cls == "DropDown" || cls.EndsWith("Popup")) return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  public static bool ForceForeground(long h) {
+    IntPtr target = new IntPtr(h);
+    if (target == IntPtr.Zero) return false;
+    if (GetForegroundWindow() == target) return true;
+    try {
+      if (IsIconic(target)) ShowWindow(target, 9);
+      IntPtr fg = GetForegroundWindow();
+      uint pid = 0;
+      uint fgThread = fg == IntPtr.Zero ? 0 : GetWindowThreadProcessId(fg, out pid);
+      uint curThread = GetCurrentThreadId();
+      bool attached = false;
+      if (fgThread != 0 && fgThread != curThread) {
+        try { attached = AttachThreadInput(curThread, fgThread, true); } catch {}
+      }
+      try {
+        BringWindowToTop(target);
+        SetForegroundWindow(target);
+        if (GetForegroundWindow() != target) {
+          keybd_event(0x12, 0, 0, UIntPtr.Zero);
+          keybd_event(0x12, 0, 2, UIntPtr.Zero);
+          SetForegroundWindow(target);
+        }
+      } finally {
+        if (attached) { try { AttachThreadInput(curThread, fgThread, false); } catch {} }
+      }
+    } catch {}
+    return GetForegroundWindow() == target;
+  }
+
+  static void RememberCursor() {
+    POINT p;
+    if (GetCursorPos(out p)) { bLastX = p.X; bLastY = p.Y; }
+  }
+
+  public static bool BorrowBegin(long targetHwnd) {
+    if (bActive) return true;
+    IntPtr curFg = GetForegroundWindow();
+    IntPtr target = new IntPtr(targetHwnd != 0 ? targetHwnd : curFg.ToInt64());
+    if (bUserFg == IntPtr.Zero) bUserFg = curFg;
+    bTargetFg = target != IntPtr.Zero ? target : curFg;
+    POINT p;
+    if (GetCursorPos(out p)) {
+      if (!bHaveOrigCursor) { bOrigX = p.X; bOrigY = p.Y; bHaveOrigCursor = true; }
+      bLastX = p.X; bLastY = p.Y;
+    }
+    bActive = true;
+    IntPtr nowFg = GetForegroundWindow();
+    if (bTargetFg != IntPtr.Zero && nowFg != bTargetFg) {
+      // If the foreground is already a popup/dialog of the target process, keep it.
+      if (!SameProcess(nowFg, bTargetFg)) ForceForeground(bTargetFg.ToInt64());
+    }
+    nowFg = GetForegroundWindow();
+    bool ok = bTargetFg == IntPtr.Zero || nowFg == bTargetFg || SameProcess(nowFg, bTargetFg);
+    if (!ok) bActive = false;
+    return ok;
+  }
+
+  // Bit flags: 1 = foreground restored, 2 = cursor restored, 4 = kept foreground (popup/new window).
+  public static int BorrowEnd() {
+    if (!bActive) return 0;
+    bActive = false;
+    RememberCursor();
+    POINT cur;
+    GetCursorPos(out cur);
+    IntPtr fg = GetForegroundWindow();
+    bool popup = HasOpenPopup(bTargetFg) || HasOpenPopup(fg);
+    bool newWindow = fg != IntPtr.Zero && fg != bTargetFg && fg != bUserFg && !popup;
+    int flags = 0;
+    if (popup || newWindow) { flags |= 4; return flags; }
+    if (bUserFg != IntPtr.Zero) {
+      if (fg == bUserFg) { flags |= 1; bUserFg = IntPtr.Zero; }
+      else if (fg == bTargetFg || fg == IntPtr.Zero) {
+        if (ForceForeground(bUserFg.ToInt64())) { flags |= 1; bUserFg = IntPtr.Zero; }
+      }
+    }
+    if (bHaveOrigCursor) {
+      if (cur.X == bLastX && cur.Y == bLastY) {
+        SetCursorPos(bOrigX, bOrigY);
+        flags |= 2;
+      }
+      bHaveOrigCursor = false;
+    }
+    return flags;
+  }
+
+  // End of a tool call: always put the user back if we still hold their foreground/cursor.
+  public static int BorrowRelease() {
+    int flags = 0;
+    bActive = false;
+    POINT cur;
+    GetCursorPos(out cur);
+    if (bUserFg != IntPtr.Zero) {
+      if (GetForegroundWindow() == bUserFg || ForceForeground(bUserFg.ToInt64())) flags |= 1;
+      bUserFg = IntPtr.Zero;
+    }
+    if (bHaveOrigCursor) {
+      if (cur.X == bLastX && cur.Y == bLastY) {
+        SetCursorPos(bOrigX, bOrigY);
+        flags |= 2;
+      }
+      bHaveOrigCursor = false;
+    }
+    bTargetFg = IntPtr.Zero;
+    return flags;
+  }
+
+  // Background InvokePattern / ValuePattern helpers: restore the user's
+  // foreground only if the framework raised the target window and no popup opened.
+  public static void RememberInvokeForeground() {
+    bInvokeFg = GetForegroundWindow();
+    bHaveInvokeFg = true;
+  }
+
+  public static void RestoreAfterBackground(long targetHwnd) {
+    if (!bHaveInvokeFg) return;
+    bHaveInvokeFg = false;
+    IntPtr orig = bInvokeFg;
+    IntPtr target = new IntPtr(targetHwnd);
+    IntPtr cur = GetForegroundWindow();
+    if (orig == IntPtr.Zero || cur == orig) return;
+    if (HasOpenPopup(target)) return;
+    bool isTarget = target != IntPtr.Zero && (cur == target || SameProcess(cur, target));
+    if (isTarget && !HasOpenPopup(cur)) ForceForeground(orig.ToInt64());
   }
 
   // Opensky: mouse_event(MOUSEEVENTF_WHEEL, 0, 0, -dy). Positive dy scrolls down.
@@ -387,6 +608,27 @@ public static class OSK {
     RECT r; if (!GetWindowRect(new IntPtr(h), out r)) return new int[] { 0, 0, 0, 0 };
     return new int[] { r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top };
   }
+  public static string InputDesktopName() {
+    IntPtr h = OpenInputDesktop(0, false, 0x0001);
+    if (h == IntPtr.Zero) return "";
+    try {
+      var sb = new StringBuilder(256);
+      int need;
+      if (!GetUserObjectInformationW(h, 2, sb, sb.Capacity, out need)) return "";
+      return sb.ToString();
+    } catch { return ""; } finally { CloseDesktop(h); }
+  }
+  public static string ProcessPath(int pid) {
+    if (pid <= 0) return "";
+    IntPtr h = OpenProcess(0x1000, false, (uint)pid);
+    if (h == IntPtr.Zero) return "";
+    try {
+      var sb = new StringBuilder(1024);
+      int cap = sb.Capacity;
+      if (!QueryFullProcessImageNameW(h, 0, sb, ref cap)) return "";
+      return sb.ToString();
+    } catch { return ""; } finally { CloseHandle(h); }
+  }
 
   public static string DiffPng(string a, string b, int rx, int ry, int rw, int rh) {
     using (var A = new Bitmap(a))
@@ -437,6 +679,63 @@ public static class OSK {
       }
     }
   }
+
+  // Capture the primary screen, downscale, draw numbered boxes/badges, return JPEG bytes.
+  public static byte[] SnapJpegMarked(int maxEdge, int quality, int[] xs, int[] ys, int[] ws, int[] hs, int[] ids) {
+    var b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
+    using (var full = new Bitmap(b.Width, b.Height, PixelFormat.Format24bppRgb)) {
+      using (var g = Graphics.FromImage(full)) g.CopyFromScreen(b.Location, Point.Empty, b.Size);
+      int nw = b.Width, nh = b.Height;
+      if (Math.Max(nw, nh) > maxEdge) {
+        double s = (double)maxEdge / Math.Max(nw, nh);
+        nw = Math.Max(2, (int)Math.Round(b.Width * s)); nh = Math.Max(2, (int)Math.Round(b.Height * s));
+      }
+      using (var small = new Bitmap(nw, nh, PixelFormat.Format24bppRgb))
+      using (var g2 = Graphics.FromImage(small)) {
+        g2.InterpolationMode = InterpolationMode.Bilinear;
+        g2.DrawImage(full, 0, 0, nw, nh);
+        if (xs != null && ids != null && xs.Length > 0) {
+          g2.SmoothingMode = SmoothingMode.AntiAlias;
+          g2.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+          double sx = (double)nw / b.Width, sy = (double)nh / b.Height;
+          int count = Math.Min(ids.Length, Math.Min(xs.Length, Math.Min(ys.Length, Math.Min(ws.Length, hs.Length))));
+          float fontSize = Math.Max(9f, Math.Min(15f, nw / 78f));
+          using (var font = new Font("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel))
+          using (var boxPen = new Pen(Color.FromArgb(235, 23, 99, 230), 2f))
+          using (var badgeBrush = new SolidBrush(Color.FromArgb(250, 23, 99, 230)))
+          using (var borderPen = new Pen(Color.White, 1f))
+          using (var labelBrush = new SolidBrush(Color.White))
+          using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) {
+            for (int i = 0; i < count; i++) {
+              int rx = (int)Math.Round((xs[i] - b.X) * sx);
+              int ry = (int)Math.Round((ys[i] - b.Y) * sy);
+              int rw = Math.Max(2, (int)Math.Round(ws[i] * sx));
+              int rh = Math.Max(2, (int)Math.Round(hs[i] * sy));
+              rx = Math.Max(0, Math.Min(nw - 2, rx)); ry = Math.Max(0, Math.Min(nh - 2, ry));
+              rw = Math.Max(2, Math.Min(rw, nw - rx)); rh = Math.Max(2, Math.Min(rh, nh - ry));
+              g2.DrawRectangle(boxPen, rx, ry, rw, rh);
+              string txt = ids[i].ToString();
+              int bw = (int)Math.Ceiling(g2.MeasureString(txt, font).Width) + 6;
+              int bh = (int)Math.Ceiling((double)font.Height) + 2;
+              int bx = Math.Max(0, Math.Min(nw - bw, rx));
+              int by = ry - bh >= 0 ? ry - bh : ry;
+              g2.FillRectangle(badgeBrush, bx, by, bw, bh);
+              g2.DrawRectangle(borderPen, bx, by, bw, bh);
+              g2.DrawString(txt, font, labelBrush, new RectangleF(bx, by, bw, bh), sf);
+            }
+          }
+        }
+        ImageCodecInfo jpg = null;
+        foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.MimeType == "image/jpeg") jpg = c;
+        using (var ms = new System.IO.MemoryStream()) {
+          var ep = new EncoderParameters(1);
+          ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+          small.Save(ms, jpg, ep);
+          return ms.ToArray();
+        }
+      }
+    }
+  }
 }
 '@
 Add-Type -TypeDefinition $cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
@@ -476,32 +775,67 @@ function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd) {
           $role = ($cur.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower()
           $name = $cur.Name
           if (-not $name -or $name.Trim().Length -eq 0) { try { $name = $cur.HelpText } catch {} }
-          if (-not $name -or $name.Trim().Length -eq 0) { try { $name = $cur.AutomationId } catch {} }
           $editable = ($role -eq 'edit' -or $role -eq 'document' -or $role -eq 'combobox')
-          if ((-not $name -or $name.Trim().Length -eq 0) -and $editable) { $name = 'Text input' }
-          if ($name -and $name.Trim().Length -gt 0 -and $name.Length -le 96) {
+          $sensitive = $false
+          try { $sensitive = [bool]$cur.IsPassword } catch {}
+          if (-not $sensitive -and ($role -eq 'edit' -or $role -eq 'document')) {
+            $aidProbe = ''
+            try { $aidProbe = [string]$cur.AutomationId } catch {}
+            if ($aidProbe -match '(?i)pass(?:word|wd|code)?|pwd|\u5bc6\u7801|\u5bc6\u78bc') { $sensitive = $true }
+            elseif ($name -and $name -match '(?i)^\s*(?:password|passwd|pwd|\u5bc6\u7801|\u5bc6\u78bc|\u53e3\u4ee4|passcode|pin)\s*$') { $sensitive = $true }
+          }
+          if (-not $name -or $name.Trim().Length -eq 0) {
+            if ($editable) {
+              if ($sensitive) { $name = 'Password field' } else { $name = 'Text input' }
+            } else {
+              try { $name = $cur.AutomationId } catch {}
+            }
+          }
+          $displayName = ''
+          if ($name -and $name.Trim().Length -gt 0) {
+            $displayName = ($name -replace '\s+', ' ').Trim()
+            if ($sensitive) {
+              $baseName = ($displayName -replace '\s*\[(?:password field|sensitive)[^\]]*\]\s*$', '').Trim()
+              if ($baseName -match '(?i)^(?:password|passwd|pwd|\u5bc6\u7801|\u5bc6\u78bc|\u53e3\u4ee4|passcode|pin|text input)$') {
+                $displayName = "$baseName [password field - input blocked]"
+              } else {
+                $displayName = 'Password field [password field - input blocked]'
+              }
+              if ($displayName.Length -gt 96) { $displayName = $displayName.Substring(0, 96) }
+            } elseif ($displayName.Length -gt 96) {
+              $displayName = ''
+            }
+          }
+          if ($displayName.Length -gt 0) {
             $focused = $false
             try { $focused = [bool]$cur.HasKeyboardFocus } catch {}
-            # Direct activation: only query InvokePattern on control types that
-            # normally implement it, and remember the element for an "invoke" RPC.
+            # Direct activation: remember InvokePattern-capable controls for an
+            # "invoke" RPC, and ValuePattern-capable edits for background "setvalue".
             $canInvoke = $false
-            $iid = $null
+            $canSet = $false
             if ($role -match '^(button|checkbox|radiobutton|menuitem|tabitem|splitbutton|hyperlink|listitem|treeitem|dataitem|togglebutton|pane|custom)$') {
               try {
                 $pat = $child.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-                if ($null -ne $pat) {
-                  $canInvoke = $true
-                  $script:uiaSeq++
-                  $iid = "$($script:uiaSeq)"
-                  $script:uiaEls[$iid] = @{ el = $child; at = [DateTime]::UtcNow }
-                }
+                if ($null -ne $pat) { $canInvoke = $true }
               } catch {}
             }
+            if ($editable -and -not $sensitive) {
+              try {
+                $vp = $child.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                if ($null -ne $vp) { $canSet = $true }
+              } catch {}
+            }
+            $iid = $null
+            if ($canInvoke -or $canSet) {
+              $script:uiaSeq++
+              $iid = "$($script:uiaSeq)"
+              $script:uiaEls[$iid] = @{ el = $child; at = [DateTime]::UtcNow; sensitive = $sensitive }
+            }
             [void]$result.Add([pscustomobject]@{
-              name = $name.Trim(); role = $role; focused = $focused;
+              name = $displayName; role = $role; focused = $focused;
               x = [int][Math]::Round($r.X); y = [int][Math]::Round($r.Y);
               w = [int][Math]::Round($r.Width); h = [int][Math]::Round($r.Height);
-              invoke = $canInvoke; iid = $iid
+              invoke = $canInvoke; settable = $canSet; sensitive = $sensitive; isPassword = $sensitive; iid = $iid
             })
           }
         }
@@ -511,6 +845,46 @@ function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd) {
     }
   }
   return $result
+}
+
+# Build the numbered Set-of-Mark list for a live snapshot: named, reasonable-size
+# controls inside the primary screen, de-duplicated by label + coarse position,
+# preferring InvokePattern-capable controls.
+function Get-NumberedItems([int]$maxItems) {
+  $raw = Uia-Items 300 64 0
+  $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $cand = New-Object System.Collections.ArrayList
+  $index = @{}
+  foreach ($it in $raw) {
+    $name = ([string]$it.name -replace '\s+', ' ').Trim()
+    if (-not $name -or $name.Length -gt 48) { continue }
+    $w = [int]$it.w; $h = [int]$it.h
+    if ($w -lt 8 -or $h -lt 8) { continue }
+    if (($w * $h) -gt ($b.Width * $b.Height * 0.8)) { continue }
+    $cx = [int]$it.x + [int]($w / 2); $cy = [int]$it.y + [int]($h / 2)
+    if ($cx -lt $b.X -or $cy -lt $b.Y -or $cx -gt ($b.X + $b.Width) -or $cy -gt ($b.Y + $b.Height)) { continue }
+    $key = "$($name.ToLowerInvariant())@$([Math]::Round($cx / 28)):$([Math]::Round($cy / 28))"
+    if ($index.ContainsKey($key)) {
+      $at = [int]$index[$key]
+      if ((-not [bool]$cand[$at].invoke) -and [bool]$it.invoke) { $cand[$at] = $it }
+      continue
+    }
+    if ($cand.Count -ge $maxItems) { continue }
+    $index[$key] = $cand.Count
+    [void]$cand.Add($it)
+  }
+  $out = New-Object System.Collections.ArrayList
+  $n = 0
+  foreach ($it in $cand) {
+    $n++
+    [void]$out.Add([pscustomobject]@{
+      id = $n; name = ([string]$it.name -replace '\s+', ' ').Trim(); role = $it.role; focused = [bool]$it.focused;
+      x = [int]$it.x; y = [int]$it.y; w = [int]$it.w; h = [int]$it.h;
+      invoke = [bool]$it.invoke; settable = [bool]$it.settable; sensitive = [bool]$it.sensitive; isPassword = [bool]$it.isPassword;
+      iid = $it.iid; source = 'uia'
+    })
+  }
+  return $out
 }
 
 # ---- Windows built-in OCR (Windows.Media.Ocr, WinRT) ----
@@ -635,20 +1009,74 @@ function Ocr-Screen([int]$maxEdge) {
   }
 }
 
+function Get-ForegroundInfo {
+  $hwnd = [OSK]::ForegroundLong()
+  $procId = [OSK]::WindowPid($hwnd)
+  $exePath = ''
+  try { $exePath = [OSK]::ProcessPath($procId) } catch {}
+  $exe = ''
+  if ($exePath) { try { $exe = [System.IO.Path]::GetFileName($exePath) } catch {} }
+  $desk = ''
+  try { $desk = [OSK]::InputDesktopName() } catch {}
+  $secure = $false
+  if ($desk -and ($desk -ne 'Default')) { $secure = $true }
+  return [pscustomobject]@{
+    hwnd = "$hwnd"; title = [OSK]::WindowTitle($hwnd); process = [OSK]::WindowClass($hwnd);
+    exe = $exe; exePath = $exePath; pid = $procId; rect = [OSK]::WindowRect($hwnd); dpi = [OSK]::Dpi($hwnd);
+    desktopName = $desk; secureDesktop = $secure
+  }
+}
+
+function Get-FocusedFieldInfo {
+  $field = $null
+  try {
+    $el = [System.Windows.Automation.AutomationElement]::FocusedElement
+    if ($null -ne $el) {
+      $r = $el.Current.BoundingRectangle
+      if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0 -and -not [double]::IsInfinity($r.Width)) {
+        $rid = ''
+        try { $rid = ($el.GetRuntimeId() -join '.') } catch {}
+        $name = [string]$el.Current.Name
+        $role = ''
+        try { $role = ($el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower() } catch {}
+        $isPass = $false
+        try { $isPass = [bool]$el.Current.IsPassword } catch {}
+        if (-not $isPass -and ($role -eq 'edit' -or $role -eq 'document')) {
+          $aid = ''
+          try { $aid = [string]$el.Current.AutomationId } catch {}
+          if ($aid -match '(?i)pass(?:word|wd|code)?|pwd|\u5bc6\u7801|\u5bc6\u78bc') { $isPass = $true }
+          elseif ($name -match '(?i)^\s*(?:password|passwd|pwd|\u5bc6\u7801|\u5bc6\u78bc|\u53e3\u4ee4|passcode|pin)\s*$') { $isPass = $true }
+        }
+        $display = ($name -replace '\s+', ' ').Trim()
+        if ($isPass) {
+          $base = ($display -replace '\s*\[(?:password field|sensitive)[^\]]*\]\s*$', '').Trim()
+          if ($base -match '(?i)^(?:password|passwd|pwd|\u5bc6\u7801|\u5bc6\u78bc|\u53e3\u4ee4|passcode|pin|text input)$') {
+            $display = "$base [password field - input blocked]"
+          } else {
+            $display = 'Password field [password field - input blocked]'
+          }
+          if ($display.Length -gt 96) { $display = $display.Substring(0, 96) }
+        }
+        $field = [pscustomobject]@{
+          id = $rid; name = $display; role = $role; sensitive = $isPass; isPassword = $isPass;
+          rect = @([int][Math]::Round($r.X), [int][Math]::Round($r.Y), [int][Math]::Round($r.Width), [int][Math]::Round($r.Height))
+        }
+      }
+    }
+  } catch {}
+  return $field
+}
+
 function Handle-Request($req) {
   switch ($req.action) {
     'info' {
-      $hwnd = [OSK]::ForegroundLong()
+      $fg = Get-ForegroundInfo
       $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
       $c = [OSK]::Cursor()
       return [pscustomobject]@{
         screen = [pscustomobject]@{ left = $b.X; top = $b.Y; width = $b.Width; height = $b.Height }
         cursor = [pscustomobject]@{ x = $c[0]; y = $c[1] }
-        foreground = [pscustomobject]@{
-          hwnd = "$hwnd"; title = [OSK]::WindowTitle($hwnd);
-          process = [OSK]::WindowClass($hwnd); pid = [OSK]::WindowPid($hwnd);
-          rect = [OSK]::WindowRect($hwnd)
-        }
+        foreground = $fg
       }
     }
     'cursor' { $c = [OSK]::Cursor(); return [pscustomobject]@{ x = $c[0]; y = $c[1] } }
@@ -693,10 +1121,29 @@ function Handle-Request($req) {
     }
     'type' { if ($req.dry) { return $true }; [OSK]::TypeText([string]$req.text); return $true }
     'foreground' {
+      return (Get-ForegroundInfo)
+    }
+    'state' {
+      $withMark = [bool]$req.mark
+      $withUia = $true
+      if ($null -ne $req.uia) { $withUia = [bool]$req.uia }
+      $mk = $null
+      if ($withMark) {
+        $m = [OSK]::MarkScreen()
+        $mk = [pscustomobject]@{ left = $m[0]; top = $m[1]; width = $m[2]; height = $m[3] }
+      }
       $hwnd = [OSK]::ForegroundLong()
+      $fg = Get-ForegroundInfo
+      $field = Get-FocusedFieldInfo
+      $maxNodes = 320; if ($req.maxNodes) { $maxNodes = [int]$req.maxNodes }
+      $maxItems = 64; if ($req.maxItems) { $maxItems = [int]$req.maxItems }
+      $items = @()
+      if ($withUia) { $items = @(Uia-Items $maxNodes $maxItems 0) }
       return [pscustomobject]@{
-        hwnd = "$hwnd"; title = [OSK]::WindowTitle($hwnd); process = [OSK]::WindowClass($hwnd);
-        pid = [OSK]::WindowPid($hwnd); rect = [OSK]::WindowRect($hwnd)
+        foreground = $fg
+        focus = [pscustomobject]@{ hwnd = "$hwnd"; rect = [OSK]::WindowRect($hwnd); field = $field }
+        items = $items
+        mark = $mk
       }
     }
     'capture' {
@@ -722,11 +1169,60 @@ function Handle-Request($req) {
       $parts = $r.Split(',')
       return [pscustomobject]@{ mismatch = $false; changed = [long]$parts[0]; total = [long]$parts[1] }
     }
+    'zoom' {
+      $rx = 0; $ry = 0; $rw = 0; $rh = 0
+      if ($null -ne $req.rect) { $rx = [int]$req.rect[0]; $ry = [int]$req.rect[1]; $rw = [int]$req.rect[2]; $rh = [int]$req.rect[3] }
+      $zMax = 1024; if ($req.maxEdge) { $zMax = [int]$req.maxEdge }
+      $zQ = 88; if ($req.quality) { $zQ = [int]$req.quality }
+      $s = [OSK]::ZoomJpeg($rx, $ry, $rw, $rh, $zMax, $zQ)
+      $p = $s.Split(',', 3)
+      return [pscustomobject]@{ jpeg = $p[2]; width = [int]$p[0]; height = [int]$p[1]; bytes = $p[2].Length }
+    }
     'snap' {
       $maxEdge = 1024; if ($req.maxEdge) { $maxEdge = [int]$req.maxEdge }
       $quality = 68; if ($req.quality) { $quality = [int]$req.quality }
+      if ($req.numbers) {
+        $items = @(Get-NumberedItems 30)
+        $xs = New-Object 'System.Collections.Generic.List[int]'
+        $ys = New-Object 'System.Collections.Generic.List[int]'
+        $ws = New-Object 'System.Collections.Generic.List[int]'
+        $hs = New-Object 'System.Collections.Generic.List[int]'
+        $ids = New-Object 'System.Collections.Generic.List[int]'
+        foreach ($it in $items) {
+          $xs.Add([int]$it.x); $ys.Add([int]$it.y); $ws.Add([int]$it.w); $hs.Add([int]$it.h); $ids.Add([int]$it.id)
+        }
+        $bytes = [OSK]::SnapJpegMarked($maxEdge, $quality, $xs.ToArray(), $ys.ToArray(), $ws.ToArray(), $hs.ToArray(), $ids.ToArray())
+        $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+        $nw = $b.Width; $nh = $b.Height
+        if ([Math]::Max($nw, $nh) -gt $maxEdge) {
+          $sc = [double]$maxEdge / [Math]::Max($nw, $nh)
+          $nw = [Math]::Max(2, [int][Math]::Round($b.Width * $sc))
+          $nh = [Math]::Max(2, [int][Math]::Round($b.Height * $sc))
+        }
+        $fgSnap = Get-ForegroundInfo
+        return [pscustomobject]@{
+          jpeg = [Convert]::ToBase64String($bytes); bytes = $bytes.Length;
+          items = @($items);
+          screen = [pscustomobject]@{ left = $b.X; top = $b.Y; width = $b.Width; height = $b.Height };
+          scaled = [pscustomobject]@{ width = $nw; height = $nh };
+          foreground = $fgSnap
+        }
+      }
       $bytes = [OSK]::SnapJpeg($maxEdge, $quality)
-      return [pscustomobject]@{ jpeg = [Convert]::ToBase64String($bytes); bytes = $bytes.Length }
+      $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+      $nw = $b.Width; $nh = $b.Height
+      if ([Math]::Max($nw, $nh) -gt $maxEdge) {
+        $sc = [double]$maxEdge / [Math]::Max($nw, $nh)
+        $nw = [Math]::Max(2, [int][Math]::Round($b.Width * $sc))
+        $nh = [Math]::Max(2, [int][Math]::Round($b.Height * $sc))
+      }
+      $fgSnap = Get-ForegroundInfo
+      return [pscustomobject]@{
+        jpeg = [Convert]::ToBase64String($bytes); bytes = $bytes.Length;
+        screen = [pscustomobject]@{ left = $b.X; top = $b.Y; width = $b.Width; height = $b.Height };
+        scaled = [pscustomobject]@{ width = $nw; height = $nh };
+        foreground = $fgSnap
+      }
     }
     'jpeg' {
       $size = [OSK]::SaveJpeg([string]$req.png, [string]$req.out, [int]$req.maxEdge, [long]$req.quality)
@@ -753,14 +1249,65 @@ function Handle-Request($req) {
       $entry = $null
       if ($iid -and $script:uiaEls.ContainsKey($iid)) { $entry = $script:uiaEls[$iid] }
       if ($null -eq $entry) { throw 'That control handle is stale.' }
+      $borrow = [bool]$req.borrow
+      $target = [long]0; if ($req.targetHwnd) { $target = [long]$req.targetHwnd }
+      if ($borrow) { [OSK]::RememberInvokeForeground() }
       try {
         $pat = $entry.el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
         if ($null -eq $pat) { throw 'Control has no InvokePattern.' }
         $pat.Invoke()
+        if ($borrow) { Start-Sleep -Milliseconds 60; [OSK]::RestoreAfterBackground($target) }
         return $true
       } catch {
+        if ($borrow) { try { [OSK]::RestoreAfterBackground($target) } catch {} }
         try { $script:uiaEls.Remove($iid) } catch {}
         throw
+      }
+    }
+    'setvalue' {
+      if ($req.dry) { return $true }
+      $iid = [string]$req.iid
+      $entry = $null
+      if ($iid -and $script:uiaEls.ContainsKey($iid)) { $entry = $script:uiaEls[$iid] }
+      if ($null -eq $entry) { throw 'That control handle is stale.' }
+      $isPass = [bool]$entry.sensitive
+      if (-not $isPass) { try { $isPass = [bool]$entry.el.Current.IsPassword } catch {} }
+      if ($isPass) { throw 'SensitiveFieldRefused: Refusing to set a password or sensitive field.' }
+      $borrow = [bool]$req.borrow
+      $target = [long]0; if ($req.targetHwnd) { $target = [long]$req.targetHwnd }
+      if ($borrow) { [OSK]::RememberInvokeForeground() }
+      try {
+        $pat = $entry.el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+        if ($null -eq $pat) { if ($borrow) { [OSK]::RestoreAfterBackground($target) }; return $false }
+        $pat.SetValue([string]$req.text)
+        if ($borrow) { Start-Sleep -Milliseconds 40; [OSK]::RestoreAfterBackground($target) }
+        return $true
+      } catch {
+        if ($borrow) { try { [OSK]::RestoreAfterBackground($target) } catch {} }
+        $msg = [string]$_.Exception.Message
+        if ($msg -match 'password|sensitive') { throw }
+        return $false
+      }
+    }
+    'borrow_begin' {
+      $target = [long]0; if ($req.targetHwnd) { $target = [long]$req.targetHwnd }
+      $ok = [OSK]::BorrowBegin($target)
+      return [pscustomobject]@{ ok = [bool]$ok; foreground = [OSK]::ForegroundLong() }
+    }
+    'borrow_end' {
+      $flags = [OSK]::BorrowEnd()
+      return [pscustomobject]@{
+        flags = $flags;
+        restoredForeground = (($flags -band 1) -ne 0);
+        restoredCursor = (($flags -band 2) -ne 0);
+        keptForeground = (($flags -band 4) -ne 0)
+      }
+    }
+    'borrow_release' {
+      $flags = [OSK]::BorrowRelease()
+      return [pscustomobject]@{
+        restoredForeground = (($flags -band 1) -ne 0);
+        restoredCursor = (($flags -band 2) -ne 0)
       }
     }
     'ocr' {
@@ -769,22 +1316,7 @@ function Handle-Request($req) {
     }
     'focus' {
       $hwnd = [OSK]::ForegroundLong()
-      $out = [ordered]@{ hwnd = "$hwnd"; rect = [OSK]::WindowRect($hwnd); field = $null }
-      try {
-        $el = [System.Windows.Automation.AutomationElement]::FocusedElement
-        if ($null -ne $el) {
-          $r = $el.Current.BoundingRectangle
-          if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0 -and -not [double]::IsInfinity($r.Width)) {
-            $rid = ''
-            try { $rid = ($el.GetRuntimeId() -join '.') } catch {}
-            $out.field = [pscustomobject]@{
-              id = $rid; name = [string]$el.Current.Name;
-              rect = @([int][Math]::Round($r.X), [int][Math]::Round($r.Y), [int][Math]::Round($r.Width), [int][Math]::Round($r.Height))
-            }
-          }
-        }
-      } catch {}
-      return [pscustomobject]$out
+      return [pscustomobject]@{ hwnd = "$hwnd"; rect = [OSK]::WindowRect($hwnd); field = (Get-FocusedFieldInfo) }
     }
     'clipboard' {
       $src = New-Object System.Drawing.Bitmap([string]$req.png)

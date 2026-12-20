@@ -124,6 +124,7 @@ export class WindowsDriver {
     this.frameSeq = 0
     this.infoCache = null
     this.jpegCache = new Map()
+    this.cancelled = false
   }
 
   async start() {
@@ -171,7 +172,24 @@ export class WindowsDriver {
     } catch {}
   }
 
+  // Abort every in-flight RPC immediately (used by the independent HUD/Esc
+  // emergency stop so a slow or stuck win-host call cannot keep the live run
+  // alive or chain further actions).
+  cancelPending(reason = 'Cancelled') {
+    const err = Error(String(reason || 'Cancelled'))
+    const waiters = [...this.pending.values()]
+    this.pending.clear()
+    if (waiters.length) {
+      this.cancelled = true // host may still be stuck on that RPC; restart before next run
+      this.cancelReason = String(reason || 'Cancelled')
+    }
+    for (const waiter of waiters) {
+      try { waiter.reject(err) } catch {}
+    }
+  }
+
   call(action, args = {}, timeoutMs = 30000) {
+    if (this.cancelled) return Promise.reject(Error(this.cancelReason || 'Cancelled'))
     if (!this.child) return Promise.reject(Error('desktop helper is not running'))
     const id = this.nextId++
     const payload = JSON.stringify({ id, action, ...args })
@@ -207,6 +225,13 @@ export class WindowsDriver {
     return this.call('foreground')
   }
 
+  // One-shot lightweight state for batch reflection: optional in-memory mark,
+  // foreground/focus, and optionally a fresh UIA scan (skipped when the caller
+  // reuses the observation from the latest screenshot).
+  async state({ mark = false, uia = true, maxItems = 64, maxNodes = 320 } = {}) {
+    return this.call('state', { mark, uia, maxItems, maxNodes }, 20000)
+  }
+
   // After launching an app/URL, wait until a different window (or a new title)
   // comes to the foreground, up to timeoutMs. Returns the new foreground or null.
   async waitForForegroundChange(prev, timeoutMs = 5000) {
@@ -232,15 +257,67 @@ export class WindowsDriver {
   // Trigger a button/hyperlink/tab directly through UI Automation InvokePattern
   // instead of moving the mouse. Resolves true when invoked, false when the
   // handle is stale/unusable (caller falls back to a normal mouse click).
-  async invoke(iid) {
+  // borrow:true asks the host to put the user's foreground window back if the
+  // framework raised the target window during Invoke (never moves the cursor).
+  async invoke(iid, { borrow = false, targetHwnd = null } = {}) {
     if (!iid) return false
     try {
-      return (await this.call('invoke', { iid: String(iid) }, 8000)) === true
+      return (await this.call('invoke', {
+        iid: String(iid),
+        ...(borrow ? { borrow: true } : {}),
+        ...(targetHwnd ? { targetHwnd: String(targetHwnd) } : {}),
+      }, 8000)) === true
     } catch (e) {
       // Timeout means the app may still be processing the invoke: do NOT let
       // the caller fall back to a mouse click (that could double-activate).
       if (/timed out/i.test(String(e?.message || ''))) return null
       return false
+    }
+  }
+
+  // Fill an edit/document control through UI Automation ValuePattern without
+  // focusing it or sending keystrokes. Returns true when set, false when the
+  // control cannot be set that way (caller may click + type instead), null on
+  // timeout (the app may still apply it).
+  async setValue(iid, text, { borrow = false, targetHwnd = null } = {}) {
+    if (!iid) return false
+    try {
+      return (await this.call('setvalue', {
+        iid: String(iid),
+        text: String(text ?? ''),
+        ...(borrow ? { borrow: true } : {}),
+        ...(targetHwnd ? { targetHwnd: String(targetHwnd) } : {}),
+      }, 8000)) === true
+    } catch (e) {
+      const msg = String(e?.message || '')
+      if (/timed out/i.test(msg)) return null
+      if (/password|sensitive/i.test(msg)) throw Error(msg)
+      return false
+    }
+  }
+
+  // Low-disruption borrow: remember the user's foreground window and cursor
+  // before physical input, then put them back after the step (unless a menu,
+  // dialog or new window opened and needs to stay in front).
+  async borrowBegin(targetHwnd = null) {
+    return this.call('borrow_begin', targetHwnd ? { targetHwnd: String(targetHwnd) } : {}, 8000)
+  }
+
+  async borrowEnd() {
+    if (this.cancelled) return null
+    try {
+      return await this.call('borrow_end', {}, 8000)
+    } catch {
+      return null
+    }
+  }
+
+  async borrowRelease() {
+    if (this.cancelled) return null
+    try {
+      return await this.call('borrow_release', {}, 8000)
+    } catch {
+      return null
     }
   }
 
@@ -315,13 +392,38 @@ export class WindowsDriver {
   }
 
   // Live-mode snapshot: in-memory downscaled JPEG of the primary screen (no disk write).
-  async snap({ maxEdge = 1024, quality = 68 } = {}) {
-    const out = await this.call('snap', { maxEdge, quality }, 15000)
-    return { jpeg: Buffer.from(out.jpeg, 'base64'), bytes: out.bytes }
+  // numbers:true asks the host to scan UIA and draw numbered Set-of-Mark badges
+  // for the first ≤30 actionable controls, returning the items alongside the JPEG.
+  async snap({ maxEdge = 1024, quality = 68, numbers = false } = {}) {
+    const out = await this.call('snap', { maxEdge, quality, ...(numbers ? { numbers: true } : {}) }, 20000)
+    return {
+      jpeg: Buffer.from(out.jpeg, 'base64'),
+      bytes: out.bytes,
+      ...(Array.isArray(out.items) ? { items: out.items } : {}),
+      ...(out.screen ? { screen: out.screen } : {}),
+      ...(out.scaled ? { scaledWidth: out.scaled.width, scaledHeight: out.scaled.height } : {}),
+      ...(out.foreground ? { foreground: out.foreground } : {}),
+    }
   }
 
   async crop(png, rectPx, out) {
     return this.call('crop', { png, out, x: rectPx.x, y: rectPx.y, w: rectPx.w, h: rectPx.h })
+  }
+
+  // Enlarged JPEG of one screen rectangle (primary-screen physical pixels),
+  // returned in memory so the live loop can show small text/controls up close.
+  async zoom({ rect, maxEdge = 1024, quality = 88 } = {}) {
+    const r = rect || {}
+    const out = await this.call('zoom', {
+      rect: [Math.round(r.x || 0), Math.round(r.y || 0), Math.round(r.w || 0), Math.round(r.h || 0)],
+      maxEdge, quality,
+    }, 20000)
+    return {
+      jpeg: Buffer.from(out.jpeg, 'base64'),
+      bytes: out.bytes,
+      width: out.width,
+      height: out.height,
+    }
   }
 
   // Silent screen recording to an animated GIF. Blocks for `seconds`.

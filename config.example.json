@@ -1,6 +1,22 @@
 {
+  "mode": "borrow",
   "review": "never",
   "autoApprove": true,
+  "security": {
+    "allowedApps": [],
+    "denyApps": [],
+    "appPolicies": {}
+  },
+  "browser": {
+    "enabled": true,
+    "cdpUrl": "http://127.0.0.1:9222",
+    "maxElements": 24
+  },
+  "hud": {
+    "enabled": true,
+    "escStops": true,
+    "messageWaitMs": 6000
+  },
   "live": {
     "mode": "auto",
     "slowRoutes": [],

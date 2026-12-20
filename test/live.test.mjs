@@ -470,3 +470,358 @@ test('controls hint uses UIA names mapped onto the 0–1000 grid', async () => {
   assert.match(toolMsg.content[0].text, /Named controls in the foreground window/)
   assert.match(toolMsg.content[0].text, /新对话 \(250,100\)/)
 })
+
+test('numbered Set-of-Mark snapshot feeds the same ids into the prompt and controls list', async () => {
+  const calls = []
+  const snapOpts = []
+  const llm = {
+    stream(options) {
+      calls.push(options)
+      const n = calls.length
+      return (async function* () {
+        if (n === 1) {
+          yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"click","id":4,"effect":"none"}]}' }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'text-delta', index: 0, text: '完成' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const items = [{ id: 4, name: '发送', role: 'button', focused: false, x: 100, y: 200, w: 120, h: 40, invoke: false, iid: null }]
+  const fg = { hwnd: '100', title: 'Mock Window', process: 'mock.exe', pid: 1, rect: [0, 0, 1000, 1000] }
+  const guard = {
+    bounds: { x: 0, y: 0, width: 1000, height: 1000 },
+    observation: null,
+    adoptSnapshot(raw, foreground) {
+      const out = raw.map((it) => ({ ...it, x: Math.round(it.x + it.w / 2), y: Math.round(it.y + it.h / 2), w: it.w, h: it.h }))
+      this.observation = { items: out, app: foreground || fg, window: (foreground || fg).hwnd, title: (foreground || fg).title }
+      return this.observation
+    },
+  }
+  const runs = []
+  const engine = {
+    guard,
+    exclusive: (fn) => fn(),
+    async runSteps(steps) { runs.push(steps); return { result: 'Clicked 4', notes: [], marks: [] } },
+  }
+  const driver = {
+    async snap(opts = {}) {
+      snapOpts.push(opts)
+      return { jpeg: Buffer.from('marked-jpeg'), ...(opts.numbers ? { items, foreground: fg } : {}) }
+    },
+    async activity() { return { idle: 999999 } },
+  }
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver })
+  const out = await runner.run('点击发送', {})
+  assert.equal(out.reason, 'done')
+  assert.ok(snapOpts.filter((o) => o.maxEdge === 1024).every((o) => o.numbers === true), 'every live snapshot asks for numbered marks')
+  const firstText = calls[0].messages[1].content[0].text
+  assert.match(firstText, /Numbered controls drawn in blue/)
+  assert.match(firstText, /#4 发送 \(160,220\) \[button\]/)
+  const toolText = calls[1].messages.find((m) => m.role === 'tool').content[0].text
+  assert.match(toolText, /#4 发送 \(160,220\) \[button\]/)
+  assert.match(toolText, /click by \{"action":"click","id":N/)
+  assert.equal(runs[0][0].id, 4)
+})
+
+test('stale numbered id error is recoverable and returned to the model', async () => {
+  const calls = []
+  const llm = {
+    stream(options) {
+      calls.push(options)
+      const n = calls.length
+      return (async function* () {
+        if (n === 1) {
+          yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"click","id":9,"effect":"none"}]}' }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'text-delta', index: 0, text: '改用新截图' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const engine = {
+    exclusive: (fn) => fn(),
+    async runSteps() { throw Error('Numbered observation is stale. Look at the latest screenshot and use its current id.') },
+  }
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver: fakeDriver() })
+  const out = await runner.run('x', {})
+  assert.equal(out.reason, 'done')
+  assert.equal(out.say, '改用新截图')
+  const toolMsg = calls[1].messages.find((m) => m.role === 'tool')
+  assert.match(toolMsg.content[0].text, /Numbered observation is stale/)
+})
+
+test('live enables lightweight batch reflection by default and resets it per run', async () => {
+  const seen = []
+  let resets = 0
+  const mkLlm = () => {
+    let n = 0
+    return {
+      stream() {
+        n++
+        return (async function* () {
+          if (n === 1) {
+            yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"click","x":100,"y":200,"effect":"none"}]}' }
+            yield { type: 'finish', reason: { kind: 'tool-calls' } }
+            return
+          }
+          yield { type: 'text-delta', index: 0, text: '完成' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    }
+  }
+  const engine = {
+    guard: { resetReflection() { resets++ } },
+    exclusive: (fn) => fn(),
+    async runSteps(steps, opts) {
+      seen.push(opts)
+      return { result: 'Clicked', notes: [], marks: [] }
+    },
+  }
+  const runner = new LiveRunner({ llm: mkLlm(), route: ROUTE, attachments: fakeAttachments(), engine, driver: fakeDriver() })
+  const out = await runner.run('点一下', {})
+  assert.equal(out.reason, 'done')
+  assert.equal(resets, 1)
+  assert.equal(seen[0].verify, false)
+  assert.equal(seen[0].reflect, true, 'live uses batch-level reflection when per-step verify is off')
+})
+
+test('live pauses for the human when reflection reports three consecutive failures', async () => {
+  const calls = []
+  const llm = {
+    stream(options) {
+      calls.push(options)
+      return (async function* () {
+        yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"click","x":100,"y":200,"effect":"none"}]}' }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      })()
+    },
+  }
+  const message = 'Paused · No visible progress after 3 consecutive actions. Human help needed.'
+  const engine = {
+    guard: { resetReflection() {} },
+    exclusive: (fn) => fn(),
+    async runSteps() {
+      return {
+        result: 'Clicked', notes: [message], marks: [],
+        reflection: {
+          beforeObsId: 'reflect_1', afterObsId: 'reflect_2',
+          classification: 'NoVisibleChange', action: 'PauseForHuman',
+          pause: true, stop: true, message, sameActionCount: 3, noChangeStreak: 3,
+        },
+      }
+    },
+  }
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver: fakeDriver() })
+  const out = await runner.run('点一下', {})
+  assert.equal(out.reason, 'paused')
+  assert.match(out.error, /3 consecutive actions/)
+  assert.equal(out.rounds, 1)
+  assert.equal(calls.length, 1, 'no further model call after the reflection pause')
+})
+
+test('live snapshots mint Observation IDs, bind calls to them, and return a fresh obsId after stale rejection', async () => {
+  const calls = []
+  const stepOpts = []
+  const attachments = fakeAttachments()
+  let seq = 0
+  const fg = { hwnd: '100', title: '豆包', process: 'Doubao.exe', pid: 3, rect: [0, 0, 1600, 900], dpi: 144 }
+  const guard = {
+    bounds: { x: 0, y: 0, width: 1600, height: 900 },
+    observation: null,
+    resetReflection() {},
+    adoptSnapshot(raw, foreground) {
+      seq += 1
+      const id = `obs_${seq}_${1000 + seq}`
+      const items = raw.map((it, i) => ({
+        ...it,
+        x: Math.round(it.x + it.w / 2),
+        y: Math.round(it.y + it.h / 2),
+        token: `e${seq}_${i + 1}`,
+        obsId: id,
+      }))
+      this.observation = { id, items, app: foreground || fg, window: (foreground || fg).hwnd, title: (foreground || fg).title, snapshot: null }
+      return this.observation
+    },
+    attachSnapshot(id, meta) {
+      if (this.observation?.id === id) this.observation.snapshot = { ...meta }
+    },
+  }
+  const rawItems = [{ id: 4, name: '发送', role: 'button', x: 100, y: 200, w: 120, h: 40, invoke: false, iid: null }]
+  const driver = {
+    async snap(opts = {}) {
+      return {
+        jpeg: Buffer.from(`mark-${seq + 1}`),
+        items: rawItems,
+        foreground: fg,
+        screen: { left: 0, top: 0, width: 1600, height: 900 },
+        scaledWidth: 1024,
+        scaledHeight: 576,
+      }
+    },
+    async activity() { return { idle: 999999 } },
+  }
+  const llm = {
+    stream(options) {
+      calls.push(options)
+      const n = calls.length
+      return (async function* () {
+        if (n === 1) {
+          const firstText = options.messages[1].content[0].text
+          const obsId = firstText.match(/Observation ID: (obs_[0-9_]+)/)?.[1]
+          const token = firstText.match(/\{(e\d+_\d+)\}/)?.[1]
+          assert.ok(obsId, 'initial message carries an Observation ID')
+          assert.ok(token, 'initial controls carry an element token')
+          yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: JSON.stringify({ observation_id: obsId, steps: [{ action: 'click', token, effect: 'send' }] }) }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        if (n === 2) {
+          const toolText = options.messages.find((m) => m.role === 'tool').content[0].text
+          const freshId = toolText.match(/Observation ID: (obs_[0-9_]+)/)?.[1]
+          assert.equal(freshId, 'obs_2_1002')
+          // Replay the first (now stale) observation id: engine rejects it, but live
+          // must still return a fresh screenshot + new observation id.
+          yield { type: 'tool-call-delta', index: 0, id: 'c2', name: 'desktop', argumentsDelta: '{"observation_id":"obs_1_1001","steps":[{"action":"click","x":500,"y":500,"effect":"none"}]}' }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'text-delta', index: 0, text: '完成' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const engine = {
+    guard,
+    exclusive: (fn) => fn(),
+    async runSteps(steps, opts) {
+      stepOpts.push({ steps, opts })
+      const current = guard.observation?.id
+      if (opts?.observationId && opts.observationId !== current) {
+        return { result: 'Nothing executed', notes: [`StaleObservation: observation ${opts.observationId} does not match the current observation ${current}`], marks: [], stale: true }
+      }
+      return { result: 'Clicked 4 (invoked "发送")', notes: [], marks: [] }
+    },
+  }
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments, engine, driver })
+  const out = await runner.run('点击发送', {})
+  assert.equal(out.reason, 'done', `live failed: ${out.error || ''} ${JSON.stringify(out.notes || [])}`)
+  assert.equal(stepOpts.length, 2)
+  assert.equal(stepOpts[0].opts.observationId, 'obs_1_1001')
+  assert.equal(stepOpts[0].opts.requireObservation, true)
+  assert.equal(stepOpts[0].steps[0].token, 'e1_1')
+  assert.equal(stepOpts[1].opts.observationId, 'obs_1_1001')
+  assert.equal(stepOpts[1].opts.requireObservation, true)
+  assert.ok(attachments.blocks.length >= 3, 'each tool round returns a fresh screenshot')
+  const secondTool = calls[2].messages.filter((m) => m.role === 'tool').at(-1).content[0].text
+  assert.match(secondTool, /StaleObservation/)
+  assert.match(secondTool, /Observation ID: obs_3_1003/)
+  assert.match(secondTool, /\{e3_1\}/)
+  assert.deepEqual(guard.observation.snapshot, {
+    width: 1600,
+    height: 900,
+    scaledWidth: 1024,
+    scaledHeight: 576,
+    screenWidth: 1600,
+    screenHeight: 900,
+    dpi: 144,
+    bytes: 'mark-3'.length,
+  })
+})
+
+test('zoom result attaches the enlarged crop before the fresh full screenshot', async () => {
+  const calls = []
+  const attachments = fakeAttachments()
+  const llm = {
+    stream(options) {
+      calls.push(options)
+      const n = calls.length
+      return (async function* () {
+        if (n === 1) {
+          yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"zoom","x":100,"y":200,"w":300,"h":200,"effect":"none"}]}' }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'text-delta', index: 0, text: '看清了' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const engine = {
+    exclusive: (fn) => fn(),
+    async runSteps() {
+      return {
+        result: 'Zoomed region x=100 y=200 w=300 h=200 (enlarged 900x600 image attached before the fresh full screenshot; coordinates stay on the full-screen 0–1000 grid).',
+        notes: [], marks: [],
+        zoom: { jpeg: Buffer.from('zoomjpegbytes'), bytes: 13, width: 900, height: 600 },
+      }
+    },
+  }
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments, engine, driver: fakeDriver() })
+  const out = await runner.run('放大看看', {})
+  assert.equal(out.reason, 'done')
+  assert.equal(out.say, '看清了')
+  // blocks: initial snap, zoom JPEG, fresh full screenshot
+  assert.equal(attachments.blocks.length, 3)
+  assert.equal(attachments.blocks[1].mediaType, 'image/jpeg')
+  assert.equal(attachments.blocks[1].data.toString(), 'zoomjpegbytes')
+  const toolMsg = calls[1].messages.filter((m) => m.role === 'tool').at(-1)
+  assert.match(toolMsg.content[0].text, /Zoomed region image attached before the fresh full screenshot \(enlarged to 900x600 px/)
+  assert.equal(toolMsg.content[1].type, 'image')
+  assert.equal(toolMsg.content[1].attachment, attachments.blocks[1] && toolMsg.content[1].attachment)
+  assert.equal(toolMsg.content[1].attachment.bytes, 13)
+  assert.equal(toolMsg.content[2].type, 'image')
+  assert.equal(toolMsg.content[2].attachment.mediaType, 'image/jpeg')
+  assert.notEqual(toolMsg.content[1].attachment.attachmentId, toolMsg.content[2].attachment.attachmentId)
+})
+
+test('external HUD/Esc stop signal pauses the run immediately', async () => {
+  const llm = {
+    stream(options) {
+      return (async function* () {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        await abortSleep(options.signal, 2000)
+        yield { type: 'text-delta', index: 0, text: 'never' }
+      })()
+    },
+  }
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine: fakeEngine([]), driver: fakeDriver() })
+  const externalStop = new AbortController()
+  setTimeout(() => externalStop.abort(new Error('Stopped · Emergency stop (Ctrl+Alt+Shift+F12)')), 60)
+  const out = await runner.run('x', { externalStop: externalStop.signal })
+  assert.equal(out.reason, 'Stopped · Emergency stop (Ctrl+Alt+Shift+F12)')
+  assert.ok(out.notes.some((n) => /Emergency stop/.test(n)))
+})
+
+test('streaming reasoning/text emits throttled thinking progress for the HUD', async () => {
+  const seen = []
+  const llm = {
+    stream() {
+      return (async function* () {
+        yield { type: 'block-start', index: 0, blockType: 'reasoning' }
+        yield { type: 'reasoning-delta', index: 0, text: '先看当前屏幕，' }
+        yield { type: 'reasoning-delta', index: 0, text: '再输入文字并回车。' }
+        yield { type: 'block-end', index: 0, block: { type: 'reasoning', text: '先看当前屏幕，再输入文字并回车。' } }
+        yield { type: 'block-start', index: 1, blockType: 'text' }
+        yield { type: 'text-delta', index: 1, text: '好了' }
+        yield { type: 'block-end', index: 1, block: { type: 'text', text: '好了' } }
+        yield { type: 'finish', reason: { kind: 'completed' } }
+      })()
+    },
+  }
+  const runner = new LiveRunner({
+    llm, route: ROUTE, attachments: fakeAttachments(), engine: fakeEngine([]), driver: fakeDriver(),
+    onProgress: (ev) => seen.push(ev),
+  })
+  const out = await runner.run('x', {})
+  assert.equal(out.reason, 'done')
+  const thoughts = seen.filter((e) => e.type === 'thinking')
+  assert.ok(thoughts.length >= 1)
+  assert.ok(thoughts.some((e) => /先看当前屏幕/.test(e.reasoning)))
+  assert.equal(seen.at(-1).type, 'round')
+})

@@ -11,6 +11,10 @@ import { virtualKeys } from '../driver.js'
 import { Guard } from '../guard.js'
 import { Engine } from '../engine.js'
 import { workflow, isWorkflow } from '../workflows.js'
+import {
+  evaluatePolicy, normalizeSecurityConfig, isSensitiveControl, safeControlName,
+  isSafePasswordKey, matchesApp, appDisplayName, SENSITIVE_FIELD_MESSAGE,
+} from '../policy.js'
 
 const BOUNDS = { x: 0, y: 0, width: 1000, height: 1000 }
 
@@ -261,7 +265,7 @@ test('live fast path (verify:false) runs a batch with no per-step frames or note
   assert.match(out.result, /Clicked; Typed 2 characters; Pressed enter/)
 })
 
-test('repeating a no-effect action pauses with the Opensky message', async () => {
+test('repeating a no-effect action switches strategy, third consecutive failure pauses', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
   const driver = mockDriver({ changed: false })
   const { engine } = makeEngine({ driver, dir })
@@ -269,7 +273,9 @@ test('repeating a no-effect action pauses with the Opensky message', async () =>
   const first = await engine.runSteps([step])
   assert.ok(first.notes.some((n) => /No visible change/.test(n)))
   const second = await engine.runSteps([step])
-  assert.ok(second.notes.some((n) => /Paused · That action had no visible effect\./.test(n)))
+  assert.ok(second.notes.some((n) => /same action had no visible effect 2 times|SwitchStrategy/.test(n)))
+  const third = await engine.runSteps([step])
+  assert.ok(third.notes.some((n) => /Paused · No visible progress after 3 consecutive actions/.test(n)))
 })
 
 test('local fast path scroll skips review and verification', async () => {
@@ -676,4 +682,699 @@ test('OCR text fallback: OCR lines become clickable by text and by x,y', async (
   assert.equal(click[1].y, 470)
   assert.equal(driver.calls.some((c) => c[0] === 'invoke'), false)
   assert.match(out.result, /Clicked 确定/)
+})
+
+test('waitFor validation and click id contract', () => {
+  assert.doesNotThrow(() => validate([{ action: 'waitFor', expect: { text: '发送', role: 'button' }, timeoutMs: 3000, effect: 'none' }]))
+  assert.doesNotThrow(() => validate([{ action: 'waitFor', expect: { change: true }, intervalMs: 150, effect: 'none' }]))
+  assert.doesNotThrow(() => validate([{ action: 'waitFor', expect: { title: '对话', stable: true }, effect: 'none' }]))
+  assert.throws(() => validate([{ action: 'waitFor', effect: 'none' }]), /expect/)
+  assert.throws(() => validate([{ action: 'waitFor', expect: {}, effect: 'none' }]), /at least one/)
+  assert.throws(() => validate([{ action: 'waitFor', expect: { text: 'x', state: 'bad' }, effect: 'none' }]), /state/)
+  assert.throws(() => validate([{ action: 'waitFor', expect: { title: 'x' }, timeoutMs: 50000, effect: 'none' }]), /timeoutMs/)
+  assert.doesNotThrow(() => validate([{ action: 'click', id: 3, effect: 'none' }]))
+  assert.throws(() => validate([{ action: 'click', id: 0, effect: 'none' }]), /control id/)
+  assert.throws(() => validate([{ action: 'press', id: 2, text: 'enter', effect: 'none' }]), /only valid for click/)
+})
+
+test('waitFor polls UIA and returns as soon as a control appears', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  let scans = 0
+  driver.uia = async () => {
+    scans++
+    return scans >= 2
+      ? [{ name: '完成', role: 'button', x: 100, y: 100, w: 80, h: 30 }]
+      : [{ name: '处理中', role: 'text', x: 100, y: 100, w: 80, h: 30 }]
+  }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const t0 = performance.now()
+  const out = await engine.runSteps(
+    [{ action: 'waitFor', expect: { text: '完成', role: 'button' }, timeoutMs: 2000, intervalMs: 60, effect: 'none' }],
+    { skipReview: true, verify: false },
+  )
+  const took = performance.now() - t0
+  assert.match(out.result, /waitFor satisfied/)
+  assert.ok(took < 1000, `returned as soon as the control appeared (${Math.round(took)} ms)`)
+  assert.equal(out.notes.length, 0)
+  assert.equal(driver.calls.some((c) => ['click', 'press', 'type'].includes(c[0])), false)
+})
+
+test('waitFor timeout skips the remaining actions in the batch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.uia = async () => []
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const t0 = performance.now()
+  const out = await engine.runSteps([
+    { action: 'waitFor', expect: { text: '永远不会出现' }, timeoutMs: 120, intervalMs: 50, effect: 'none' },
+    { action: 'press', text: 'enter', effect: 'send' },
+  ], { skipReview: true, verify: false })
+  assert.ok(performance.now() - t0 >= 100)
+  assert.match(out.result, /waitFor timed out/)
+  assert.ok(out.notes.some((n) => /remaining actions were skipped/.test(n)))
+  assert.equal(driver.calls.some((c) => c[0] === 'press'), false)
+})
+
+test('waitFor change uses mark/diffMark and returns when the screen changes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  let diffs = 0
+  driver.markScreen = async () => ({ left: 0, top: 0, width: 1000, height: 1000 })
+  driver.diffMark = async () => {
+    diffs++
+    return diffs >= 2 ? { changed: 80, total: 1000, ratio: 0.08, mismatch: false } : { changed: 0, total: 1000, ratio: 0, mismatch: false }
+  }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const out = await engine.runSteps([
+    { action: 'waitFor', expect: { change: true }, x: 100, y: 100, w: 400, h: 300, timeoutMs: 1500, intervalMs: 50, effect: 'none' },
+  ], { skipReview: true, verify: false })
+  assert.ok(diffs >= 2)
+  assert.match(out.result, /waitFor satisfied.*screen changed/)
+})
+
+test('numbered snapshot click-by-id invokes the exact item and old ids fail closed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  const invoked = []
+  driver.invoke = async (iid) => { invoked.push(iid); return true }
+  const fg = { hwnd: '100', title: 'Test Window', process: 'test.exe', pid: 1, rect: [0, 0, 1000, 1000] }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const obs = guard.adoptSnapshot([
+    { id: 7, name: '发送', role: 'button', focused: false, x: 100, y: 200, w: 120, h: 40, invoke: true, iid: '11' },
+  ], fg)
+  assert.equal(obs.items[0].id, 7)
+  assert.equal(obs.items[0].x, 160)
+  assert.equal(obs.items[0].y, 220)
+  const out = await engine.runSteps([{ action: 'click', id: 7, effect: 'none' }], { skipReview: true, verify: false })
+  assert.deepEqual(invoked, ['11'])
+  assert.match(out.result, /Clicked 7 \(invoked "发送"\)/)
+  await assert.rejects(
+    () => engine.runSteps([{ action: 'click', id: 7, effect: 'none' }], { skipReview: true, verify: false }),
+    /Numbered observation is stale/,
+  )
+})
+
+test('numbered observation click id rejects unknown ids without executing input', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  guard.adoptSnapshot([
+    { id: 1, name: '保存', role: 'button', x: 100, y: 200, w: 80, h: 30 },
+  ], { hwnd: '100', title: 'Test Window', process: 'test.exe', pid: 1, rect: [0, 0, 1000, 1000] })
+  await assert.rejects(
+    () => engine.runSteps([{ action: 'click', id: 9, effect: 'none' }], { skipReview: true, verify: false }),
+    /Unknown control id 9/,
+  )
+  assert.equal(driver.calls.some((c) => ['click', 'invoke'].includes(c[0])), false)
+})
+
+// ---- batch failure detection + reflection loop ----
+function reflectDriver({ changed = true } = {}) {
+  const driver = mockDriver({ changed })
+  driver.markScreen = async () => ({ left: 0, top: 0, width: 1000, height: 1000 })
+  driver.diffMark = async (rect) => driver.diff || (
+    changed
+      ? { changed: 500, total: 1000, ratio: 0.5, mismatch: false, rect: rect || null }
+      : { changed: 0, total: 1000, ratio: 0, mismatch: false, rect: rect || null }
+  )
+  return driver
+}
+
+test('batch reflection reports Changed with before/after observation ids', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = reflectDriver({ changed: true })
+  const { engine } = makeEngine({ driver, dir, review: 'never' })
+  const out = await engine.runSteps([{ action: 'click', effect: 'none', x: 400, y: 200 }], { verify: false, reflect: true })
+  assert.equal(out.reflection.classification, 'Changed')
+  assert.match(out.reflection.beforeObsId, /^reflect_\d+_/)
+  assert.match(out.reflection.afterObsId, /^reflect_\d+_/)
+  assert.notEqual(out.reflection.beforeObsId, out.reflection.afterObsId)
+  assert.equal(out.reflection.evidence.pixel.pixelChanged, true)
+  assert.equal(out.reflection.evidence.uia.changed, false)
+  assert.match(out.notes[0], /^Changed: The screen changed/)
+})
+
+test('batch reflection counts no-change actions: observe, switch strategy, pause', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = reflectDriver({ changed: false })
+  const { engine } = makeEngine({ driver, dir, review: 'never' })
+  const step = { action: 'click', effect: 'none', x: 400, y: 200 }
+
+  const first = await engine.runSteps([step], { verify: false, reflect: true })
+  assert.equal(first.reflection.classification, 'NoVisibleChange')
+  assert.equal(first.reflection.action, 'ObserveAgain')
+  assert.equal(first.reflection.sameActionCount, 1)
+  assert.match(first.notes.join('\n'), /NoVisibleChange: No visible change/)
+
+  const second = await engine.runSteps([step], { verify: false, reflect: true })
+  assert.equal(second.reflection.classification, 'NoVisibleChange')
+  assert.equal(second.reflection.action, 'SwitchStrategy')
+  assert.equal(second.reflection.sameActionCount, 2)
+  assert.match(second.notes.join('\n'), /same action had no visible effect 2 times/)
+  assert.match(second.notes.join('\n'), /do not repeat it/)
+  assert.ok(!second.notes.some((n) => /^Paused/.test(n)), 'second miss asks for a strategy switch, not a pause')
+
+  const third = await engine.runSteps([step], { verify: false, reflect: true })
+  assert.equal(third.reflection.classification, 'NoVisibleChange')
+  assert.equal(third.reflection.action, 'PauseForHuman')
+  assert.equal(third.reflection.pause, true)
+  assert.equal(third.reflection.noChangeStreak, 3)
+  assert.match(third.notes.join('\n'), /Paused · No visible progress after 3 consecutive actions/)
+})
+
+test('batch reflection resets the failure streak after a visible change', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = reflectDriver({ changed: false })
+  const { engine } = makeEngine({ driver, dir, review: 'never' })
+  const step = { action: 'click', effect: 'none', x: 400, y: 200 }
+  await engine.runSteps([step], { verify: false, reflect: true })
+  await engine.runSteps([step], { verify: false, reflect: true })
+  driver.diff = { changed: 500, total: 1000, ratio: 0.5, mismatch: false }
+  const progressed = await engine.runSteps([step], { verify: false, reflect: true })
+  assert.equal(progressed.reflection.classification, 'Changed')
+  driver.diff = null
+  const again = await engine.runSteps([step], { verify: false, reflect: true })
+  assert.equal(again.reflection.sameActionCount, 1, 'same-action counter resets after progress')
+  assert.equal(again.reflection.noChangeStreak, 1, 'global failure streak resets after progress')
+})
+
+test('batch reflection classifies WindowChanged when the active window changes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = reflectDriver({ changed: false })
+  let fg = { hwnd: '100', title: 'Test Window', process: 'test.exe', pid: 1, rect: [0, 0, 1000, 1000] }
+  driver.foreground = async () => fg
+  driver.click = async (o) => {
+    driver.calls.push(['click', o])
+    fg = { hwnd: '200', title: 'New Window', process: 'other.exe', pid: 2, rect: [0, 0, 1000, 1000] }
+  }
+  const { engine } = makeEngine({ driver, dir, review: 'never' })
+  const out = await engine.runSteps([{ action: 'click', effect: 'none', x: 400, y: 200 }], { verify: false, reflect: true })
+  assert.equal(out.reflection.classification, 'WindowChanged')
+  assert.equal(out.reflection.action, 'InspectNewWindow')
+  assert.equal(out.reflection.evidence.foreground.changed, true)
+  assert.equal(out.reflection.evidence.foreground.afterTitle, 'New Window')
+  assert.match(out.notes[0], /^WindowChanged:/)
+})
+
+test('batch reflection classifies BlockedByDialog when a dialog appears', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = reflectDriver({ changed: false })
+  let items = [
+    { name: 'Save', role: 'button', x: 400, y: 200, w: 80, h: 30 },
+  ]
+  driver.items = items
+  driver.uia = async () => items
+  driver.click = async (o) => {
+    driver.calls.push(['click', o])
+    items = [
+      ...items,
+      { name: '另存为', role: 'window', x: 200, y: 200, w: 500, h: 300 },
+      { name: '保存', role: 'button', x: 300, y: 400, w: 80, h: 30 },
+      { name: '取消', role: 'button', x: 400, y: 400, w: 80, h: 30 },
+    ]
+  }
+  const { engine } = makeEngine({ driver, dir, review: 'never' })
+  const out = await engine.runSteps([{ action: 'click', effect: 'none', x: 400, y: 200 }], { verify: false, reflect: true })
+  assert.equal(out.reflection.classification, 'BlockedByDialog')
+  assert.equal(out.reflection.action, 'InspectDialog')
+  assert.equal(out.reflection.evidence.dialog.appeared, true)
+  assert.match(out.notes[0], /^BlockedByDialog:/)
+})
+
+test('blind combo click into unseen UI is stopped at execution layer', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = reflectDriver({ changed: true })
+  const { engine } = makeEngine({ driver, dir, review: 'never' })
+  const out = await engine.runSteps([
+    { action: 'click', effect: 'none', x: 400, y: 200 },
+    { action: 'click', effect: 'none', x: 100, y: 100 },
+  ], { verify: false, reflect: true })
+  assert.equal(driver.calls.filter((c) => c[0] === 'click').length, 1, 'second blind coordinate click is not executed')
+  assert.equal(out.reflection.batchStopped, true)
+  assert.equal(out.reflection.classification, 'Changed')
+  assert.ok(out.notes.some((n) => /Stopped the batch before the next coordinate action/.test(n)))
+  assert.ok(out.notes.some((n) => /Remaining 1 action\(s\) were skipped/.test(n)))
+})
+
+test('click field then type and enter is still allowed in one reflected batch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = reflectDriver({ changed: true })
+  const { engine } = makeEngine({ driver, dir, review: 'never' })
+  const out = await engine.runSteps([
+    { action: 'click', effect: 'none', x: 400, y: 200 },
+    { action: 'type', effect: 'none', text: 'hi' },
+    { action: 'press', effect: 'none', text: 'enter' },
+  ], { verify: false, reflect: true })
+  assert.equal(driver.calls.filter((c) => c[0] === 'click').length, 1)
+  assert.equal(driver.calls.filter((c) => c[0] === 'type').length, 1)
+  assert.equal(driver.calls.filter((c) => c[0] === 'press').length, 1)
+  assert.equal(out.reflection.classification, 'Changed')
+})
+
+test('setValue validation and numbered snapshot contract', () => {
+  assert.doesNotThrow(() => validate([{ action: 'setValue', id: 2, text: 'hello', effect: 'none' }]))
+  assert.doesNotThrow(() => validate([{ action: 'setValue', id: 2, text: '', effect: 'none' }]))
+  assert.throws(() => validate([{ action: 'setValue', text: 'hello', effect: 'none' }]), /setValue needs the numbered "id"/)
+  assert.throws(() => validate([{ action: 'setValue', id: 2, effect: 'none' }]), /setValue needs a "text" string/)
+  assert.throws(() => validate([{ action: 'press', id: 2, text: 'enter', effect: 'none' }]), /only valid for click/)
+})
+
+test('borrow mode wraps physical clicks with borrowBegin/borrowEnd using the target window', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  const timeline = []
+  driver.borrowBegin = async (target) => { timeline.push(['begin', target]); return { ok: true, foreground: '100' } }
+  driver.borrowEnd = async () => { timeline.push(['end']); return { flags: 2, restoredCursor: true } }
+  driver.click = async (o) => { timeline.push(['click', o]); driver.calls.push(['click', o]) }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false, mode: 'borrow' })
+  guard.adoptSnapshot([
+    { id: 1, name: '输入框', role: 'edit', x: 100, y: 200, w: 200, h: 40 },
+  ], { hwnd: '100', title: 'Test Window', process: 'test.exe', pid: 1, rect: [0, 0, 1000, 1000] })
+  const out = await engine.runSteps([{ action: 'click', id: 1, effect: 'none' }], { skipReview: true, verify: false })
+  assert.deepEqual(timeline.map((x) => x[0]), ['begin', 'click', 'end'])
+  assert.equal(timeline[0][1], '100')
+  assert.equal(timeline[1][1].x, 200)
+  assert.equal(timeline[1][1].y, 220)
+  assert.match(out.result, /Clicked 1/)
+})
+
+test('borrow mode refuses to click when the target window cannot be activated', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.borrowBegin = async () => ({ ok: false, foreground: '999' })
+  driver.borrowEnd = async () => { throw Error('borrowEnd must not be called when begin failed') }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false, mode: 'borrow' })
+  await assert.rejects(
+    () => engine.runSteps([{ action: 'click', x: 100, y: 100, effect: 'none' }], { skipReview: true, verify: false }),
+    /could not activate the target window/,
+  )
+  assert.equal(driver.calls.some((c) => c[0] === 'click'), false, 'no input injected into a covering window')
+})
+
+test('borrow mode keeps UIA InvokePattern and ValuePattern in the background (no borrow, no cursor)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  let borrows = 0
+  const invoked = []
+  const sets = []
+  driver.borrowBegin = async () => { borrows++; return { ok: true } }
+  driver.borrowEnd = async () => ({ flags: 0 })
+  driver.invoke = async (iid, opts) => { invoked.push([iid, opts]); return true }
+  driver.setValue = async (iid, text, opts) => { sets.push({ iid, text, opts }); return true }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false, mode: 'borrow' })
+  const fg = { hwnd: '100', title: 'Test Window', process: 'test.exe', pid: 1, rect: [0, 0, 1000, 1000] }
+
+  guard.adoptSnapshot([
+    { id: 1, name: '发送', role: 'button', x: 100, y: 200, w: 100, h: 40, invoke: true, iid: 'b1' },
+    { id: 2, name: '输入框', role: 'edit', x: 100, y: 300, w: 300, h: 40, settable: true, iid: 'e2' },
+    { id: 3, name: '密码', role: 'edit', x: 100, y: 400, w: 300, h: 40, settable: false, sensitive: true, iid: 'p3' },
+  ], fg)
+  const out1 = await engine.runSteps([{ action: 'click', id: 1, effect: 'send' }], { skipReview: true, verify: false })
+  assert.equal(invoked.length, 1)
+  assert.equal(invoked[0][0], 'b1')
+  assert.equal(invoked[0][1].borrow, true)
+  assert.equal(invoked[0][1].targetHwnd, '100')
+  assert.match(out1.result, /Clicked 1 \(invoked "发送"\)/)
+
+  guard.adoptSnapshot([
+    { id: 2, name: '输入框', role: 'edit', x: 100, y: 300, w: 300, h: 40, settable: true, iid: 'e2' },
+    { id: 3, name: '密码', role: 'edit', x: 100, y: 400, w: 300, h: 40, settable: false, sensitive: true, iid: 'p3' },
+  ], fg)
+  const out2 = await engine.runSteps([{ action: 'setValue', id: 2, text: '你好', effect: 'none' }], { skipReview: true, verify: false })
+  assert.equal(sets.length, 1)
+  assert.deepEqual(sets[0], { iid: 'e2', text: '你好', opts: { borrow: true, targetHwnd: '100' } })
+  assert.match(out2.result, /Set value of "输入框" \(background ValuePattern\)/)
+
+  guard.adoptSnapshot([
+    { id: 3, name: '密码', role: 'edit', x: 100, y: 400, w: 300, h: 40, settable: false, sensitive: true, iid: 'p3' },
+  ], fg)
+  await assert.rejects(
+    () => engine.runSteps([{ action: 'setValue', id: 3, text: 'secret', effect: 'none' }], { skipReview: true, verify: false }),
+    /Refusing to set the password/,
+  )
+  assert.equal(sets.length, 1, 'sensitive field is never set')
+  assert.equal(borrows, 0, 'background UIA actions never borrow foreground or cursor')
+})
+
+test('setValue without ValuePattern support throws a clear click+type fallback message', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.setValue = async () => false
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  guard.adoptSnapshot([
+    { id: 5, name: '搜索框', role: 'edit', x: 100, y: 300, w: 300, h: 40, settable: true, iid: 'e5' },
+  ], { hwnd: '100', title: 'Test Window', process: 'test.exe', pid: 1, rect: [0, 0, 1000, 1000] })
+  await assert.rejects(
+    () => engine.runSteps([{ action: 'setValue', id: 5, text: 'abc', effect: 'none' }], { skipReview: true, verify: false }),
+    /Background setValue did not work.*Click it and use type instead/,
+  )
+})
+
+test('typing refuses a focused password/sensitive field', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.focus = async () => ({ hwnd: '100', rect: [0, 0, 1000, 1000], field: { id: 'f1', name: 'Password', sensitive: true, rect: [10, 10, 200, 30] } })
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  await assert.rejects(
+    () => engine.runSteps([{ action: 'type', text: 'secret', effect: 'none' }], { skipReview: true, verify: false }),
+    /SensitiveFieldRefused|cannot be typed into automatically/,
+  )
+  assert.equal(driver.calls.some((c) => c[0] === 'type'), false)
+})
+
+test('observation binds window identity, title, bounds, DPI, snapshot meta and TTL', async () => {
+  let clock = 10000
+  const driver = mockDriver()
+  const fg = { hwnd: '100', title: '豆包', process: 'Doubao.exe', pid: 7, rect: [0, 0, 1600, 900], dpi: 144 }
+  let curFg = { ...fg }
+  driver.foreground = async () => curFg
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 1600, height: 900 }, review: 'never', settle: 0, now: () => clock, observationTtl: 3000 })
+  const obs = guard.adoptSnapshot([
+    { id: 3, name: '发送', role: 'button', x: 100, y: 200, w: 120, h: 40, invoke: true, iid: 'send3' },
+  ], curFg, { at: clock })
+  assert.match(obs.id, /^obs_1_10000$/)
+  assert.equal(obs.items[0].token, 'e1_1')
+  assert.equal(obs.items[0].obsId, obs.id)
+  assert.equal(obs.dpi, 144)
+  assert.deepEqual(obs.rect, [0, 0, 1600, 900])
+  guard.attachSnapshot(obs.id, { width: 1600, height: 900, scaledWidth: 1024, scaledHeight: 576, dpi: 144, bytes: 12345 })
+  assert.deepEqual(obs.snapshot, { width: 1600, height: 900, scaledWidth: 1024, scaledHeight: 576, dpi: 144, bytes: 12345 })
+  await assert.doesNotReject(() => guard.verifyObservation(obs, { id: obs.id }))
+
+  curFg = { ...fg, title: '另一个窗口' }
+  await assert.rejects(() => guard.verifyObservation(obs), (e) => e.code === 'STALE_OBSERVATION' && /title changed/.test(e.message))
+  curFg = { ...fg, rect: [0, 0, 1200, 900] }
+  await assert.rejects(() => guard.verifyObservation(obs), (e) => e.code === 'STALE_OBSERVATION' && /bounds changed/.test(e.message))
+  curFg = { ...fg, dpi: 96 }
+  await assert.rejects(() => guard.verifyObservation(obs), (e) => e.code === 'STALE_OBSERVATION' && /DPI changed/.test(e.message))
+  curFg = { ...fg, hwnd: '200' }
+  await assert.rejects(() => guard.verifyObservation(obs), (e) => e.code === 'STALE_OBSERVATION' && /foreground window changed/.test(e.message))
+
+  curFg = { ...fg }
+  const obs2 = await guard.refreshItems({ newObservation: true })
+  assert.notEqual(obs2.id, obs.id, 'each round gets a fresh observation id')
+  assert.match(obs2.items[0].token, /^e2_1$/)
+  await assert.rejects(() => guard.verifyObservation(obs, { id: obs.id }), (e) => e.code === 'STALE_OBSERVATION' && /replaced/.test(e.message))
+  assert.throws(() => guard.resolveToken('e1_1', obs2), (e) => e.code === 'STALE_OBSERVATION')
+  assert.equal(guard.resolveToken('e2_1', obs2).name, '发送')
+
+  clock += 3001
+  await assert.rejects(() => guard.verifyObservation(obs2), (e) => e.code === 'STALE_OBSERVATION' && /expired/.test(e.message))
+})
+
+test('strict observation batch: token works once, replay and stale tokens/ids/expired obs fail closed', async () => {
+  let clock = 20000
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  const fg = { hwnd: '100', title: 'Test Window', process: 'test.exe', pid: 1, rect: [0, 0, 1000, 1000], dpi: 96 }
+  let curFg = { ...fg }
+  driver.foreground = async () => curFg
+  driver.invoke = async (iid) => { driver.calls.push(['invoke', iid]); return true }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0, now: () => clock, observationTtl: 3000 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const raw = [{ id: 4, name: '发送', role: 'button', x: 100, y: 200, w: 120, h: 40, invoke: true, iid: 'send4' }]
+  const obs1 = guard.adoptSnapshot(raw, curFg, { at: clock })
+
+  const ok = await engine.runSteps([{ action: 'click', token: 'e1_1', effect: 'send' }], { skipReview: true, verify: false, observationId: obs1.id, requireObservation: true })
+  assert.equal(driver.calls.filter((c) => c[0] === 'invoke').length, 1)
+  assert.match(ok.result, /Invoked "发送"/)
+
+  const replay = await engine.runSteps([{ action: 'click', x: 500, y: 500, effect: 'none' }], { skipReview: true, verify: false, observationId: obs1.id, requireObservation: true })
+  assert.equal(replay.stale, true)
+  assert.match(replay.notes.join('\n'), /StaleObservation/)
+  assert.equal(driver.calls.filter((c) => c[0] === 'click').length, 0)
+
+  const obs2 = guard.adoptSnapshot(raw, curFg, { at: clock })
+  const oldToken = await engine.runSteps([{ action: 'click', token: 'e1_1', effect: 'none' }], { skipReview: true, verify: false, observationId: obs2.id, requireObservation: true })
+  assert.equal(oldToken.stale || oldToken.aborted === 'stale' || /Nothing executed/.test(oldToken.result), true)
+  assert.match(oldToken.notes.join('\n'), /expired element token/)
+  const invokesBefore = driver.calls.filter((c) => c[0] === 'invoke').length
+  assert.equal(invokesBefore, 1)
+
+  // Same batch: once an action has mutated the UI, a second pointer action using
+  // old screenshot coordinates is refused (click -> type -> press is still allowed).
+  const obs3 = guard.adoptSnapshot([{ id: 1, name: '输入框', role: 'edit', x: 100, y: 200, w: 300, h: 40 }], curFg, { at: clock })
+  const doublePointer = await engine.runSteps([
+    { action: 'click', id: 1, effect: 'none' },
+    { action: 'click', x: 500, y: 500, effect: 'none' },
+  ], { skipReview: true, verify: false, observationId: obs3.id, requireObservation: true })
+  assert.equal(driver.calls.filter((c) => c[0] === 'click').length, 1, 'second pointer action is skipped')
+  assert.match(doublePointer.notes.join('\n'), /already changed earlier in this batch/)
+
+  const obs4 = guard.adoptSnapshot(raw, curFg, { at: clock })
+  clock += 3001
+  const expired = await engine.runSteps([{ action: 'click', token: 'e4_1', effect: 'none' }], { skipReview: true, verify: false, observationId: obs4.id, requireObservation: true })
+  assert.equal(expired.stale, true)
+  assert.match(expired.notes.join('\n'), /expired/)
+  assert.equal(driver.calls.filter((c) => c[0] === 'invoke').length, 1, 'no action after TTL expiry')
+})
+
+test('token and observation_id schema validation', () => {
+  assert.doesNotThrow(() => validate([{ action: 'click', token: 'e1_2', effect: 'none' }]))
+  assert.throws(() => validate([{ action: 'click', token: '', effect: 'none' }]), /Invalid element token/)
+  assert.throws(() => validate([{ action: 'press', token: 'e1_1', text: 'enter', effect: 'none' }]), /only valid for click/)
+  assert.throws(() => validate([{ action: 'click', token: 'x'.repeat(81), effect: 'none' }]), /Invalid element token/)
+})
+
+test('security config normalizes top-level and nested security keys', () => {
+  const cfg = normalizeSecurityConfig({
+    allowedApps: 'Doubao.exe, chrome.exe\nnotepad.exe',
+    denyApps: ['cmd.exe', ''],
+    appPolicies: { 'explorer.exe': 'READONLY', 'notepad.exe': 'bogus', '': 'ask', 'chrome.exe': 'ask' },
+    security: { denyApps: ['powershell.exe'], appPolicies: { 'msedge.exe': 'auto' } },
+  })
+  assert.deepEqual(cfg.allowedApps, ['Doubao.exe', 'chrome.exe', 'notepad.exe'])
+  assert.deepEqual(cfg.denyApps, ['powershell.exe'])
+  assert.deepEqual(cfg.appPolicies, { 'explorer.exe': 'readonly', 'chrome.exe': 'ask', 'msedge.exe': 'auto' })
+  assert.deepEqual(normalizeSecurityConfig(null), { allowedApps: [], denyApps: [], appPolicies: {} })
+})
+
+test('hard blocks: secure desktop, UAC/logon processes and DeepSeek Harness itself', () => {
+  for (const app of [
+    { exe: 'Doubao.exe', desktopName: 'Winlogon', title: '豆包' },
+    { exe: 'consent.exe', title: 'User Account Control' },
+    { exe: 'LogonUI.exe' },
+    { exe: 'Doubao.exe', secureDesktop: true },
+  ]) {
+    const r = evaluatePolicy({}, app, { action: 'click', x: 10, y: 10 })
+    assert.equal(r.allowed, false)
+    assert.equal(r.code, 'SENSITIVE_WINDOW_BLOCKED')
+    assert.match(r.message, /^SensitiveWindowBlocked:/)
+    const t = evaluatePolicy({}, app, { action: 'type', text: 'x' })
+    assert.equal(t.allowed, false)
+    assert.equal(t.code, 'SENSITIVE_WINDOW_BLOCKED')
+  }
+  const host = { exe: 'DeepSeek Harness.exe', exePath: 'D:\\DSH\\DeepSeek Harness.exe', title: 'DeepSeek Harness' }
+  assert.equal(evaluatePolicy({}, host, { action: 'click', id: 1 }).code, 'SENSITIVE_WINDOW_BLOCKED')
+  assert.equal(evaluatePolicy({}, host, { action: 'type', text: 'allow' }).code, 'SENSITIVE_WINDOW_BLOCKED')
+  assert.equal(evaluatePolicy({}, host, { action: 'press', text: 'enter' }).code, 'SENSITIVE_WINDOW_BLOCKED')
+  // Read-only observation and switching away with open stay possible.
+  assert.equal(evaluatePolicy({}, host, { action: 'wait', seconds: 1 }).allowed, true)
+  assert.equal(evaluatePolicy({}, host, { action: 'open', text: '豆包' }).allowed, true)
+  // Host UI is protected even when its exe is not named (title-only match).
+  assert.equal(evaluatePolicy({}, { exe: 'other.exe', title: 'DeepSeek Harness - 会话' }, { action: 'click' }).code, 'SENSITIVE_WINDOW_BLOCKED')
+})
+
+test('optional app policies: allowedApps, denyApps and readonly/ask/auto modes', () => {
+  const doubao = { exe: 'Doubao.exe', exePath: 'D:\\豆包\\Doubao\\app\\Doubao.exe', process: 'Chrome_WidgetWin_1', title: '豆包' }
+  const chrome = { exe: 'chrome.exe', process: 'Chrome_WidgetWin_1', title: 'Chrome' }
+  assert.equal(matchesApp('Doubao.exe', doubao), true)
+  assert.equal(matchesApp('doubao', doubao), true)
+  assert.equal(matchesApp('Chrome_WidgetWin_1', doubao), true)
+  assert.equal(matchesApp('*.exe', chrome), true)
+  assert.equal(appDisplayName(doubao), 'Doubao.exe')
+
+  const allowOnly = { allowedApps: ['Doubao.exe'] }
+  assert.equal(evaluatePolicy(allowOnly, doubao, { action: 'click', id: 1 }).allowed, true)
+  const outside = evaluatePolicy(allowOnly, chrome, { action: 'click', id: 1 })
+  assert.equal(outside.allowed, false)
+  assert.equal(outside.code, 'APP_POLICY_BLOCKED')
+  // open targets also respect allowedApps, including known aliases; non-allowed opens are refused.
+  assert.equal(evaluatePolicy(allowOnly, doubao, { action: 'open', text: '豆包' }).allowed, true)
+  assert.equal(evaluatePolicy(allowOnly, doubao, { action: 'open', text: 'notepad' }).code, 'APP_POLICY_BLOCKED')
+
+  const denied = { denyApps: ['cmd.exe', 'powershell*'] }
+  assert.equal(evaluatePolicy(denied, { exe: 'cmd.exe' }, { action: 'click' }).code, 'APP_POLICY_BLOCKED')
+  assert.equal(evaluatePolicy(denied, { exe: 'powershell.exe' }, { action: 'type', text: 'x' }).code, 'APP_POLICY_BLOCKED')
+  assert.equal(evaluatePolicy(denied, doubao, { action: 'open', text: 'cmd' }).code, 'APP_POLICY_BLOCKED')
+  assert.equal(evaluatePolicy(denied, doubao, { action: 'click' }).allowed, true)
+
+  const modes = { appPolicies: { 'Doubao.exe': 'readonly', 'notepad.exe': 'ask' } }
+  assert.equal(evaluatePolicy(modes, doubao, { action: 'click' }).code, 'APP_READONLY')
+  assert.equal(evaluatePolicy(modes, doubao, { action: 'type', text: 'x' }).code, 'APP_READONLY')
+  assert.equal(evaluatePolicy(modes, doubao, { action: 'open', text: 'notepad' }).allowed, true)
+  const observed = evaluatePolicy(modes, doubao, { action: 'ocr' })
+  assert.equal(observed.allowed, true)
+  assert.equal(observed.ask, false)
+  const asked = evaluatePolicy(modes, { exe: 'notepad.exe', title: '记事本' }, { action: 'type', text: 'hello' })
+  assert.equal(asked.allowed, true)
+  assert.equal(asked.ask, true)
+  assert.equal(asked.mode, 'ask')
+  assert.equal(evaluatePolicy({}, { exe: 'notepad.exe' }, { action: 'type', text: 'hello' }).ask, false)
+})
+
+test('password field detection, redaction and safe navigation keys', () => {
+  assert.equal(isSensitiveControl({ isPassword: true }), true)
+  assert.equal(isSensitiveControl({ role: 'edit', name: '密码' }), true)
+  assert.equal(isSensitiveControl({ role: 'edit', name: 'Password' }), true)
+  assert.equal(isSensitiveControl({ role: 'edit', automationId: 'passwordInput' }), true)
+  assert.equal(isSensitiveControl({ role: 'edit', name: '搜索' }), false)
+  assert.equal(safeControlName({ role: 'edit', name: '密码' }), '密码 [password field - input blocked]')
+  assert.equal(safeControlName({ role: 'edit', name: 'hunter2-real-value', isPassword: true }), 'Password field [password field - input blocked]')
+  assert.equal(safeControlName({ role: 'edit', name: '搜索' }), '搜索')
+  assert.equal(isSafePasswordKey('Tab'), true)
+  assert.equal(isSafePasswordKey('shift+tab'), true)
+  assert.equal(isSafePasswordKey('Escape'), true)
+  assert.equal(isSafePasswordKey('enter'), false)
+  assert.equal(isSafePasswordKey('ctrl+v'), false)
+  assert.match(SENSITIVE_FIELD_MESSAGE, /^SensitiveFieldRefused:/)
+})
+
+test('guard enforces policy, masks sensitive UIA names and refuses typing/setValue in password fields', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  const hostFg = { hwnd: '100', title: 'DeepSeek Harness', exe: 'DeepSeek Harness.exe', process: 'Chrome_WidgetWin_1', pid: 1, rect: [0, 0, 1000, 1000] }
+  driver.fg = hostFg
+  driver.foreground = async () => hostFg
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  await assert.rejects(
+    () => engine.runSteps([{ action: 'click', x: 500, y: 500, effect: 'none' }], { skipReview: true, verify: false }),
+    (e) => e.code === 'SENSITIVE_WINDOW_BLOCKED',
+  )
+  assert.equal(driver.calls.some((c) => c[0] === 'click'), false, 'no click reaches the DSH window')
+
+  // Normal app with sensitive UIA items: names are redacted before entering the observation.
+  const appFg = { hwnd: '200', title: '登录', exe: 'app.exe', process: 'AppWindow', pid: 2, rect: [0, 0, 1000, 1000] }
+  driver.fg = appFg
+  driver.foreground = async () => appFg
+  driver.uia = async () => [
+    { name: 'secret-typed-value', role: 'edit', x: 100, y: 200, w: 300, h: 40, sensitive: true, isPassword: true, iid: 'p1' },
+    { name: '密码', role: 'edit', x: 100, y: 260, w: 300, h: 40, isPassword: true, iid: 'p2' },
+    { name: '搜索', role: 'edit', x: 100, y: 320, w: 300, h: 40, iid: 'e3' },
+  ]
+  const obs = await guard.refreshItems({ newObservation: true })
+  assert.equal(obs.items[0].name, 'Password field [password field - input blocked]')
+  assert.equal(obs.items[0].isPassword, true)
+  assert.equal(obs.items[1].name, '密码 [password field - input blocked]')
+  assert.equal(obs.items[2].name, '搜索')
+  assert.equal(JSON.stringify(obs.items).includes('secret-typed-value'), false)
+
+  // Focusing a password field: safe navigation keys pass focus check; typing and submit keys are refused.
+  driver.focus = async () => ({ hwnd: '200', rect: [0, 0, 1000, 1000], field: { id: 'f1', name: 'raw-secret', sensitive: true, isPassword: true, rect: [100, 200, 300, 40] } })
+  await assert.rejects(
+    () => engine.runSteps([{ action: 'type', text: 'hunter2', effect: 'none' }], { skipReview: true, verify: false }),
+    (e) => e.code === 'SENSITIVE_FIELD_REFUSED' && /^SensitiveFieldRefused:/.test(e.message),
+  )
+  await assert.rejects(
+    () => engine.runSteps([{ action: 'press', text: 'enter', effect: 'none' }], { skipReview: true, verify: false }),
+    (e) => e.code === 'SENSITIVE_FIELD_REFUSED',
+  )
+  assert.equal(driver.calls.some((c) => c[0] === 'type' || c[0] === 'press'), false)
+
+  // ask-mode policy routes a mutating action through approval; readonly blocks it outright.
+  driver.focus = async () => ({ hwnd: '200', rect: [0, 0, 1000, 1000], field: null })
+  const approvals = []
+  const guarded = new Guard({
+    driver, bounds: BOUNDS, review: 'never', settle: 0,
+    approve: async (req) => { approvals.push(req); return 'denied' },
+    security: { appPolicies: { 'app.exe': 'readonly' } },
+  })
+  guarded.dataDir = dir
+  const eng2 = new Engine({ driver, guard: guarded, dataDir: dir, overlay: () => false })
+  await assert.rejects(
+    () => eng2.runSteps([{ action: 'click', x: 500, y: 500, effect: 'none' }], { skipReview: true, verify: false }),
+    (e) => e.code === 'APP_READONLY',
+  )
+  assert.equal(approvals.length, 0)
+  const asked = new Guard({
+    driver, bounds: BOUNDS, review: 'never', settle: 0,
+    approve: async (req) => { approvals.push(req); return 'denied' },
+    security: { appPolicies: { 'app.exe': 'ask' } },
+  })
+  asked.dataDir = dir
+  const eng3 = new Engine({ driver, guard: asked, dataDir: dir, overlay: () => false })
+  await assert.rejects(
+    () => eng3.runSteps([{ action: 'type', text: 'hello', effect: 'none' }], { skipReview: true, verify: false }),
+    /cancelled|denied/i,
+  )
+  assert.equal(approvals.length, 1)
+  assert.equal(approvals[0].policy, 'ask')
+})
+
+// ---- zoom (read-only enlarged crop) ----
+test('zoom validates region/center shortcuts and rejects out-of-bounds regions', () => {
+  const centered = validate([{ action: 'zoom', x: 500, y: 400, effect: 'none' }])
+  assert.deepEqual(
+    { x: centered[0].x, y: centered[0].y, w: centered[0].w, h: centered[0].h },
+    { x: 290, y: 240, w: 420, h: 320 },
+  )
+  const region = validate([{ action: 'zoom', x: 100, y: 120, w: 300, h: 200, effect: 'none' }])
+  assert.deepEqual({ x: region[0].x, y: region[0].y, w: region[0].w, h: region[0].h }, { x: 100, y: 120, w: 300, h: 200 })
+  const edge = validate([{ action: 'zoom', x: 950, y: 5, effect: 'none' }])
+  assert.equal(edge[0].x, 580)
+  assert.equal(edge[0].y, 0)
+  assert.throws(() => validate([{ action: 'zoom', effect: 'none' }]), /Invalid zoom/)
+  assert.throws(() => validate([{ action: 'zoom', x: 900, y: 900, w: 200, h: 100, effect: 'none' }]), /Invalid zoom region/)
+  assert.throws(() => validate([{ action: 'zoom', x: 100, y: 100, w: 0, h: 100, effect: 'none' }]), /Invalid zoom region/)
+})
+
+test('zoom captures the requested grid region, exposes the JPEG to the live result, and resets per batch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-zoom-'))
+  const driver = mockDriver()
+  const zoomCalls = []
+  driver.zoom = async ({ rect, maxEdge, quality }) => {
+    zoomCalls.push({ rect, maxEdge, quality })
+    return { jpeg: Buffer.from('fake-zoom-jpeg'), bytes: 15, width: rect.w, height: rect.h }
+  }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+
+  const out = await engine.runSteps([{ action: 'zoom', x: 100, y: 200, w: 300, h: 250, effect: 'none' }], { skipReview: true, verify: false })
+  assert.match(out.result, /^Zoomed region x=100 y=200 w=300 h=250/)
+  assert.deepEqual(zoomCalls[0].rect, { x: 100, y: 200, w: 300, h: 250 })
+  assert.equal(zoomCalls[0].maxEdge, 1024)
+  assert.equal(out.zoom.width, 300)
+  assert.equal(out.zoom.height, 250)
+  assert.equal(out.zoom.jpeg.toString(), 'fake-zoom-jpeg')
+  assert.deepEqual(out.zoom.grid, { x: 100, y: 200, w: 300, h: 250 })
+
+  const next = await engine.runSteps([{ action: 'move', x: 300, y: 300, effect: 'none' }], { skipReview: true, verify: false })
+  assert.equal(next.zoom, undefined, 'zoom state does not leak into the next batch')
+})
+
+test('zoom failure is reported without aborting the rest of the batch', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-zoom-fail-'))
+  const driver = mockDriver()
+  driver.zoom = async () => { throw Error('zoom helper exploded') }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const out = await engine.runSteps([{ action: 'zoom', x: 100, y: 100, w: 200, h: 200, effect: 'none' }], { skipReview: true, verify: false })
+  assert.match(out.result, /Zoom failed: zoom helper exploded/)
+  assert.equal(out.zoom, undefined)
 })

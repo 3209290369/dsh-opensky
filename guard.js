@@ -6,14 +6,75 @@
 // - stops a batch when an action had no visible effect or was repeated after that
 import { setTimeout as delay } from 'node:timers/promises'
 import { cost, needsHand } from './cost.js'
+import {
+  evaluatePolicy, normalizeSecurityConfig, isSensitiveControl, safeControlName,
+  isSafePasswordKey, SENSITIVE_FIELD_MESSAGE,
+} from './policy.js'
 
 const CHANGED_PIXELS = 3
 const NUMBERS_TTL = 20000
 const MAP_TTL = 5000
 const TREE_TTL = 4000
 const OCR_TTL = 2500
+const DEFAULT_OBS_TTL = 8000
+const RECT_TOLERANCE = 2
 
-function normalizeLabel(text) {
+function configuredObsTtl(value) {
+  const raw = value ?? process.env.DSH_OPENSKY_OBS_TTL_MS
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 500 && n <= 60000 ? Math.round(n) : DEFAULT_OBS_TTL
+}
+
+// ---- lightweight batch reflection helpers --------------------------------
+// Failure detection runs once per batch (not once per step) to keep the live
+// loop fast: an in-memory before mark, a fresh foreground/focus/UIA summary
+// after the batch, and a structured verdict for the next model round.
+const REFLECT_WINDOW_MS = 30000
+const DIALOG_OK = ['确定', '保存', 'ok', '是', 'yes']
+const DIALOG_CANCEL = ['取消', 'cancel', '否', 'no']
+const DIALOG_WORDS = /(?:是否保存|是否删除|确认退出|确认删除|用户账户控制|另存为|save changes|are you sure|confirm (?:delete|exit|save)|user account control|dialog|对话框|提示|警告|错误)/i
+
+function hashText(text) {
+  let h = 0x811c9dc5
+  const s = String(text || '')
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return (h >>> 0).toString(16).padStart(8, '0')
+}
+
+function sameArray(a, b, tol = 2) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+  return a.every((v, i) => Math.abs(Number(v) - Number(b[i])) <= tol)
+}
+
+function sameFocus(a, b) {
+  if (!a && !b) return true
+  if (!a || !b) return false
+  if (a.id !== b.id || a.name !== b.name) return false
+  if (a.rect == null && b.rect == null) return true
+  return sameArray(a.rect, b.rect)
+}
+
+function foregroundOf(fg) {
+  return {
+    hwnd: fg?.hwnd != null ? String(fg.hwnd) : '',
+    title: String(fg?.title ?? ''),
+    process: String(fg?.process ?? ''),
+    pid: fg?.pid ?? null,
+    rect: Array.isArray(fg?.rect) ? fg.rect : null,
+  }
+}
+
+function sigOfControls(controls) {
+  const rows = (controls || []).map((it) =>
+    `${it.role}|${it.name}|${Math.round((Number(it.x) || 0) / 4)}|${Math.round((Number(it.y) || 0) / 4)}|${it.focused ? 1 : 0}`)
+  rows.sort()
+  return hashText(rows.join('\n'))
+}
+
+export function normalizeLabel(text) {
   return String(text || '')
     .normalize('NFC')
     .toLowerCase()
@@ -21,6 +82,26 @@ function normalizeLabel(text) {
     .replace(/\s+/g, ' ')
     .replace(/[。.!！?？]+$/u, '')
     .trim()
+}
+
+function sameRect(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+  return a.every((v, i) => Math.abs(Number(v) - Number(b[i])) <= RECT_TOLERANCE)
+}
+
+function staleObsError(reason) {
+  const err = Error(`StaleObservation: ${reason}. Re-observe the screen using the fresh screenshot and its new observation_id.`)
+  err.code = 'STALE_OBSERVATION'
+  return err
+}
+
+// Redact sensitive/password fields before they reach the model or observation
+// cache. The host also marks IsPassword, but we enforce it again here so older
+// helpers / test drivers cannot leak a raw Name or allow type into the field.
+function itemSecurityFields(it) {
+  const sensitive = isSensitiveControl(it)
+  if (!sensitive) return { name: String(it?.name ?? '').slice(0, 96), sensitive: false }
+  return { name: safeControlName(it), sensitive: true, isPassword: true }
 }
 
 export class Guard {
@@ -32,6 +113,11 @@ export class Guard {
     review = 'matters',
     settle = 420,
     now = () => performance.now(),
+    observationTtl,
+    security = null,
+    allowedApps,
+    denyApps,
+    appPolicies,
   }) {
     this.driver = driver
     this.bounds = bounds
@@ -40,8 +126,19 @@ export class Guard {
     this.review = review === true ? 'matters' : review || 'matters'
     this.settle = settle
     this.now = now
+    this.obsTtl = configuredObsTtl(observationTtl)
+    this.security = normalizeSecurityConfig({
+      ...(security && typeof security === 'object' ? security : {}),
+      ...(allowedApps !== undefined ? { allowedApps } : {}),
+      ...(denyApps !== undefined ? { denyApps } : {}),
+      ...(appPolicies !== undefined ? { appPolicies } : {}),
+    })
+    this.obsSeq = 0
+    this.reflectSeq = 0
+    this.reflection = { noChangeStreak: 0, lastNoChangeAt: 0 }
     this.lastFrame = null
     this.observation = null
+    this.numbered = null
     this.ocr = null
     this.numbers = null
     this.attempts = new Map()
@@ -56,15 +153,21 @@ export class Guard {
 
   reset() {
     this.observation = null
+    this.numbered = null
     this.ocr = null
     this.numbers = null
     this.attempts.clear()
+    this.resetReflection()
     this.unverified = false
     this.focusBefore = null
     this.lastOwnAt = null
     this.ownCursor = null
     this.ownCursorAt = 0
     this.lastCrop = null
+  }
+
+  resetReflection() {
+    this.reflection = { noChangeStreak: 0, lastNoChangeAt: 0 }
   }
 
   // Remember our own input so a later gap in input activity can be attributed to the person.
@@ -133,8 +236,11 @@ export class Guard {
       const b = this.toPx((step.x ?? 0) + (step.w ?? 0), (step.y ?? 0) + (step.h ?? 0))
       return clampRect(a.x, a.y, b.x - a.x, b.y - a.y)
     }
-    if (['click', 'double_click', 'right_click', 'move'].includes(step.action) && step.x != null) {
-      const p = this.toPx(step.x, step.y)
+    if ((['click', 'double_click', 'right_click', 'move'].includes(step.action) && step.x != null) ||
+        (step.action === 'setValue' && (step.item?.x ?? step.x) != null)) {
+      const sx = step.action === 'setValue' ? (step.item?.x ?? step.x) : step.x
+      const sy = step.action === 'setValue' ? (step.item?.y ?? step.y) : step.y
+      const p = this.toPx(sx, sy)
       const pad = 110
       return clampRect(p.x - pad, p.y - pad, pad * 2, pad * 2)
     }
@@ -174,28 +280,126 @@ export class Guard {
   // rounds while the same window stays in front and the list is younger than
   // TREE_TTL (e.g. after typing, when the control tree did not change); any
   // click/press/open clears observation and forces a fresh scan next time.
-  async refreshItems({ force = false } = {}) {
+  //
+  // Every observation gets a fresh id and fresh element tokens. In live mode
+  // newObservation:true is used once per returned screenshot, so an id/token
+  // from an older round can never be replayed against a newer screen.
+  async refreshItems({ force = false, newObservation = false, snapshot = null } = {}) {
     const fg = await this.driver.foreground()
     const prev = this.observation
-    if (
-      !force && prev?.itemsScanned && Array.isArray(prev.items) &&
-      prev.window === fg.hwnd && prev.title === fg.title &&
+    const sameTree = !!(
+      prev?.itemsScanned && Array.isArray(prev.items) &&
+      String(prev.window) === String(fg.hwnd) && prev.title === fg.title &&
       this.now() - prev.itemsAt < TREE_TTL
-    ) {
+    )
+    if (!force && !newObservation && sameTree) {
       prev.app = fg
       return prev
     }
+    let items
+    let itemsAt
+    let reused = false
+    if (!force && newObservation && sameTree) {
+      // The UIA tree is recent and belongs to the same window: reuse it, but
+      // mint a new observation id + tokens so the old round cannot be replayed.
+      items = prev.items.map(({ token, obsId, ...rest }) => ({ ...rest }))
+      itemsAt = prev.itemsAt
+      reused = true
+    } else {
+      const raw = await this.driver.uia({ maxItems: 40, maxNodes: 300 })
+      items = []
+      for (const it of raw) {
+        const a = this.toStep(it.x + it.w / 2, it.y + it.h / 2)
+        const tl = this.toStep(it.x, it.y)
+        const br = this.toStep(it.x + it.w, it.y + it.h)
+        if (a.clamped) continue
+        const w = Math.max(1, br.x - tl.x)
+        const h = Math.max(1, br.y - tl.y)
+        const sec = itemSecurityFields(it)
+        items.push({
+          name: sec.name,
+          role: it.role,
+          focused: it.focused === true,
+          x: Math.max(0, Math.min(1000, Math.round(tl.x + w / 2))),
+          y: Math.max(0, Math.min(1000, Math.round(tl.y + h / 2))),
+          w,
+          h,
+          target: { window: fg.hwnd },
+          invoke: it.invoke === true && !!it.iid,
+          settable: it.settable === true && !!it.iid,
+          sensitive: sec.sensitive,
+          ...(sec.isPassword ? { isPassword: true } : {}),
+          iid: it.iid ? String(it.iid) : null,
+          source: 'uia',
+        })
+      }
+      itemsAt = this.now()
+    }
+    return this.installObservation({ fg, items, itemsAt, reused, prev, snapshot })
+  }
+
+  installObservation({ fg, items, itemsAt, reused = false, prev = null, snapshot = null }) {
+    this.obsSeq += 1
+    const id = `obs_${this.obsSeq}_${Math.floor(this.now())}`
+    const tokened = items.map((it, idx) => ({
+      ...it,
+      id: Number.isInteger(Number(it.id)) && Number(it.id) > 0 ? Number(it.id) : idx + 1,
+      token: `e${this.obsSeq}_${idx + 1}`,
+      obsId: id,
+    }))
+    const at = this.now()
+    const obs = {
+      id,
+      seq: this.obsSeq,
+      frame: reused ? (prev?.frame ?? null) : null,
+      snapshot: snapshot || (reused ? (prev?.snapshot ?? null) : null),
+      items: tokened,
+      window: fg.hwnd,
+      pid: fg.pid ?? null,
+      process: fg.process ?? null,
+      rect: Array.isArray(fg.rect) ? fg.rect.slice() : null,
+      dpi: fg.dpi ?? null,
+      screen: this.bounds ? { x: this.bounds.x, y: this.bounds.y, width: this.bounds.width, height: this.bounds.height } : null,
+      title: fg.title,
+      app: fg,
+      at,
+      itemsAt,
+      itemsScanned: true,
+      expiresAt: at + this.obsTtl,
+    }
+    this.observation = obs
+    return obs
+  }
+
+  // Attach metadata about the live screenshot that this observation backs
+  // (dimensions/physical screen/bytes). Binding dims are informational but are
+  // compared in tests and diagnostics; they never trigger a second capture.
+  attachSnapshot(obsId, meta) {
+    const obs = this.observation
+    if (!obs || (obsId && obs.id !== obsId) || !meta) return obs
+    obs.snapshot = { ...(obs.snapshot || {}), ...meta }
+    return obs
+  }
+
+  // Read-only UIA probe used by waitFor/wait conditions: returns mapped items
+  // without replacing the current observation (so a polling wait never breaks
+  // observation binding). Does not touch observation id/tokens/seq.
+  async scanItems() {
+    const fg = await this.driver.foreground()
     const raw = await this.driver.uia({ maxItems: 40, maxNodes: 300 })
     const items = []
-    for (const it of raw) {
+    for (let idx = 0; idx < raw.length; idx++) {
+      const it = raw[idx]
       const a = this.toStep(it.x + it.w / 2, it.y + it.h / 2)
       const tl = this.toStep(it.x, it.y)
       const br = this.toStep(it.x + it.w, it.y + it.h)
       if (a.clamped) continue
       const w = Math.max(1, br.x - tl.x)
       const h = Math.max(1, br.y - tl.y)
+      const sec = itemSecurityFields(it)
       items.push({
-        name: String(it.name).slice(0, 96),
+        id: idx + 1,
+        name: sec.name,
         role: it.role,
         focused: it.focused === true,
         x: Math.max(0, Math.min(1000, Math.round(tl.x + w / 2))),
@@ -204,22 +408,59 @@ export class Guard {
         h,
         target: { window: fg.hwnd },
         invoke: it.invoke === true && !!it.iid,
+        settable: it.settable === true && !!it.iid,
+        sensitive: sec.sensitive,
+        ...(sec.isPassword ? { isPassword: true } : {}),
         iid: it.iid ? String(it.iid) : null,
         source: 'uia',
       })
     }
-    const at = this.now()
-    this.observation = {
-      frame: prev?.frame ?? null,
-      items,
-      window: fg.hwnd,
-      title: fg.title,
-      app: fg,
-      at,
-      itemsAt: at,
-      itemsScanned: true,
+    return { items, window: fg.hwnd, title: fg.title, app: fg, at: this.now(), itemsAt: this.now(), itemsScanned: true }
+  }
+
+  // Resolve an element token from the observation the model was shown. Tokens
+  // are bound to one obs id, so a token from an older screenshot fails closed.
+  resolveToken(token, obs = this.observation) {
+    const t = String(token ?? '').trim()
+    if (!t) throw Error('Unknown element token.')
+    if (!obs) throw staleObsError('no active observation')
+    const item = (obs.items || []).find((it) => it.token === t)
+    if (!item) throw staleObsError(`unknown or expired element token "${t.slice(0, 40)}" — use a {token} from the latest Named controls list`)
+    return item
+  }
+
+  // Validate that an observation is still safe to act on: it is the current
+  // observation (not replaced), within TTL, and the foreground window identity
+  // (hwnd/pid/title/bounds/class/DPI) has not changed. Throws STALE_OBSERVATION.
+  async verifyObservation(obs = this.observation, { id = null, check = () => {} } = {}) {
+    const stale = (reason) => staleObsError(reason)
+    check()
+    if (!obs) throw stale('no active observation')
+    if (id && obs.id !== id) throw stale(`observation ${id} does not match the current observation ${obs.id}`)
+    if (this.observation && obs.id !== this.observation.id) throw stale(`observation ${obs.id} has been replaced by ${this.observation.id}`)
+    const age = this.now() - obs.at
+    if (age > this.obsTtl) throw stale(`observation expired (${Math.round(age)} ms > ${this.obsTtl} ms TTL)`)
+    let fg
+    try { fg = await this.driver.foreground() } catch { throw stale('the foreground window could not be verified') }
+    if (fg?.hwnd == null || String(fg.hwnd) !== String(obs.window)) {
+      throw stale(`foreground window changed (${obs.window} -> ${fg?.hwnd ?? 'none'})`)
     }
-    return this.observation
+    if (obs.pid != null && fg?.pid != null && Number(fg.pid) !== Number(obs.pid)) {
+      throw stale(`foreground process changed (${obs.pid} -> ${fg.pid})`)
+    }
+    if (obs.title !== (fg?.title ?? '')) {
+      throw stale(`window title changed ("${String(obs.title).slice(0, 60)}" -> "${String(fg?.title ?? '').slice(0, 60)}")`)
+    }
+    if (obs.process && fg?.process && obs.process !== fg.process) {
+      throw stale(`window class changed (${obs.process} -> ${fg.process})`)
+    }
+    if (Array.isArray(obs.rect) && Array.isArray(fg?.rect) && !sameRect(obs.rect, fg.rect)) {
+      throw stale(`window bounds changed (${obs.rect.join(',')} -> ${fg.rect.join(',')})`)
+    }
+    if (obs.dpi != null && fg?.dpi != null && Number(obs.dpi) !== Number(fg.dpi)) {
+      throw stale(`window DPI changed (${obs.dpi} -> ${fg.dpi})`)
+    }
+    return { ok: true, fg }
   }
 
   // Windows built-in OCR fallback for windows whose accessibility tree is
@@ -266,6 +507,92 @@ export class Guard {
     return this.ocr
   }
 
+  // Adopt the numbered controls that were drawn onto the latest live snapshot.
+  // The same items feed controlsHint(), click-by-id and click-by-label so the
+  // numbers on the image and the action targets cannot drift apart.
+  adoptSnapshot(rawItems, fg, { at = this.now() } = {}) {
+    const items = []
+    const used = new Set()
+    for (const it of Array.isArray(rawItems) ? rawItems : []) {
+      const x0 = Number(it.x) || 0
+      const y0 = Number(it.y) || 0
+      const w0 = Math.max(1, Number(it.w) || 0)
+      const h0 = Math.max(1, Number(it.h) || 0)
+      const a = this.toStep(x0 + w0 / 2, y0 + h0 / 2)
+      if (a.clamped) continue
+      const tl = this.toStep(x0, y0)
+      const br = this.toStep(x0 + w0, y0 + h0)
+      const id = Number.isInteger(Number(it.id)) && Number(it.id) > 0 ? Number(it.id) : null
+      if (id != null) {
+        if (used.has(id)) continue
+        used.add(id)
+      }
+      const sec = itemSecurityFields(it)
+      items.push({
+        id,
+        name: sec.name,
+        role: it.role,
+        focused: it.focused === true,
+        x: Math.max(0, Math.min(1000, Math.round(tl.x + Math.max(1, br.x - tl.x) / 2))),
+        y: Math.max(0, Math.min(1000, Math.round(tl.y + Math.max(1, br.y - tl.y) / 2))),
+        w: Math.max(1, br.x - tl.x),
+        h: Math.max(1, br.y - tl.y),
+        target: { window: fg?.hwnd },
+        invoke: it.invoke === true && !!it.iid,
+        settable: it.settable === true && !!it.iid,
+        sensitive: sec.sensitive,
+        ...(sec.isPassword ? { isPassword: true } : {}),
+        iid: it.iid ? String(it.iid) : null,
+        source: it.source || 'uia',
+      })
+    }
+    // Fall back to sequential ids if the host did not pre-number items.
+    if (items.length && items.every((it) => it.id == null)) {
+      items.forEach((it, i) => { it.id = i + 1 })
+    }
+    this.obsSeq += 1
+    const id = `obs_${this.obsSeq}_${Math.floor(at)}`
+    const tokened = items.map((it, idx) => ({ ...it, token: `e${this.obsSeq}_${idx + 1}`, obsId: id }))
+    const obs = {
+      id,
+      seq: this.obsSeq,
+      frame: null,
+      snapshot: null,
+      items: tokened,
+      window: fg?.hwnd ?? null,
+      pid: fg?.pid ?? null,
+      process: fg?.process ?? null,
+      rect: Array.isArray(fg?.rect) ? fg.rect.slice() : null,
+      dpi: fg?.dpi ?? null,
+      screen: this.bounds ? { x: this.bounds.x, y: this.bounds.y, width: this.bounds.width, height: this.bounds.height } : null,
+      title: fg?.title ?? '',
+      app: fg || null,
+      at,
+      itemsAt: at,
+      itemsScanned: true,
+      expiresAt: at + this.obsTtl,
+    }
+    this.observation = obs
+    this.numbered = tokened.length
+      ? { at, id: obs.id, window: obs.window, title: obs.title, items: tokened.slice() }
+      : null
+    return obs
+  }
+
+  // Resolve a numbered control from the latest numbered snapshot. Any action
+  // that clears observation (click/press/open/...) or a newer UIA scan makes
+  // the old numbers fail closed instead of clicking a moved control.
+  resolveId(id, obs = this.observation) {
+    const n = Number(id)
+    if (!Number.isInteger(n) || n < 1) throw Error(`Unknown control id ${id}. Use a number shown in the latest screenshot.`)
+    if (!obs) throw staleObsError(`Numbered observation is stale — Unknown control id ${n}. Use a number shown in the latest screenshot.`)
+    const item =
+      (obs.items || []).find((it) => Number(it.id) === n) ||
+      (this.numbered && this.numbered.id === obs.id ? this.numbered.items.find((it) => it.id === n) : null)
+    if (!item) throw staleObsError(`Unknown control id ${n} (or it expired) — use an id/token from the latest screenshot`)
+    return item
+  }
+
   // Cached OCR result for the current window, if it was produced recently
   // (e.g. by an explicit ocr action in the last batch).
   ocrHint({ maxAge = 15000 } = {}) {
@@ -277,8 +604,8 @@ export class Guard {
     return ocr
   }
 
-  hit(x, y) {
-    const items = this.observation?.items || []
+  hit(x, y, obs = this.observation) {
+    const items = obs?.items || []
     let best = null
     for (const it of items) {
       if (x < it.x - it.w / 2 || x > it.x + it.w / 2 || y < it.y - it.h / 2 || y > it.y + it.h / 2) continue
@@ -290,8 +617,8 @@ export class Guard {
   // Like hit(), but only returns controls that can be activated directly with
   // InvokePattern. Needed when a button contains an inner text element: the
   // smaller text child wins hit(), which would otherwise lose the button handle.
-  hitInvokable(x, y) {
-    const items = this.observation?.items || []
+  hitInvokable(x, y, obs = this.observation) {
+    const items = obs?.items || []
     let best = null
     for (const it of items) {
       if (!it.invoke || !it.iid) continue
@@ -301,7 +628,7 @@ export class Guard {
     return best
   }
 
-  findLabel(label) {
+  findLabel(label, obs = this.observation) {
     const wanted = normalizeLabel(label)
     if (!wanted) return null
     const search = (items) => {
@@ -320,7 +647,6 @@ export class Guard {
         return a.w * a.h - b.w * b.h
       })[0]
     }
-    const obs = this.observation
     const hit = search(obs?.items || [])
     if (hit) return hit
     // Fallback to OCR text lines (canvas apps / windows without UIA names).
@@ -350,6 +676,375 @@ export class Guard {
     return { action: 'click', x: item.x, y: item.y, effect: 'none', number: n, item }
   }
 
+  // ---- batch reflection: lightweight failure detection ---------------------
+  controlsFromRaw(rawItems) {
+    const out = []
+    for (const it of Array.isArray(rawItems) ? rawItems : []) {
+      const w0 = Math.max(1, Number(it.w) || 0)
+      const h0 = Math.max(1, Number(it.h) || 0)
+      const c = this.toStep((Number(it.x) || 0) + w0 / 2, (Number(it.y) || 0) + h0 / 2)
+      if (c.clamped) continue
+      const name = String(it.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 96)
+      const role = String(it.role ?? '').toLowerCase().slice(0, 24)
+      if (!name && !role) continue
+      out.push({
+        name, role, x: c.x, y: c.y,
+        w: Math.round((w0 / Math.max(1, this.bounds.width)) * 1000),
+        h: Math.round((h0 / Math.max(1, this.bounds.height)) * 1000),
+        focused: it.focused === true,
+      })
+      if (out.length >= 80) break
+    }
+    return out
+  }
+
+  controlsFromGrid(items) {
+    return (Array.isArray(items) ? items : []).slice(0, 80).map((it) => ({
+      name: String(it.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 96),
+      role: String(it.role ?? '').toLowerCase().slice(0, 24),
+      x: Number(it.x) || 0,
+      y: Number(it.y) || 0,
+      w: Number(it.w) || 0,
+      h: Number(it.h) || 0,
+      focused: it.focused === true,
+    }))
+  }
+
+  focusOf(focus) {
+    const field = focus?.field || null
+    return {
+      id: field?.id ? String(field.id) : '',
+      name: String(field?.name ?? ''),
+      rect: Array.isArray(field?.rect) ? field.rect.map((n) => Math.round(Number(n) || 0)) : null,
+    }
+  }
+
+  // One side of a batch's before/after observation. Never replaces the bound
+  // observation / element tokens: token binding and reflection are independent.
+  // full:false reuses the latest UIA items from the screenshot shown to the
+  // model (saves a UIA scan before the first action); full:true rescans after.
+  async captureBatchState({ mark = false, full = true, check = () => {} } = {}) {
+    check()
+    const now = this.now()
+    const reuseObs = !full && this.observation?.itemsScanned && Array.isArray(this.observation.items) &&
+      this.now() - this.observation.itemsAt < REFLECT_WINDOW_MS
+    let fg = null
+    let focus = null
+    let raw = null
+    let markInfo = null
+    let usedState = false
+    if (typeof this.driver?.state === 'function') {
+      try {
+        const st = await this.driver.state({ mark, uia: !reuseObs, maxItems: 64, maxNodes: 320 })
+        usedState = true
+        fg = st?.foreground || null
+        focus = st?.focus || null
+        if (!reuseObs && Array.isArray(st?.items)) raw = st.items
+        if (st?.mark) {
+          markInfo = {
+            left: Number(st.mark.left) || 0,
+            top: Number(st.mark.top) || 0,
+            width: Number(st.mark.width) || this.bounds.width,
+            height: Number(st.mark.height) || this.bounds.height,
+          }
+        }
+      } catch {
+        usedState = false
+      }
+    }
+    if (!usedState) {
+      try { fg = await this.driver.foreground() } catch {}
+      try { focus = typeof this.driver.focus === 'function' ? await this.driver.focus() : null } catch {}
+      if (!reuseObs) {
+        try { raw = await this.driver.uia({ maxItems: 64, maxNodes: 320 }) } catch { raw = [] }
+      }
+      if (mark && typeof this.driver.markScreen === 'function') {
+        try {
+          const m = await this.driver.markScreen()
+          if (m) {
+            markInfo = {
+              left: Number(m.left) || 0,
+              top: Number(m.top) || 0,
+              width: Number(m.width) || this.bounds.width,
+              height: Number(m.height) || this.bounds.height,
+            }
+          }
+        } catch {}
+      }
+    }
+    if (!fg) {
+      try { fg = await this.driver.foreground() } catch {}
+    }
+    const controls = reuseObs
+      ? this.controlsFromGrid(this.observation.items)
+      : this.controlsFromRaw(raw || [])
+    return {
+      obsId: `reflect_${++this.reflectSeq}_${Math.floor(now)}`,
+      at: now,
+      fg: foregroundOf(fg),
+      focus: this.focusOf(focus),
+      controls,
+      uiaHash: sigOfControls(controls),
+      uiaCount: controls.length,
+      mark: markInfo,
+    }
+  }
+
+  batchSignature(steps) {
+    const mutating = (Array.isArray(steps) ? steps : []).filter((s) =>
+      !['wait', 'waitFor', 'ocr', 'label', 'box', 'line', 'zoom', 'move'].includes(s?.action))
+    if (!mutating.length) return ''
+    const rows = mutating.map((s) => [
+      s.action,
+      s.text != null ? String(s.text).slice(0, 80).toLowerCase() : '',
+      s.dy != null ? String(s.dy) : '',
+      s.seconds != null ? String(s.seconds) : '',
+      s.x != null ? Math.round(Number(s.x)) : '',
+      s.y != null ? Math.round(Number(s.y)) : '',
+      s.w != null ? Math.round(Number(s.w)) : '',
+      s.h != null ? Math.round(Number(s.h)) : '',
+      s.repeat != null ? String(s.repeat) : '',
+      s.hold != null ? String(s.hold) : '',
+      s.id != null ? `id:${s.id}` : '',
+      s.token != null ? `tok:${s.token}` : '',
+    ].join('|'))
+    return hashText(rows.join('\n'))
+  }
+
+  // Bounding rect (in screen/frame pixels) of the batch's spatial targets.
+  // Returns null for whole-screen actions (type/press/no target/large union).
+  batchTargetRect(steps) {
+    let box = null
+    const frame = { left: this.bounds.x, top: this.bounds.y, width: this.bounds.width, height: this.bounds.height }
+    for (const s of Array.isArray(steps) ? steps : []) {
+      if (!s || ['type', 'press', 'wait', 'waitFor', 'ocr', 'zoom', 'label', 'box', 'line', 'open', 'record'].includes(s.action)) continue
+      const r = this.regionPx(s, frame)
+      if (!r || r.w <= 0 || r.h <= 0) continue
+      if (!box) box = { ...r }
+      else {
+        const x1 = Math.min(box.x, r.x)
+        const y1 = Math.min(box.y, r.y)
+        const x2 = Math.max(box.x + box.w, r.x + r.w)
+        const y2 = Math.max(box.y + box.h, r.y + r.h)
+        box = { x: x1, y: y1, w: x2 - x1, h: y2 - y1 }
+      }
+    }
+    if (!box) return null
+    const area = Math.max(1, this.bounds.width * this.bounds.height)
+    return (box.w * box.h) / area <= 0.7 ? box : null
+  }
+
+  async diffBatchState(before, targetRect) {
+    let whole = null
+    let target = null
+    if (before?.mark && typeof this.driver.diffMark === 'function') {
+      try { whole = await this.driver.diffMark() } catch {}
+      if (targetRect && targetRect.w > 0 && targetRect.h > 0) {
+        try { target = await this.driver.diffMark(targetRect) } catch {}
+      }
+    }
+    const total = whole?.total ?? 1
+    const changed = whole?.changed ?? 0
+    const mismatch = whole?.mismatch === true
+    return {
+      changed,
+      total,
+      ratio: total > 0 ? changed / total : 0,
+      pixelChanged: mismatch || changed >= CHANGED_PIXELS,
+      targetChanged: target ? (target.mismatch || (target.changed ?? 0) >= CHANGED_PIXELS) : null,
+      targetRect: targetRect || null,
+    }
+  }
+
+  dialogOf(before, after) {
+    const beforeNames = new Set(before.controls.map((c) => c.name.toLowerCase()))
+    const afterNames = new Set(after.controls.map((c) => c.name.toLowerCase()))
+    const beforeKeys = new Set(before.controls.map((c) => `${c.role}|${c.name}`))
+    const added = after.controls.filter((c) => !beforeKeys.has(`${c.role}|${c.name}`))
+    const addedNames = added.map((c) => c.name).filter(Boolean)
+    const native = after.fg.process === '#32770' && (before.fg.process !== '#32770' || before.fg.hwnd !== after.fg.hwnd)
+    const hasOk = DIALOG_OK.some((n) => afterNames.has(n)) && !DIALOG_OK.some((n) => beforeNames.has(n))
+    const hasCancel = DIALOG_CANCEL.some((n) => afterNames.has(n)) && !DIALOG_CANCEL.some((n) => beforeNames.has(n))
+    const pair = hasOk && hasCancel
+    const strong = added.some((c) =>
+      (['window', 'dialog', 'alert', 'pane', 'custom'].includes(c.role) && DIALOG_WORDS.test(c.name)) ||
+      (DIALOG_WORDS.test(c.name) && pair))
+    const appeared = native || strong || (pair && added.length >= 2 && added.some((c) => c.role === 'window' || c.role === 'dialog'))
+    return { appeared, native, title: after.fg.title, added: addedNames.slice(0, 6) }
+  }
+
+  noteProgress(sig = '') {
+    if (sig) this.attempts.delete(sig)
+    this.reflection = { noChangeStreak: 0, lastNoChangeAt: 0 }
+  }
+
+  recordNoChange(sig) {
+    const now = this.now()
+    if (this.reflection.lastNoChangeAt && now - this.reflection.lastNoChangeAt > REFLECT_WINDOW_MS) {
+      this.reflection.noChangeStreak = 0
+    }
+    const prior = this.attempts.get(sig)
+    const sameCount = (prior && now - prior.at < REFLECT_WINDOW_MS ? prior.count : 0) + 1
+    this.attempts.set(sig, { count: sameCount, at: now })
+    this.reflection.noChangeStreak = (this.reflection.noChangeStreak || 0) + 1
+    this.reflection.lastNoChangeAt = now
+    return { sameCount, streak: this.reflection.noChangeStreak }
+  }
+
+  // Compare before/after batch states and produce a structured reflection.
+  async reflectBatch(before, after, steps, { more = false, targetRect = null } = {}) {
+    const sig = this.batchSignature(steps)
+    const pixel = await this.diffBatchState(before, targetRect)
+    const uiaChanged = before.uiaHash !== after.uiaHash
+    const beforeKeys = new Set(before.controls.map((c) => `${c.role}|${c.name}`))
+    const afterKeys = new Set(after.controls.map((c) => `${c.role}|${c.name}`))
+    const added = after.controls.filter((c) => !beforeKeys.has(`${c.role}|${c.name}`)).map((c) => c.name).filter(Boolean).slice(0, 6)
+    const removed = before.controls.filter((c) => !afterKeys.has(`${c.role}|${c.name}`)).map((c) => c.name).filter(Boolean).slice(0, 6)
+    const focusChanged = !sameFocus(before.focus, after.focus)
+    const hwndChanged = before.fg.hwnd !== after.fg.hwnd || before.fg.process !== after.fg.process
+    const titleChanged = before.fg.title !== after.fg.title
+    const dialog = this.dialogOf(before, after)
+
+    let classification
+    if (dialog.appeared) classification = 'BlockedByDialog'
+    else if (hwndChanged) classification = 'WindowChanged'
+    else if (pixel.pixelChanged || uiaChanged || focusChanged || titleChanged) classification = 'Changed'
+    else classification = 'NoVisibleChange'
+
+    let action = 'Continue'
+    let pause = false
+    let stop = false
+    let message = ''
+    let sameCount = 0
+    let streak = this.reflection.noChangeStreak || 0
+
+    if (classification === 'NoVisibleChange') {
+      const counts = this.recordNoChange(sig)
+      sameCount = counts.sameCount
+      streak = counts.streak
+      this.unverified = true
+      if (streak >= 3) {
+        action = 'PauseForHuman'
+        pause = true
+        stop = true
+        message = 'Paused · No visible progress after 3 consecutive actions. Human help needed.'
+      } else if (sameCount >= 2) {
+        action = 'SwitchStrategy'
+        stop = more
+        message = `NoVisibleChange: The same action had no visible effect ${sameCount} times. Re-observe the fresh screenshot and switch strategy (use ocr or exact control names / different keys) — do not repeat it.`
+      } else if (more) {
+        action = 'ObserveAgain'
+        message = 'NoVisibleChange: No visible change yet. Continue with the next action if the target is clear; check the next screenshot before repeating this input.'
+      } else {
+        action = 'ObserveAgain'
+        message = 'NoVisibleChange: No visible change. Inspect the next image. Do not repeat this input or assume it worked; re-observe and switch strategy.'
+      }
+    } else {
+      this.noteProgress(sig)
+      this.unverified = false
+      if (classification === 'BlockedByDialog') {
+        action = 'InspectDialog'
+        stop = true
+        message = `BlockedByDialog: A dialog/alert appeared${dialog.title ? ` ("${String(dialog.title).slice(0, 60)}")` : ''}. Inspect the fresh screenshot and handle it explicitly before continuing.`
+      } else if (classification === 'WindowChanged') {
+        action = 'InspectNewWindow'
+        message = `WindowChanged: Active window changed from "${String(before.fg.title).slice(0, 40)}" to "${String(after.fg.title).slice(0, 40)}". Inspect the new window before continuing.`
+      } else {
+        const bits = []
+        if (pixel.pixelChanged) bits.push(`pixels ${(pixel.ratio * 100).toFixed(1)}%`)
+        if (pixel.targetChanged != null) bits.push(pixel.targetChanged ? 'target region changed' : 'target region unchanged')
+        if (uiaChanged) bits.push(`UIA ${before.uiaCount}->${after.uiaCount}`)
+        if (focusChanged) bits.push(after.focus.name ? `focus "${after.focus.name.slice(0, 30)}"` : 'focus changed')
+        if (titleChanged) bits.push('title changed')
+        message = `Changed: The screen changed${bits.length ? ` (${bits.join(', ')})` : ''}. Check the result in the new image before continuing.`
+      }
+    }
+
+    return {
+      classification,
+      message,
+      action,
+      pause,
+      stop,
+      signature: sig,
+      sameActionCount: sameCount,
+      noChangeStreak: streak,
+      reflection: {
+        beforeObsId: before.obsId,
+        afterObsId: after.obsId,
+        classification,
+        changed: classification !== 'NoVisibleChange',
+        action,
+        pause,
+        stop,
+        message,
+        sameActionCount: sameCount,
+        noChangeStreak: streak,
+        evidence: {
+          pixel: {
+            changed: pixel.changed,
+            total: pixel.total,
+            ratio: Number(pixel.ratio.toFixed(6)),
+            pixelChanged: pixel.pixelChanged,
+            targetChanged: pixel.targetChanged,
+            targetRect: pixel.targetRect,
+          },
+          uia: {
+            beforeHash: before.uiaHash,
+            afterHash: after.uiaHash,
+            changed: uiaChanged,
+            beforeCount: before.uiaCount,
+            afterCount: after.uiaCount,
+            added,
+            removed,
+          },
+          foreground: {
+            beforeHwnd: before.fg.hwnd,
+            afterHwnd: after.fg.hwnd,
+            changed: hwndChanged,
+            titleChanged,
+            beforeTitle: before.fg.title,
+            afterTitle: after.fg.title,
+          },
+          focus: { before: before.focus, after: after.focus, changed: focusChanged },
+          dialog,
+        },
+      },
+    }
+  }
+
+  // Lightweight mid-batch probe: did the previous action change the window or
+  // screen enough that the next coordinate/token action would be blind?
+  async probeTransition(before, { delayMs = 60, check = () => {} } = {}) {
+    if (!before) return null
+    if (delayMs > 0) await delay(delayMs)
+    check()
+    let fg = null
+    try { fg = await this.driver.foreground() } catch {}
+    if (fg) {
+      const cls = String(fg.process ?? '')
+      if (cls === '#32770' && before.fg.process !== '#32770') {
+        return { transition: 'BlockedByDialog', foreground: foregroundOf(fg), detail: 'native dialog appeared' }
+      }
+      if (String(fg.hwnd ?? '') !== String(before.fg.hwnd ?? '') || cls !== before.fg.process) {
+        return { transition: 'WindowChanged', foreground: foregroundOf(fg), detail: 'foreground window changed' }
+      }
+    }
+    if (before.mark && typeof this.driver.diffMark === 'function') {
+      try {
+        const d = await this.driver.diffMark()
+        if (d && (d.mismatch || (d.changed ?? 0) >= CHANGED_PIXELS)) {
+          return {
+            transition: 'Changed',
+            diff: { changed: d.changed, total: d.total, ratio: d.total ? d.changed / d.total : 0 },
+            detail: 'screen changed after the previous action',
+          }
+        }
+      } catch {}
+    }
+    return null
+  }
+
   // ---- review ----
   kindFor(step, appInfo) {
     const item = step.item || this.hit(step.x, step.y)
@@ -358,19 +1053,75 @@ export class Guard {
     return { item: item || null, kind: kind || null }
   }
 
+  // ---- app-level security policy (password fields / secure desktops / allowlist) ----
+  policyFor(fg, step) {
+    const result = evaluatePolicy(this.security, fg, step)
+    if (!result.allowed) {
+      const err = Error(result.message)
+      err.code = result.code
+      throw err
+    }
+    return { ...result, fg }
+  }
+
+  sanitizeFocus(focus) {
+    if (!focus || !focus.field || !isSensitiveControl(focus.field)) return focus
+    return {
+      ...focus,
+      field: { ...focus.field, name: safeControlName(focus.field), sensitive: true, isPassword: true },
+    }
+  }
+
+  assertSensitiveInput(step, focus) {
+    const field = focus?.field
+    if (!field || !isSensitiveControl(field)) return
+    if (step.action === 'type' || (step.action === 'press' && !isSafePasswordKey(step.text))) {
+      const err = Error(SENSITIVE_FIELD_MESSAGE)
+      err.code = 'SENSITIVE_FIELD_REFUSED'
+      throw err
+    }
+  }
+
+  // Used by skipReview local commands: policy checks still apply even when the
+  // normal approval/verify path is bypassed.
+  async assertAllowed(step, { check = () => {} } = {}) {
+    check()
+    const fg = await this.driver.foreground()
+    const result = this.policyFor(fg, step)
+    if (['type', 'press'].includes(step.action) && !step.browserRef && !step.browser_ref && typeof this.driver.focus === 'function') {
+      let focus = null
+      try { focus = await this.driver.focus() } catch {}
+      if (focus) {
+        focus = this.sanitizeFocus(focus)
+        this.assertSensitiveInput(step, focus)
+        this.focusBefore = focus
+      }
+    }
+    return { ...result, fg }
+  }
+
   async before(step, { check = () => {}, typed = false, light = false } = {}) {
     check()
     await this.checkTakeover()
     let fg = await this.driver.foreground()
+    const policy = this.policyFor(fg, step)
+    let focusInfo = null
+    if (['type', 'press'].includes(step.action) && !step.browserRef && !step.browser_ref && typeof this.driver.focus === 'function') {
+      try { focusInfo = await this.driver.focus() } catch {}
+      if (focusInfo) {
+        focusInfo = this.sanitizeFocus(focusInfo)
+        this.assertSensitiveInput(step, focusInfo)
+      }
+    }
     // Resolve what a click or drag lands on (UIA map) before classifying its risk,
     // mirroring Opensky guard.before(): observation.map ??= this.map().
     let mappedItem = step.item || null
-    if (light && this.review === 'never') {
+    if (light && this.review === 'never' && !policy.ask) {
       // Live fast path: no approval and no per-step pixel verification, so neither
       // the UIA risk map (~100 ms) nor the in-memory mark (~110 ms) is needed;
       // only keep the focus guard used while typing/pressing.
-      if (['type', 'press'].includes(step.action)) this.focusBefore = await this.driver.focus()
-      return { frame: null, mark: null, item: mappedItem, kind: null, app: fg }
+      if (focusInfo) this.focusBefore = focusInfo
+      return { frame: null, mark: null, item: mappedItem, kind: null, app: fg, policy }
     }
     // Risk classification only matters when an approval can be shown. With
     // review=never skip the fresh UIA tree: it costs 0.3–1 s per click and no
@@ -386,17 +1137,19 @@ export class Guard {
     const always =
       step.number != null ||
       (step.action === 'click' && step.text != null && !step.item) // click by name (not yet resolved)
-    const mutating = !['wait', 'label', 'box', 'line', 'move'].includes(step.action)
-    let ask = false
-    if (this.review === 'all') ask = mutating
-    else if (this.review === 'matters') ask = kind !== null || always
-    else if (this.review === 'hand') ask = hands || always
+    const mutating = !['wait', 'waitFor', 'ocr', 'zoom', 'label', 'box', 'line', 'move'].includes(step.action)
+    let ask = policy.ask === true
+    if (this.review === 'all') ask = ask || mutating
+    else if (this.review === 'matters') ask = ask || kind !== null || always
+    else if (this.review === 'hand') ask = ask || hands || always
     if (ask) {
       const outcome = await this.approve({
         step,
         item,
-        kind: kind || step.effect || 'action',
-        app: { title: fg.title, process: fg.process, pid: fg.pid },
+        kind: kind || (policy.ask ? 'app-policy' : null) || step.effect || 'action',
+        app: { title: fg.title, process: fg.process, exe: fg.exe, exePath: fg.exePath, pid: fg.pid },
+        policy: policy.mode,
+        policyAsk: policy.ask === true,
         mutating,
       })
       check()
@@ -415,17 +1168,27 @@ export class Guard {
         if (back?.hwnd === fg.hwnd) fg = back
       } catch {}
     }
-    if (['type', 'press'].includes(step.action)) this.focusBefore = await this.driver.focus()
+    if (['type', 'press'].includes(step.action) && !step.browserRef && !step.browser_ref) {
+      if (ask && typeof this.driver.focus === 'function') {
+        // The approval panel may have moved focus; re-check before sending input.
+        try { focusInfo = await this.driver.focus() } catch { focusInfo = null }
+        if (focusInfo) {
+          focusInfo = this.sanitizeFocus(focusInfo)
+          this.assertSensitiveInput(step, focusInfo)
+        }
+      }
+      this.focusBefore = focusInfo
+    }
     let frame = null
     let mark = null
-    if (!['move', 'wait', 'label', 'box', 'line'].includes(step.action)) {
+    if (!['move', 'wait', 'waitFor', 'ocr', 'zoom', 'label', 'box', 'line'].includes(step.action)) {
       if (typeof this.driver.markScreen === 'function') {
         // In-memory reference frame: ~50 ms instead of PNG capture+encode (~150 ms).
         try { mark = await this.driver.markScreen() } catch { mark = null }
       }
       if (!mark) frame = await this.peekFrame()
     }
-    return { frame, mark, item, kind, app: fg }
+    return { frame, mark, item, kind, app: fg, policy }
   }
 
   // Called between typing chunks; stops if focus left the window we reviewed.
@@ -437,12 +1200,13 @@ export class Guard {
 
   // Should this step visibly change the screen?
   shouldVerify(step) {
-    return ['click', 'double_click', 'right_click', 'drag', 'scroll', 'press', 'type', 'open', 'copy_region'].includes(step.action)
+    return ['click', 'double_click', 'right_click', 'drag', 'scroll', 'press', 'type', 'setValue', 'open', 'copy_region'].includes(step.action)
   }
 
   signature(step, hwnd) {
     return [
       step.action,
+      step.id ?? '',
       step.text ? step.text.slice(0, 80) : '',
       step.dy ?? '',
       step.x != null ? Math.round(step.x / 10) : '',
@@ -478,10 +1242,13 @@ export class Guard {
       fg.hwnd !== this.focusBefore.hwnd
     ) {
       this.focusBefore = null
+      this.noteProgress(this.signature(step, before.app?.hwnd))
       return {
         changed: true,
         status: 'strayed',
-        message: 'The target changed mid-action. Inspect the next image. Do not repeat this input or assume it worked.',
+        classification: 'WindowChanged',
+        action: 'InspectNewWindow',
+        message: 'WindowChanged: The target changed mid-action. Inspect the next image. Do not repeat this input or assume it worked.',
         stop: true,
       }
     }
@@ -503,7 +1270,7 @@ export class Guard {
     if (!b) return { changed: false, status: 'skipped', message: '', stop: false }
     const diff = await this.driver.compare(b.png, a.png, rect)
     const windowChanged = before.app && before.app.hwnd !== fg.hwnd
-    return this.outcome(step, before, diff.mismatch || windowChanged || diff.changed >= CHANGED_PIXELS, more)
+    return this.outcome(step, before, diff.mismatch || windowChanged || diff.changed >= CHANGED_PIXELS, more, { windowChanged })
   }
 
   // Fast verification path: poll an in-memory screen diff after the action and stop as
@@ -550,59 +1317,89 @@ export class Guard {
       fg.hwnd !== this.focusBefore.hwnd
     ) {
       this.focusBefore = null
+      this.noteProgress(this.signature(step, before.app?.hwnd))
       return {
         changed: true,
         status: 'strayed',
-        message: 'The target changed mid-action. Inspect the next image. Do not repeat this input or assume it worked.',
+        classification: 'WindowChanged',
+        action: 'InspectNewWindow',
+        message: 'WindowChanged: The target changed mid-action. Inspect the next image. Do not repeat this input or assume it worked.',
         stop: true,
       }
     }
     this.focusBefore = null
     const windowChanged = before.app && before.app.hwnd !== fg.hwnd
-    return this.outcome(step, before, changed || windowChanged, more)
+    return this.outcome(step, before, changed || windowChanged, more, { windowChanged })
   }
 
-  // Shared tail of after(): maps "did the screen change?" to the Opensky status/message.
-  outcome(step, before, changed, more) {
+  // Shared tail of after(): maps "did the screen change?" to a structured
+  // classification. Two no-change attempts of the same action require a fresh
+  // observation + strategy switch; three consecutive failures pause for a human.
+  outcome(step, before, changed, more, meta = {}) {
     const sig = this.signature(step, before.app?.hwnd)
     if (changed) {
-      this.attempts.delete(sig)
+      this.noteProgress(sig)
       this.unverified = false
+      if (meta.windowChanged) {
+        return {
+          changed: true,
+          status: 'changed',
+          classification: 'WindowChanged',
+          action: 'InspectNewWindow',
+          message: 'WindowChanged: The active window changed. Check the new image/window before continuing.',
+          stop: false,
+        }
+      }
       return {
         changed: true,
         status: 'changed',
-        message: 'The screen changed. Check the result in the new image before continuing.',
+        classification: 'Changed',
+        action: 'Continue',
+        message: 'Changed: The screen changed. Check the result in the new image before continuing.',
         stop: false,
       }
     }
-    const prior = this.attempts.get(sig)
-    const count = (prior && this.now() - prior.at < 30000 ? prior.count : 0) + 1
-    this.attempts.set(sig, { count, at: this.now() })
+    const { sameCount, streak } = this.recordNoChange(sig)
     this.unverified = true
-    if (count >= 2) {
+    if (streak >= 3) {
       return {
         changed: false,
         status: 'repeat',
-        message: 'Paused · That action had no visible effect.',
+        classification: 'NoVisibleChange',
+        action: 'PauseForHuman',
+        pause: true,
+        message: 'Paused · No visible progress after 3 consecutive actions. Human help needed.',
         stop: true,
+      }
+    }
+    if (sameCount >= 2) {
+      return {
+        changed: false,
+        status: 'repeat',
+        classification: 'NoVisibleChange',
+        action: 'SwitchStrategy',
+        stop: more,
+        message: `NoVisibleChange: The same action had no visible effect ${sameCount} times. Re-observe the fresh screenshot and switch strategy (use ocr or exact control names / different keys) — do not repeat it.`,
       }
     }
     if (more) {
       // Do not abort the rest of a reviewed batch just because the first step
       // produced no pixels yet (e.g. clicking an already-focused text field).
-      // Aborting here made the model re-plan the same batch in a new round,
-      // which was the main source of wasted 3–5 s rounds.
       return {
         changed: false,
         status: 'nochange',
-        message: 'No visible change yet. Continue with the next action if the target is clear; check the next screenshot before repeating this input.',
+        classification: 'NoVisibleChange',
+        action: 'ObserveAgain',
+        message: 'NoVisibleChange: No visible change yet. Continue with the next action if the target is clear; check the next screenshot before repeating this input.',
         stop: false,
       }
     }
     return {
       changed: false,
       status: 'nochange',
-      message: 'No visible change. Inspect the next image. Do not repeat this input or assume it worked.',
+      classification: 'NoVisibleChange',
+      action: 'ObserveAgain',
+      message: 'NoVisibleChange: No visible change. Inspect the next image. Do not repeat this input or assume it worked; re-observe and switch strategy.',
       stop: false,
     }
   }

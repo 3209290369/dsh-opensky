@@ -213,19 +213,20 @@ export function quickCommand(text) {
 }
 
 export const actions = [
-  'open', 'move', 'click', 'double_click', 'right_click', 'drag', 'scroll', 'press', 'type',
-  'label', 'box', 'line', 'copy_region', 'record', 'wait', 'ocr',
+  'open', 'move', 'click', 'double_click', 'right_click', 'drag', 'scroll', 'press', 'type', 'setValue',
+  'label', 'box', 'line', 'copy_region', 'zoom', 'record', 'wait', 'waitFor', 'ocr',
 ]
 export const maxSteps = 8
 const number = { type: 'number', minimum: 0, maximum: 1000 }
 export const tool = {
   type: 'function',
   name: 'desktop',
-  description: `Perform 1–${maxSteps} ordered actions per call, including waits. All positions and dimensions use 0 to 1000 on each axis. Inspect the new screen before the next batch.`,
+  description: `Perform 1–${maxSteps} ordered actions per call, including waits. All positions and dimensions use 0 to 1000 on each axis. Inspect the new screen before the next batch. For small text/controls, action "zoom" returns an enlarged crop of a region alongside the fresh screenshot.`,
   parameters: {
     type: 'object',
     required: ['steps'],
     properties: {
+      observation_id: { type: 'string', description: 'Optional live Observation ID binding this call to a specific screenshot/observation.' },
       steps: {
         type: 'array',
         minItems: 1,
@@ -235,7 +236,28 @@ export const tool = {
           required: ['action', 'effect'],
           properties: {
             action: { type: 'string', enum: actions },
-            x: number, y: number, w: number, h: number,
+            x: { ...number, description: 'zoom: region left edge (0–1000). If w/h are omitted, x,y is the CENTER of a default 420x320 zoom box.' },
+            y: { ...number, description: 'zoom: region top edge (0–1000). If w/h are omitted, x,y is the CENTER of a default 420x320 zoom box.' },
+            w: { ...number, description: 'box/line/copy_region/zoom: region width on the 0–1000 grid (zoom requires > 0 unless using the x,y center shortcut)' },
+            h: { ...number, description: 'box/line/copy_region/zoom: region height on the 0–1000 grid (zoom requires > 0 unless using the x,y center shortcut)' },
+            id: { type: 'integer', minimum: 1, maximum: 60, description: 'click/double_click/right_click: numbered control id from the latest screenshot or Numbered controls line; setValue: numbered id of an editable field (background ValuePattern fill)' },
+            token: { type: 'string', description: 'click: element token {eN_M} from the latest Named controls list; bound to one observation and rejected when stale.' },
+            browser_ref: { type: 'string', description: 'Browser DOM element ref like b1_3 from the latest "Browser DOM (CDP)" line. Only when the foreground Chromium page has a CDP lane; click/double_click/right_click/type. Bound to the latest screenshot and rejected when stale.' },
+            expect: {
+              type: 'object',
+              description: 'waitFor: condition to wait for',
+              properties: {
+                text: { type: 'string', description: 'UI Automation control name to wait for' },
+                role: { type: 'string', description: 'optional control role, e.g. button/edit' },
+                state: { type: 'string', enum: ['appear', 'disappear'], description: 'text condition (default appear)' },
+                title: { type: 'string', description: 'foreground window title substring' },
+                change: { type: 'boolean', description: 'true: wait until the screen/region visibly changes' },
+                stable: { type: 'boolean', description: 'true: wait until two consecutive frames are identical' },
+                ocr: { type: 'boolean', description: 'allow OCR fallback for text when UIA is sparse' },
+              },
+            },
+            timeoutMs: { type: 'number', description: 'waitFor timeout 50–20000 ms (default 3000)' },
+            intervalMs: { type: 'number', description: 'waitFor poll interval 50–1000 ms (default 180)' },
             text: {
               type: 'string',
               description:
@@ -271,6 +293,8 @@ export function validate(steps) {
       throw Error(`Invalid text at ${at}: "text" must be a string`)
     if (['open', 'type', 'press', 'label'].includes(a) && (typeof s.text !== 'string' || !s.text.trim()))
       throw Error(`Invalid text at ${at}: this action needs a non-empty "text" string`)
+    if (a === 'setValue' && typeof s.text !== 'string')
+      throw Error(`Invalid text at ${at}: setValue needs a "text" string (empty clears the field)`)
     if (a === 'type' && s.text.length > 5000) throw Error(`Invalid text at ${at}: too long`)
     if (a === 'open') {
       const raw = s.text.trim()
@@ -293,6 +317,76 @@ export function validate(steps) {
     if (a === 'record' && (!Number.isInteger(s.seconds) || s.seconds < 1 || s.seconds > 15)) throw Error('Record 1–15 seconds')
     if (a === 'wait' && s.seconds !== undefined && (!Number.isFinite(s.seconds) || s.seconds < 0 || s.seconds > 15))
       throw Error('Wait 0–15 seconds')
+    if (s.id !== undefined) {
+      if (!['click', 'double_click', 'right_click', 'setValue'].includes(a))
+        throw Error(`Invalid id at ${at}: "id" is only valid for click, double_click, right_click or setValue`)
+      if (!Number.isInteger(s.id) || s.id < 1 || s.id > 60)
+        throw Error(`Invalid control id at ${at}: expected an integer 1–60`)
+    }
+    if (a === 'setValue' && s.id === undefined)
+      throw Error(`Invalid id at ${at}: setValue needs the numbered "id" of an editable field`)
+    if (s.token !== undefined) {
+      if (a !== 'click') throw Error(`Invalid token at ${at}: "token" is only valid for click`)
+      if (typeof s.token !== 'string' || !s.token.trim() || s.token.trim().length > 80)
+        throw Error(`Invalid element token at ${at}: expected a non-empty token from the latest Named controls list`)
+      s.token = s.token.trim()
+    }
+    if (s.browser_ref !== undefined) {
+      if (!['click', 'double_click', 'right_click', 'type'].includes(a))
+        throw Error(`Invalid browser_ref at ${at}: "browser_ref" is only valid for click, double_click, right_click or type`)
+      if (typeof s.browser_ref !== 'string' || !/^b[A-Za-z0-9_]{1,39}$/.test(s.browser_ref.trim()))
+        throw Error(`Invalid browser_ref at ${at}: expected a ref like b1_3 from the latest Browser DOM list`)
+      if (s.id !== undefined || s.token !== undefined)
+        throw Error(`Invalid browser_ref at ${at}: use either "browser_ref" or "id"/"token", not both`)
+      s.browser_ref = s.browser_ref.trim()
+    }
+    if (a === 'waitFor') {
+      const exp = s.expect
+      if (!exp || typeof exp !== 'object' || Array.isArray(exp))
+        throw Error(`Invalid expect at ${at}: waitFor needs an "expect" object`)
+      const hasText = typeof exp.text === 'string' && exp.text.trim().length > 0
+      const hasTitle = typeof exp.title === 'string' && exp.title.trim().length > 0
+      const hasChange = exp.change === true
+      const hasStable = exp.stable === true
+      if (exp.change !== undefined && typeof exp.change !== 'boolean') throw Error(`Invalid expect.change at ${at}`)
+      if (exp.stable !== undefined && typeof exp.stable !== 'boolean') throw Error(`Invalid expect.stable at ${at}`)
+      if (exp.ocr !== undefined && typeof exp.ocr !== 'boolean') throw Error(`Invalid expect.ocr at ${at}`)
+      if (exp.role !== undefined && (typeof exp.role !== 'string' || !exp.role.trim()))
+        throw Error(`Invalid expect.role at ${at}`)
+      if (exp.state !== undefined && !['appear', 'disappear'].includes(exp.state))
+        throw Error(`Invalid expect.state at ${at}: use "appear" or "disappear"`)
+      if (exp.text !== undefined && (typeof exp.text !== 'string' || exp.text.length > 500))
+        throw Error(`Invalid expect.text at ${at}`)
+      if (exp.title !== undefined && (typeof exp.title !== 'string' || exp.title.length > 500))
+        throw Error(`Invalid expect.title at ${at}`)
+      if (!hasText && !hasTitle && !hasChange && !hasStable)
+        throw Error(`Invalid expect at ${at}: provide at least one of text, title, change:true, stable:true`)
+      const timeoutMs = s.timeoutMs ?? exp.timeoutMs
+      if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs < 50 || timeoutMs > 20000))
+        throw Error('waitFor timeoutMs must be 50–20000 ms')
+      const intervalMs = s.intervalMs ?? exp.intervalMs
+      if (intervalMs !== undefined && (!Number.isFinite(intervalMs) || intervalMs < 50 || intervalMs > 1000))
+        throw Error('waitFor intervalMs must be 50–1000 ms')
+    }
+    if (a === 'zoom') {
+      let zx = x, zy = y, zw = w, zh = h
+      const hasPoint = Number.isFinite(zx) && Number.isFinite(zy)
+      if (zw == null && zh == null) {
+        if (!hasPoint) throw Error(`Invalid zoom at ${at}: provide a region x,y,w,h or a center point x,y`)
+        zw = 420; zh = 320
+        zx = Math.max(0, Math.min(1000 - zw, zx - zw / 2))
+        zy = Math.max(0, Math.min(1000 - zh, zy - zh / 2))
+      } else {
+        if (zx == null) zx = 0
+        if (zy == null) zy = 0
+      }
+      if (![zx, zy].every((n) => Number.isFinite(n) && n >= 0 && n <= 1000))
+        throw Error(`Invalid zoom position at ${at}`)
+      if (![zw, zh].every((n) => Number.isFinite(n) && n > 0) || zx + zw > 1000 || zy + zh > 1000)
+        throw Error(`Invalid zoom region at ${at}: x,y,w,h must fit inside the 0–1000 grid`)
+      s.x = Math.round(zx); s.y = Math.round(zy); s.w = Math.round(zw); s.h = Math.round(zh)
+      continue
+    }
     if (s.repeat !== undefined && (a !== 'press' || !Number.isInteger(s.repeat) || s.repeat < 1 || s.repeat > 20))
       throw Error('Invalid repeat')
     if (s.hold !== undefined && (a !== 'press' || !Number.isFinite(s.hold) || s.hold < 0 || s.hold > 2000))

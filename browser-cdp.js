@@ -1,0 +1,873 @@
+// Optional Chromium DevTools Protocol (CDP) browser lane for dsh-opensky.
+//
+// The lane is strictly opt-in: it only attaches when the user already started
+// Chrome/Edge with a remote-debugging port (default 127.0.0.1:9222). It never
+// launches a browser and never opens, closes or switches tabs. It only attaches
+// to the page target whose title matches the foreground browser window, so an
+// existing tab is never hijacked while the user is working in another window.
+//
+// All browser actions are DOM-first and go through the page's CDP session
+// (Runtime.evaluate + Input.dispatchMouseEvent/dispatchKeyEvent/insertText),
+// which does not move the real OS pointer or steal keyboard focus. If the page
+// is a canvas/WebGL app, has no useful DOM, or no debugging port is available,
+// callers fall back to the existing UIA + screenshot lane transparently.
+import net from 'node:net'
+import tls from 'node:tls'
+import { randomBytes } from 'node:crypto'
+import { normalizeShortcut } from './commands.js'
+
+const DEFAULT_ENDPOINT = 'http://127.0.0.1:9222'
+const TITLE_RE = /\b(google chrome|microsoft edge|chromium|brave)\b/i
+const REF_RE = /^[A-Za-z0-9_]+$/
+
+function normText(value) {
+  return String(value ?? '')
+    .normalize('NFC')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+}
+
+export function browserTitleHint(title) {
+  return TITLE_RE.test(String(title ?? ''))
+}
+
+// Pick the page target that corresponds to the foreground browser window title.
+// Targets not matching the foreground title are deliberately ignored.
+export function matchPageTarget(targets, foregroundTitle) {
+  const fg = normText(foregroundTitle)
+  if (!fg || !Array.isArray(targets)) return null
+  const pages = targets.filter((t) =>
+    t && t.type === 'page' && t.webSocketDebuggerUrl &&
+    !/^devtools:|^chrome-extension:|^chrome:\/\//i.test(String(t.url || '')))
+  const matches = pages.filter((t) => {
+    const title = normText(t.title)
+    return title.length >= 2 && fg.includes(title)
+  })
+  if (!matches.length) return null
+  matches.sort((a, b) => String(b.title).length - String(a.title).length)
+  return matches[0]
+}
+
+// ---- minimal WebSocket support (global WebSocket when present, RFC6455 fallback) ----
+
+function wrapNativeWebSocket(url, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let ws
+    try { ws = new globalThis.WebSocket(url) } catch (e) { reject(e); return }
+    const facade = {
+      send: (text) => ws.send(text),
+      close: () => { try { ws.close() } catch {} },
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+    }
+    const timer = setTimeout(() => {
+      try { ws.close() } catch {}
+      reject(Error('CDP WebSocket open timeout'))
+    }, timeoutMs)
+    ws.onopen = () => {
+      clearTimeout(timer)
+      resolve(facade)
+    }
+    ws.onmessage = (ev) => {
+      let data = ev?.data
+      if (typeof data !== 'string') {
+        try { data = Buffer.from(data).toString('utf8') } catch { data = String(data) }
+      }
+      facade.onmessage?.({ data })
+    }
+    ws.onerror = (ev) => {
+      clearTimeout(timer)
+      const msg = ev?.message || ev?.error?.message || 'CDP WebSocket error'
+      if (ws.readyState !== 1) reject(Error(msg))
+      else facade.onerror?.(Error(msg))
+    }
+    ws.onclose = () => {
+      clearTimeout(timer)
+      facade.onclose?.()
+    }
+  })
+}
+
+function buildWsFrame(opcode, payload) {
+  const data = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), 'utf8')
+  const len = data.length
+  let header
+  if (len < 126) {
+    header = Buffer.alloc(2)
+    header[1] = 0x80 | len
+  } else if (len < 65536) {
+    header = Buffer.alloc(4)
+    header[1] = 0x80 | 126
+    header.writeUInt16BE(len, 2)
+  } else {
+    header = Buffer.alloc(10)
+    header[1] = 0x80 | 127
+    header.writeBigUInt64BE(BigInt(len), 2)
+  }
+  header[0] = 0x80 | (opcode & 0x0f)
+  const mask = randomBytes(4)
+  const masked = Buffer.allocUnsafe(len)
+  for (let i = 0; i < len; i++) masked[i] = data[i] ^ mask[i & 3]
+  return Buffer.concat([header, mask, masked])
+}
+
+function tinyWebSocket(rawUrl, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(rawUrl)
+    const secure = u.protocol === 'wss:'
+    const port = Number(u.port || (secure ? 443 : 80))
+    const host = u.hostname
+    const key = randomBytes(16).toString('base64')
+    let socket
+    try {
+      socket = secure
+        ? tls.connect({ host, port, servername: host })
+        : net.connect({ host, port })
+    } catch (e) { reject(e); return }
+
+    const facade = {
+      send: (text) => {
+        if (socket.destroyed) throw Error('CDP WebSocket is closed')
+        socket.write(buildWsFrame(0x1, text))
+      },
+      close: () => { try { socket.destroy() } catch {} },
+      onmessage: null,
+      onclose: null,
+      onerror: null,
+    }
+    let buffer = Buffer.alloc(0)
+    let upgraded = false
+    let settled = false
+    const fail = (err) => {
+      if (!settled) { settled = true; reject(err) }
+      else facade.onerror?.(err)
+    }
+    const timer = setTimeout(() => {
+      try { socket.destroy() } catch {}
+      fail(Error('CDP WebSocket open timeout'))
+    }, timeoutMs)
+
+    const parseFrames = () => {
+      for (;;) {
+        if (buffer.length < 2) return
+        const b0 = buffer[0], b1 = buffer[1]
+        const fin = (b0 & 0x80) !== 0
+        const opcode = b0 & 0x0f
+        const masked = (b1 & 0x80) !== 0
+        let len = b1 & 0x7f
+        let off = 2
+        if (len === 126) {
+          if (buffer.length < 4) return
+          len = buffer.readUInt16BE(2); off = 4
+        } else if (len === 127) {
+          if (buffer.length < 10) return
+          const big = buffer.readBigUInt64BE(2)
+          if (big > 64n * 1024n * 1024n) { socket.destroy(); return }
+          len = Number(big); off = 10
+        }
+        const maskLen = masked ? 4 : 0
+        if (buffer.length < off + maskLen + len) return
+        const payload = Buffer.from(buffer.subarray(off + maskLen, off + maskLen + len))
+        if (masked) {
+          const mask = buffer.subarray(off, off + 4)
+          for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3]
+        }
+        buffer = buffer.subarray(off + maskLen + len)
+        if (opcode === 0x8) { // close
+          try { socket.end(buildWsFrame(0x8, Buffer.alloc(0))) } catch {}
+          socket.destroy()
+          return
+        }
+        if (opcode === 0x9) { // ping
+          try { socket.write(buildWsFrame(0xa, payload)) } catch {}
+          continue
+        }
+        if (opcode === 0x1 || opcode === 0x0) {
+          // CDP messages fit comfortably in one frame; ignore fragmented tails.
+          if (fin) facade.onmessage?.({ data: payload.toString('utf8') })
+        }
+      }
+    }
+
+    const onConnect = () => {
+      const path = (u.pathname || '/') + (u.search || '')
+      const req =
+        `GET ${path} HTTP/1.1\r\n` +
+        `Host: ${u.host}\r\n` +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        `Sec-WebSocket-Key: ${key}\r\n` +
+        'Sec-WebSocket-Version: 13\r\n\r\n'
+      socket.write(req)
+    }
+    if (secure) socket.on('secureConnect', onConnect)
+    else socket.on('connect', onConnect)
+    socket.on('data', (chunk) => {
+      buffer = Buffer.concat([buffer, chunk])
+      if (!upgraded) {
+        const end = buffer.indexOf('\r\n\r\n')
+        if (end < 0) return
+        const head = buffer.subarray(0, end).toString('latin1')
+        buffer = buffer.subarray(end + 4)
+        if (!/^HTTP\/1\.1 101\b/i.test(head)) {
+          clearTimeout(timer)
+          fail(Error('CDP WebSocket upgrade failed: ' + head.split('\r\n')[0]))
+          try { socket.destroy() } catch {}
+          return
+        }
+        upgraded = true
+        clearTimeout(timer)
+        if (!settled) { settled = true; resolve(facade) }
+      }
+      parseFrames()
+    })
+    socket.on('error', (err) => { clearTimeout(timer); fail(err) })
+    socket.on('close', () => { clearTimeout(timer); facade.onclose?.() })
+  })
+}
+
+async function openWebSocket(wsUrl, timeoutMs = 1800) {
+  if (typeof globalThis.WebSocket === 'function') return wrapNativeWebSocket(wsUrl, timeoutMs)
+  return tinyWebSocket(wsUrl, timeoutMs)
+}
+
+class CDPConnection {
+  constructor(socket) {
+    this.socket = socket
+    this.nextId = 1
+    this.pending = new Map()
+    this.closed = false
+    socket.onmessage = (ev) => {
+      let msg
+      try { msg = JSON.parse(String(ev?.data ?? '')) } catch { return }
+      if (msg.id != null && this.pending.has(msg.id)) {
+        const p = this.pending.get(msg.id)
+        this.pending.delete(msg.id)
+        clearTimeout(p.timer)
+        if (msg.error) p.reject(Error(msg.error.message || JSON.stringify(msg.error)))
+        else p.resolve(msg.result ?? {})
+      }
+    }
+    socket.onclose = () => this.failAll(Error('CDP connection closed'))
+    socket.onerror = (err) => { /* close handler reports it */ }
+  }
+
+  failAll(err) {
+    if (this.closed) return
+    this.closed = true
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer)
+      p.reject(err)
+    }
+    this.pending.clear()
+  }
+
+  send(method, params = {}, timeoutMs = 3000) {
+    if (this.closed) return Promise.reject(Error('CDP connection is closed'))
+    const id = this.nextId++
+    const payload = JSON.stringify({ id, method, params })
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) reject(Error(`CDP timeout: ${method}`))
+      }, timeoutMs)
+      this.pending.set(id, { resolve, reject, timer })
+      try { this.socket.send(payload) } catch (e) {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(e)
+      }
+    })
+  }
+
+  close() {
+    this.failAll(Error('CDP connection closed'))
+    try { this.socket.close() } catch {}
+  }
+}
+
+// ---- in-page DOM helpers (all run inside the active tab) ----
+
+const OBSERVE_JS = (prefix, maxElements) => `(() => {
+  const prefix = ${JSON.stringify(prefix)};
+  const max = ${Number(maxElements) || 24};
+  for (const old of document.querySelectorAll('[data-dsh-ref]')) old.removeAttribute('data-dsh-ref');
+  const clean = (s) => String(s == null ? '' : s).replace(/\\s+/g, ' ').trim();
+  const visible = (el) => {
+    let r;
+    try { r = el.getBoundingClientRect(); } catch (e) { return null; }
+    if (!r || r.width < 4 || r.height < 4) return null;
+    const cs = getComputedStyle(el);
+    if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return null;
+    return r;
+  };
+  const inView = (r) => r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+  const labelText = (el) => {
+    const aria = clean(el.getAttribute('aria-label'));
+    if (aria) return aria;
+    const by = clean(el.getAttribute('aria-labelledby'));
+    if (by) {
+      const parts = by.split(/\\s+/).map((id) => { const n = document.getElementById(id); return n ? clean(n.innerText || n.textContent) : ''; }).filter(Boolean);
+      if (parts.length) return parts.join(' ');
+    }
+    const txt = clean(el.innerText || el.textContent || el.value || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '');
+    if (txt) return txt;
+    return clean(el.getAttribute('name') || el.id || '');
+  };
+  const roleOf = (el) => {
+    const explicit = clean(el.getAttribute('role')).toLowerCase();
+    if (explicit) return explicit;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'a') return 'link';
+    if (tag === 'button') return 'button';
+    if (tag === 'select') return 'combobox';
+    if (tag === 'textarea') return 'textbox';
+    if (tag === 'input') {
+      const t = (el.type || 'text').toLowerCase();
+      if (t === 'checkbox') return 'checkbox';
+      if (t === 'radio') return 'radio';
+      if (['button', 'submit', 'reset', 'image'].includes(t)) return 'button';
+      if (t === 'search') return 'searchbox';
+      return 'textbox';
+    }
+    if (el.isContentEditable) return 'textbox';
+    return tag;
+  };
+  const sel = 'a[href],button,input,textarea,select,summary,[role="button"],[role="link"],[role="textbox"],[role="searchbox"],[role="tab"],[role="menuitem"],[role="option"],[role="checkbox"],[role="radio"],[role="combobox"],[contenteditable=""],[contenteditable="true"],[onclick],[tabindex]:not([tabindex="-1"])';
+  const raw = [];
+  const seen = new Set();
+  for (const el of Array.from(document.querySelectorAll(sel))) {
+    if (seen.has(el)) continue;
+    seen.add(el);
+    const r = visible(el);
+    if (!r) continue;
+    const role = roleOf(el);
+    const tag = el.tagName.toLowerCase();
+    const type = (el.type || '').toLowerCase();
+    const sensitive = type === 'password' || role === 'password';
+    const name = sensitive ? '[password field]' : labelText(el);
+    if (!name) continue;
+    const disabled = !!(el.disabled || el.getAttribute('aria-disabled') === 'true');
+    if (disabled) continue;
+    raw.push({ el, r, role, tag, type, sensitive, name: name.slice(0, 80) });
+    if (raw.length >= 240) break;
+  }
+  raw.sort((a, b) => (inView(b.r) ? 1 : 0) - (inView(a.r) ? 1 : 0));
+  const elements = [];
+  let n = 0;
+  for (const item of raw) {
+    if (elements.length >= max) break;
+    n += 1;
+    const ref = prefix + n;
+    try { item.el.setAttribute('data-dsh-ref', ref); } catch (e) { continue; }
+    elements.push({
+      ref,
+      role: item.role,
+      tag: item.tag,
+      name: item.name,
+      sensitive: item.sensitive,
+      focused: document.activeElement === item.el,
+      inView: inView(item.r),
+      value: item.sensitive ? '' : clean(item.el.value || '').slice(0, 60),
+      x: Math.round(item.r.left + item.r.width / 2),
+      y: Math.round(item.r.top + item.r.height / 2),
+    });
+    if (n >= 60) break;
+  }
+  const bodyText = clean(document.body ? (document.body.innerText || document.body.textContent || '') : '').slice(0, 2400);
+  return {
+    ok: true, title: document.title, url: location.href,
+    viewport: { width: innerWidth, height: innerHeight, dpr: devicePixelRatio || 1, scrollX: Math.round(scrollX), scrollY: Math.round(scrollY) },
+    elements, text: bodyText, interactiveCount: raw.length,
+  };
+})()`
+
+function buildKeyDef(chord) {
+  const parts = normalizeShortcut(chord).split('+').filter(Boolean)
+  if (!parts.length) return null
+  let modifiers = 0
+  const mods = new Set()
+  for (const p of parts.slice(0, -1)) {
+    if (p === 'ctrl' || p === 'primary') { modifiers |= 2; mods.add('ctrl') }
+    else if (p === 'alt') { modifiers |= 1; mods.add('alt') }
+    else if (p === 'shift') { modifiers |= 8; mods.add('shift') }
+    else if (p === 'meta' || p === 'win') { modifiers |= 4; mods.add('meta') }
+    else return null
+  }
+  const key = parts[parts.length - 1]
+  const named = {
+    enter: { key: 'Enter', code: 'Enter', vk: 13, text: '\r', raw: true },
+    tab: { key: 'Tab', code: 'Tab', vk: 9, raw: true },
+    escape: { key: 'Escape', code: 'Escape', vk: 27, raw: true },
+    backspace: { key: 'Backspace', code: 'Backspace', vk: 8, raw: true },
+    delete: { key: 'Delete', code: 'Delete', vk: 46, raw: true },
+    space: { key: ' ', code: 'Space', vk: 32, text: ' ' },
+    left: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37, raw: true },
+    up: { key: 'ArrowUp', code: 'ArrowUp', vk: 38, raw: true },
+    right: { key: 'ArrowRight', code: 'ArrowRight', vk: 39, raw: true },
+    down: { key: 'ArrowDown', code: 'ArrowDown', vk: 40, raw: true },
+    home: { key: 'Home', code: 'Home', vk: 36, raw: true },
+    end: { key: 'End', code: 'End', vk: 35, raw: true },
+    pageup: { key: 'PageUp', code: 'PageUp', vk: 33, raw: true },
+    pagedown: { key: 'PageDown', code: 'PageDown', vk: 34, raw: true },
+  }
+  let def = named[key]
+  if (!def) {
+    if (/^[a-z]$/.test(key)) {
+      const upper = mods.has('shift')
+      def = { key: upper ? key.toUpperCase() : key, code: 'Key' + key.toUpperCase(), vk: key.toUpperCase().charCodeAt(0), text: key }
+    } else if (/^[0-9]$/.test(key)) {
+      def = { key, code: 'Digit' + key, vk: key.charCodeAt(0), text: key }
+    } else if (key === ',') def = { key, code: 'Comma', vk: 188, text: ',' }
+    else if (key === '.') def = { key, code: 'Period', vk: 190, text: '.' }
+    else if (key === '/') def = { key, code: 'Slash', vk: 191, text: '/' }
+    else if (key === '-') def = { key, code: 'Minus', vk: 189, text: '-' }
+    else if (key === '=') def = { key, code: 'Equal', vk: 187, text: '=' }
+    else return null
+  }
+  return { ...def, modifiers }
+}
+
+// Browser chrome shortcuts must be handled by the OS keyboard lane, not the page.
+function isBrowserChromeChord(chord) {
+  const s = normalizeShortcut(chord).replace(/(^|\+)primary(?=\+|$)/g, '$1ctrl')
+  return /^(?:(?:win|meta)\+.*|alt\+(?:f4|tab|left|right|home|d)|ctrl\+(?:l|t|w|n|shift\+t|shift\+w|shift\+n|r|shift\+r|tab|shift\+tab|f|k|d|h|j|p|s|u|g|1|2|3|4|5|6|7|8|9|shift\+c|shift\+j|shift\+i)|f5|f6|f11|f12|ctrl\+\+)$/.test(s)
+}
+
+export class BrowserCDP {
+  constructor({
+    endpoint = process.env.DSH_OPENSKY_CDP_URL || DEFAULT_ENDPOINT,
+    now = () => performance.now(),
+    obsTtl = 8000,
+    maxElements = 24,
+    fetchImpl = globalThis.fetch?.bind(globalThis),
+    openSocket = openWebSocket,
+    log = null,
+    disabled = process.env.DSH_OPENSKY_CDP === '0',
+  } = {}) {
+    this.enabled = !disabled
+    this.endpoint = String(endpoint || DEFAULT_ENDPOINT).replace(/\/+$/, '')
+    if (!/^https?:\/\//i.test(this.endpoint)) this.endpoint = 'http://' + this.endpoint
+    this.now = now
+    this.obsTtl = obsTtl
+    this.maxElements = maxElements
+    this.fetchImpl = fetchImpl
+    this.openSocket = openSocket
+    this.log = log
+    this.conn = null
+    this.attached = null
+    this.obs = null
+    this.obsSeq = 0
+    this.pages = []
+    this.pagesAt = -Infinity
+    this.unavailableUntil = 0
+    this.lastUnavailable = ''
+    this.connecting = null
+  }
+
+  diag(entry) {
+    if (typeof this.log === 'function') { try { this.log(entry) } catch {} }
+  }
+
+  get active() {
+    return !!(this.enabled && this.conn && !this.conn.closed && this.attached)
+  }
+
+  async listPages({ fresh = false, timeoutMs = 700 } = {}) {
+    if (!fresh && this.now() - this.pagesAt < 900) return this.pages
+    if (typeof this.fetchImpl !== 'function') throw Error('fetch is unavailable')
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+    try {
+      const res = await this.fetchImpl(this.endpoint + '/json/list', { signal: ctrl.signal })
+      if (!res?.ok) throw Error(`CDP /json/list HTTP ${res?.status ?? 'error'}`)
+      const data = await res.json()
+      this.pages = (Array.isArray(data) ? data : []).filter((t) =>
+        t && t.type === 'page' && t.webSocketDebuggerUrl && t.id && t.title)
+      this.pagesAt = this.now()
+      return this.pages
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  // Attach to the page target matching the foreground browser window. Returns
+  // null (and remembers a short negative cache) when CDP is unavailable or the
+  // foreground window is not a Chromium page we can match safely.
+  async attachForForeground(fg, { fresh = false } = {}) {
+    if (!this.enabled) return null
+    if (!fg || !browserTitleHint(fg.title)) return null
+    if (this.conn && this.attached && !fresh) {
+      if (this.attached.hwnd === fg.hwnd && this.attached.fgTitle === fg.title) return this.attached
+      const still = matchPageTarget([{
+        type: 'page', id: this.attached.id, title: this.attached.pageTitle || this.attached.title,
+        webSocketDebuggerUrl: this.attached.wsUrl, url: this.attached.url,
+      }], fg.title)
+      if (still && this.now() - this.attached.at < 6000) {
+        this.attached.hwnd = fg.hwnd
+        this.attached.fgTitle = fg.title
+        this.attached.fg = fg
+        return this.attached
+      }
+    }
+    if (!this.conn && this.now() < this.unavailableUntil) return null
+    if (this.connecting) return this.connecting
+    this.connecting = (async () => {
+      let pages
+      try {
+        const staleAttach = this.attached && this.attached.fgTitle !== fg.title
+        pages = await this.listPages({ fresh: fresh || !!staleAttach })
+      } catch (e) {
+        this.unavailableUntil = this.now() + 5000
+        this.lastUnavailable = e?.message || String(e)
+        return null
+      }
+      let candidates = []
+      const seen = new Set()
+      for (const p of pages) {
+        const m = matchPageTarget([p], fg.title)
+        if (m && !seen.has(m.id)) { seen.add(m.id); candidates.push(m) }
+      }
+      if (!candidates.length) {
+        this.unavailableUntil = this.now() + 1500
+        this.lastUnavailable = 'no page target matches the foreground window title'
+        return null
+      }
+      candidates.sort((a, b) => String(b.title).length - String(a.title).length)
+      for (const target of candidates) {
+        try {
+          if (this.conn && (this.attached?.id !== target.id || this.attached?.wsUrl !== target.webSocketDebuggerUrl)) {
+            this.closeConnection()
+          }
+          if (!this.conn) {
+            const socket = await this.openSocket(target.webSocketDebuggerUrl, 1800)
+            this.conn = new CDPConnection(socket)
+          }
+          // If several tabs share a title, prefer the one whose geometry matches
+          // the foreground window rect (physical pixels scaled from CSS pixels).
+          if (candidates.length > 1 && Array.isArray(fg.rect)) {
+            let geo = null
+            try {
+              geo = await this.rawEvaluate('({ sx: window.screenX, sy: window.screenY, ow: window.outerWidth, oh: window.outerHeight, ix: window.screenLeft, iy: window.screenTop })')
+            } catch {}
+            if (geo && geo.ow > 80 && geo.oh > 80) {
+              const sx = fg.rect[2] / geo.ow
+              const sy = fg.rect[3] / geo.oh
+              const dx = Math.abs((geo.sx ?? geo.ix ?? 0) * sx - fg.rect[0])
+              const dy = Math.abs((geo.sy ?? geo.iy ?? 0) * sy - fg.rect[1])
+              if (Number.isFinite(dx) && Number.isFinite(dy) && (dx > 120 || dy > 120)) {
+                continue // wrong browser window; try the next same-title target
+              }
+            }
+          }
+          this.attached = {
+            id: target.id, title: target.title, pageTitle: target.title, url: target.url,
+            wsUrl: target.webSocketDebuggerUrl, hwnd: fg.hwnd, pid: fg.pid ?? null,
+            fgTitle: fg.title, fg, at: this.now(),
+          }
+          this.unavailableUntil = 0
+          this.lastUnavailable = ''
+          this.diag({ type: 'cdp-attach', title: target.title, url: target.url })
+          return this.attached
+        } catch (e) {
+          this.closeConnection()
+          this.lastUnavailable = e?.message || String(e)
+        }
+      }
+      this.unavailableUntil = this.now() + 3000
+      return null
+    })().finally(() => { this.connecting = null })
+    return this.connecting
+  }
+
+  async cdp(method, params = {}, timeoutMs = 3000) {
+    if (!this.conn || this.conn.closed) throw Error('BrowserCDP is not attached')
+    return this.conn.send(method, params, timeoutMs)
+  }
+
+  async rawEvaluate(expression, { timeoutMs = 2500 } = {}) {
+    const out = await this.cdp('Runtime.evaluate', {
+      expression, returnByValue: true, awaitPromise: true, userGesture: true,
+    }, timeoutMs)
+    if (out?.exceptionDetails) {
+      const desc = out.exceptionDetails.exception?.description || out.exceptionDetails.text || 'page evaluation failed'
+      throw Error(desc)
+    }
+    return out?.result?.value
+  }
+
+  async evaluate(expression, opts) {
+    if (!this.conn || this.conn.closed) throw Error('BrowserCDP is not attached')
+    return this.rawEvaluate(expression, opts)
+  }
+
+  closeConnection() {
+    if (this.conn) { try { this.conn.close() } catch {} }
+    this.conn = null
+    this.attached = null
+    this.obs = null
+  }
+
+  invalidate() {
+    this.obs = null
+  }
+
+  async observe(fg, { fresh = true, observationId = null } = {}) {
+    const att = await this.attachForForeground(fg, { fresh })
+    if (!att) return null
+    if (!fresh && this.obs && this.now() - this.obs.at < this.obsTtl) return this.obs.page
+    this.obsSeq += 1
+    const scan = `${this.obsSeq}_`
+    const prefix = `b${scan}`
+    let page
+    try {
+      page = await this.rawEvaluate(OBSERVE_JS(prefix, this.maxElements), { timeoutMs: 2800 })
+    } catch (e) {
+      this.diag({ type: 'cdp-observe-error', error: e?.message || String(e) })
+      this.closeConnection()
+      this.unavailableUntil = this.now() + 2000
+      return null
+    }
+    if (!page || !page.ok) return null
+    const refs = new Map()
+    for (const el of page.elements || []) refs.set(el.ref, el)
+    this.obs = {
+      id: `cdp_${this.obsSeq}_${Math.floor(this.now())}`,
+      at: this.now(),
+      prefix,
+      targetId: att.id,
+      url: page.url || att.url,
+      title: page.title || att.title,
+      page,
+      refs,
+      fgTitle: fg.title,
+      screenObsId: observationId || null,
+      screenObsAt: observationId ? this.now() : null,
+    }
+    this.diag({
+      type: 'cdp-observe', title: page.title, url: page.url,
+      elements: (page.elements || []).length, textLen: (page.text || '').length,
+    })
+    return { ...page, obsId: this.obs.id }
+  }
+
+  // Current saved DOM observation; optionally refresh it by observing first.
+  current(fg) {
+    if (!this.obs) return null
+    if (this.now() - this.obs.at > this.obsTtl) { this.obs = null; return null }
+    if (fg && this.attached && fg.title !== this.attached.fgTitle) return null
+    return this.obs
+  }
+
+  async ensureObserved(fg) {
+    let obs = this.current(fg)
+    if (!obs) await this.observe(fg, { fresh: true })
+    return this.current(fg)
+  }
+
+  resolveRef(ref, { screenObsId = null } = {}) {
+    const r = String(ref ?? '').trim()
+    if (!r || !REF_RE.test(r)) throw Error(`StaleObservation: invalid browser ref "${r.slice(0, 30)}"`)
+    const obs = this.current()
+    if (!obs) throw Error('StaleObservation: no active browser observation. Use a ref from the latest Browser DOM list.')
+    if (screenObsId && obs.screenObsId && obs.screenObsId !== screenObsId) {
+      throw Error(`StaleObservation: browser ref "${r}" belongs to observation ${obs.screenObsId}, not ${screenObsId}.`)
+    }
+    const item = obs.refs.get(r)
+    if (!item) throw Error(`StaleObservation: browser ref "${r}" is not in the latest Browser DOM list.`)
+    return { obs, item }
+  }
+
+  findRefByText(text, { role = '' } = {}) {
+    const obs = this.current()
+    if (!obs) return null
+    const wanted = normText(text)
+    if (!wanted) return null
+    const wantRole = normText(role)
+    const items = (obs.page?.elements || []).filter((it) => !wantRole || normText(it.role) === wantRole)
+    const exact = items.filter((it) => normText(it.name) === wanted)
+    const pool = exact.length ? exact : items.filter((it) => normText(it.name).includes(wanted))
+    if (!pool.length) return null
+    pool.sort((a, b) => {
+      const ar = a.role === 'button' || a.role === 'link' ? 0 : 1
+      const br = b.role === 'button' || b.role === 'link' ? 0 : 1
+      return ar - br
+    })
+    return pool[0]
+  }
+
+  async _refRect(ref) {
+    if (!REF_RE.test(ref)) throw Error('StaleObservation: invalid browser ref')
+    const expr = `(() => {
+      const el = document.querySelector('[data-dsh-ref="${ref}"]');
+      if (!el) return { missing: true };
+      if (!el.isConnected) return { missing: true };
+      let r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2 || r.bottom < 4 || r.right < 4 || r.top > innerHeight - 4 || r.left > innerWidth - 4) {
+        try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
+        r = el.getBoundingClientRect();
+      }
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, inView: r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth };
+    })()`
+    const r = await this.rawEvaluate(expr)
+    if (!r || r.missing) throw Error(`StaleObservation: browser ref "${ref}" no longer exists in the page (the UI changed).`)
+    if (!(r.w >= 2 && r.h >= 2) || !r.inView) {
+      throw Error(`StaleObservation: browser ref "${ref}" is not visible in the viewport.`)
+    }
+    const vp = await this._viewport()
+    const x = Math.max(1, Math.min(vp.width - 1, r.x))
+    const y = Math.max(1, Math.min(vp.height - 1, r.y))
+    return { x, y }
+  }
+
+  async _viewport() {
+    const vp = await this.rawEvaluate('({ width: innerWidth, height: innerHeight, dpr: devicePixelRatio || 1 })')
+    return { width: Number(vp?.width) || 1280, height: Number(vp?.height) || 720, dpr: Number(vp?.dpr) || 1 }
+  }
+
+  async clickRef(ref, { button = 'left', count = 1, screenObsId = null } = {}) {
+    this.resolveRef(ref, { screenObsId })
+    const { x, y } = await this._refRect(ref)
+    const bt = button === 'right' ? 'right' : button === 'middle' ? 'middle' : 'left'
+    const buttons = bt === 'right' ? 2 : bt === 'middle' ? 4 : 1
+    const clickCount = Math.max(1, Math.min(3, Number(count) || 1))
+    await this.cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 })
+    await this.cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: bt, buttons, clickCount })
+    await this.cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: bt, buttons: 0, clickCount })
+    return { x, y }
+  }
+
+  async clickByText(text, { button = 'left', count = 1, role = '', screenObsId = null } = {}) {
+    const item = this.findRefByText(text, { role })
+    if (!item) return null
+    await this.clickRef(item.ref, { button, count, screenObsId })
+    return item
+  }
+
+  async _focusRef(ref) {
+    if (!REF_RE.test(ref)) throw Error('StaleObservation: invalid browser ref')
+    const res = await this.rawEvaluate(`(() => {
+      const el = document.querySelector('[data-dsh-ref="${ref}"]');
+      if (!el || !el.isConnected) return { missing: true };
+      const type = (el.type || '').toLowerCase();
+      if (type === 'password') return { sensitive: true };
+      try { el.scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (e) {}
+      try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
+      let cleared = false;
+      try {
+        if (typeof el.select === 'function') { el.select(); cleared = true; }
+        else if (el.isContentEditable) {
+          const range = document.createRange(); range.selectNodeContents(el);
+          const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range); cleared = true;
+        } else if (typeof el.value === 'string' && el.value.length) {
+          el.value = ''; cleared = true;
+        }
+      } catch (e) {}
+      const editable = !!(el.isContentEditable || ['input', 'textarea'].includes(el.tagName.toLowerCase()) || el.getAttribute('role') === 'textbox');
+      return { ok: true, editable, cleared, active: document.activeElement === el };
+    })()`)
+    if (!res || res.missing) throw Error(`StaleObservation: browser ref "${ref}" no longer exists in the page (the UI changed).`)
+    if (res.sensitive) throw Error('Refused: password field is protected. Ask the user to type it.')
+    if (!res.editable) throw Error(`Browser ref "${ref}" is not an editable text field.`)
+    return res
+  }
+
+  async typeRef(ref, text, { screenObsId = null } = {}) {
+    this.resolveRef(ref, { screenObsId })
+    await this._focusRef(ref)
+    if (text) await this.cdp('Input.insertText', { text: String(text) }, 5000)
+    return true
+  }
+
+  // Type into the page's active editable element without moving the OS pointer.
+  // Returns false when focus is not in an editable field (caller falls back to
+  // the OS keyboard lane).
+  async typeActive(text) {
+    const res = await this.rawEvaluate(`(() => {
+      const el = document.activeElement;
+      if (!el) return { ok: false };
+      const tag = el.tagName.toLowerCase();
+      const type = (el.type || '').toLowerCase();
+      if (type === 'password') return { sensitive: true };
+      const editable = !!(el.isContentEditable || tag === 'textarea' || (tag === 'input' && !['button','submit','reset','checkbox','radio','range','file','image'].includes(type)) || el.getAttribute('role') === 'textbox');
+      if (!editable) return { ok: false };
+      try {
+        if (typeof el.select === 'function' && tag === 'input') {
+          // Keep existing text: typing into an already-focused field appends at caret.
+          const end = el.value.length; try { el.setSelectionRange(end, end); } catch (e) {}
+        } else if (el.isContentEditable) {
+          const range = document.createRange(); range.selectNodeContents(el); range.collapse(false);
+          const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range);
+        }
+      } catch (e) {}
+      try { el.focus({ preventScroll: true }); } catch (e) {}
+      return { ok: true };
+    })()`)
+    if (res?.sensitive) throw Error('Refused: password field is protected. Ask the user to type it.')
+    if (!res?.ok) return false
+    if (text) await this.cdp('Input.insertText', { text: String(text) }, 5000)
+    return true
+  }
+
+  supportsShortcut(chord) {
+    if (isBrowserChromeChord(chord)) return false
+    return !!buildKeyDef(chord)
+  }
+
+  async pressShortcut(chord, { repeat = 1 } = {}) {
+    if (isBrowserChromeChord(chord)) return false
+    const def = buildKeyDef(chord)
+    if (!def) return false
+    const times = Math.max(1, Math.min(20, Number(repeat) || 1))
+    for (let i = 0; i < times; i++) {
+      const base = {
+        modifiers: def.modifiers,
+        key: def.key,
+        code: def.code,
+        windowsVirtualKeyCode: def.vk,
+        nativeVirtualKeyCode: def.vk,
+      }
+      await this.cdp('Input.dispatchKeyEvent', { type: def.raw ? 'rawKeyDown' : 'keyDown', ...base, ...(def.text ? { text: def.text } : {}) })
+      await this.cdp('Input.dispatchKeyEvent', { type: 'keyUp', ...base })
+    }
+    return true
+  }
+
+  async scrollBy(dy) {
+    const vp = await this._viewport()
+    const amount = Math.max(-3000, Math.min(3000, Number(dy) || 0))
+    await this.cdp('Input.dispatchMouseEvent', {
+      type: 'mouseWheel', x: Math.round(vp.width / 2), y: Math.round(vp.height / 2),
+      deltaX: 0, deltaY: amount, modifiers: 0,
+    })
+    return true
+  }
+
+  async pageText(maxChars = 3000) {
+    const txt = await this.rawEvaluate(`(() => {
+      const clean = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+      return clean(document.body ? (document.body.innerText || document.body.textContent || '') : '');
+    })()`)
+    return String(txt || '').slice(0, maxChars)
+  }
+
+  async pageInfo() {
+    return await this.rawEvaluate('({ title: document.title, url: location.href, w: innerWidth, h: innerHeight })')
+  }
+
+  async hasText(text, { state = 'appear' } = {}) {
+    const wanted = normText(text)
+    if (!wanted) return false
+    let txt = ''
+    try { txt = normText(await this.pageText(60000)) } catch { return false }
+    const present = txt.includes(wanted)
+    return state === 'disappear' ? !present : present
+  }
+
+  close() {
+    this.closeConnection()
+  }
+}
+
+export { DEFAULT_ENDPOINT, buildKeyDef, isBrowserChromeChord }

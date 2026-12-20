@@ -73,8 +73,8 @@ const source = `file:./vendor/${name}`
 if (config.dependencies[name] && config.dependencies[name] !== source) throw Error('已有其他来源的同名插件')
 
 const files = [
-  'index.js', 'commands.js', 'shortcuts.js', 'app-shortcuts.js', 'cost.js', 'guard.js', 'driver.js', 'engine.js',
-  'workflows.js', 'ui.js', 'live.js', 'fast-client.js', 'phrases.json', 'cordis.patch.yml', 'package.json',
+  'index.js', 'commands.js', 'shortcuts.js', 'app-shortcuts.js', 'cost.js', 'policy.js', 'guard.js', 'driver.js', 'engine.js',
+  'browser-cdp.js', 'workflows.js', 'ui.js', 'live.js', 'takeover.js', 'fast-client.js', 'phrases.json', 'cordis.patch.yml', 'package.json',
   'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'config.example.json', 'setup.js',
 ]
 const dirs = ['scripts', 'test']
