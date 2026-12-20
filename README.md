@@ -6,7 +6,7 @@
 
 > 许可证：MIT（见 `LICENSE`）。本项目含 Opensky 0.9.2（MIT，Copyright (c) 2026 Saad Kamal and Opensky contributors）的衍生部分，完整声明见 `THIRD-PARTY-NOTICES.md`。
 
-> 最新发行版：**v0.1.3** — https://github.com/3209290369/dsh-opensky/releases
+> 最新发行版：**v0.1.4** — https://github.com/3209290369/dsh-opensky/releases
 
 ## 通用安装（给其他人使用）
 
@@ -42,6 +42,10 @@ node setup.js disable    # 从 profile 中停用（保留 vendor 文件）
 | --- | --- |
 | `opensky_command` | 本地命令，不截图、不调模型：`open <应用/文件夹>`、`scroll up/down [a little more\|more\|again\|N]`、`press <快捷键>`、`type <文字>`、`label <文字>`、`record <秒>`、`show numbers`（同时在屏幕画 20 秒编号徽标）、`click N`、`run/save/delete/list workflow(s)`；中文 `打开Chrome`、`按下左键`；70+ 语言滚动短语。未命中返回 `matched:false`。 |
 | `opensky_live` | **操作电脑的唯一入口（实时模式）**：参数 `goal`（必填）、`maxSeconds`（5–120，默认 45）、`maxRounds`（默认 20）。用一个连续实时会话自动循环：看图 → 流式生成 → 首个完整 `desktop` 调用一出现就**立即执行（不等整轮回复结束）**→ 执行完立刻抓新屏幕附回工具结果 → 自动请求下一轮，直到模型给出文字答复 / 到达上限 / 用户接管 / 点停止。最终答复与最后一帧屏幕一起返回。工具内部自带完整桌面动作集：`open/move/click/double_click/right_click/drag/scroll/press(repeat/hold)/type/setValue/label/box/line/copy_region/zoom/record/wait/waitFor/ocr`（1–8 步、0–1000 网格、`effect` 必填、审批面板与像素验证）。**只要用户说“操作电脑/操控桌面/在电脑上做某事/看看屏幕上是什么”或提到 opensky / Opensky / dsh-opensky，就直接调用它**（见下方 systemPrompt 触发规则）。 |
+
+**v0.1.4 修复：工作流回放跨步骤窗口校验**
+- 富工作流回放中，后续步骤在标题变化（文档名/标签名变化）但窗口句柄 `windowId` 与录制时一致时会被正确接受，不再误报 `The active window changed.`；标题匹配仍用于新窗口/对话框场景。
+- 经典工作流中的 `open <应用>` 步骤执行后清空旧的窗口预期，打开新应用后的点击不再被上次窗口校验误拦截。
 
 **v0.1.3 新增：多屏与窗口裁剪、稳定观察、接管自测与稳定性修复**
 - **多屏与窗口级捕获**：`desktop` 支持 `monitor`（屏幕索引/主屏/全部）与 `window`（HWND/标题）目标，窗口裁剪时坐标网格按实际捕获区域映射；窗口关闭、隐藏、失焦或标题变化会以 `WINDOW_TARGET_STALE` 中止旧坐标动作。
@@ -317,7 +321,7 @@ node setup.js disable    # 从 profile 中停用（保留 vendor 文件）
 
 **回放**：`run workflow <名称> [with 变量1=值1, 变量2=值2]`（或 `run workflow <名称> with 值1, 值2`）：
 
-- 每步前对选择器执行 `waitFor`（默认 2500ms）定位控件；`open` 后清空窗口预期。新窗口标题与录制该步时的窗口标题一致时自动切换窗口预期，否则报 `The active window changed.`。首个会改变界面的步骤（点击、拖拽、滚动、`type`/`press`/`setValue`）执行前也会校验前台窗口：句柄 `windowId` 与录制时一致即视为同一窗口（即使标题里的文档名/标签名变了），句柄不同或旧录制没有 `windowId` 时才比对窗口标题，不一致报 `The active window changed.`，避免在别的窗口里按录制坐标盲点或盲打。
+- 每步前对选择器执行 `waitFor`（默认 2500ms）定位控件；`open` 后清空窗口预期。新窗口的句柄 `windowId` 与录制该步时一致（标题变了也认），或窗口标题与录制该步时一致时，自动切换窗口预期，否则报 `The active window changed.`。首个会改变界面的步骤（点击、拖拽、滚动、`type`/`press`/`setValue`）执行前也会校验前台窗口：句柄 `windowId` 与录制时一致即视为同一窗口（即使标题里的文档名/标签名变了），句柄不同或旧录制没有 `windowId` 时才比对窗口标题，不一致报 `The active window changed.`，避免在别的窗口里按录制坐标盲点或盲打。
 - 点击类优先用 UIA `InvokePattern` 或控件中心坐标；UIA 未命中时先用 OCR 定位（记 `OcrFallback`），再回退录制坐标（记 `VisualCoordinateFallback`，直接按坐标点击，不按名称重新解析）。没有选择器的纯坐标点击直接按坐标执行，不计为偏差。
 - `setValue` 优先后台 UIA 赋值，不支持时降级为点击 + 输入（记 `SetValueFallbackClickType`）。
 - 每步后按 `expect` 执行 `waitFor` 校验；`expect` 带 `role` 且 `ocr:true` 时，OCR 命中（`role: ocr-text`）同样视为满足，不再因控件类型不同而等到超时；超时后尝试 OCR 查找文本（记 `ExpectOcrFallback`）或退回视觉判断界面是否稳定（记 `ExpectMissedVisualFallback`），不中断流程。
@@ -393,7 +397,7 @@ node setup.js disable    # 从 profile 中停用（保留 vendor 文件）
 ## 验证
 
 ```powershell
-node --test test/unit.test.js   # 88 个用例：解析/校验/风险分类/审批/像素验证/工作流（含富工作流录制器选择器与预期推导、每步窗口标题记录、首步坐标/键盘动作前的窗口句柄/标题校验、截断边界、敏感步骤跳过、草稿保存/命名/变量、变量绑定后文本/标题预期降级、OCR 与坐标降级回放、纯坐标点击无偏差日志、跨窗口与超 8 步录制回放、经 Engine.runCommand 端到端回放）/编号/覆盖层/拖动/重复按键/录屏/裁剪/接管暂停/wait.seconds/waitFor（含 OCR 命中忽略 role 限制）/局部放大 zoom 区域校验与取图/编号点击与旧编号失效/live 零校验快路径/InvokePattern 直接触发与回退（含同名子文本优先取可 Invoke 按钮、坐标点击 hitInvokable）/UIA 控件树跨轮复用/OCR 文本定位回退/scroll 指定坐标/批量状态反思（Changed、NoVisibleChange 2 次换策略、3 次暂停、变化重置、WindowChanged、BlockedByDialog）/盲目连点拦截/borrow 借还（含激活失败拒绝注入、UIA 后台不借用）/setValue 后台赋值与敏感字段拒绝/密码框拒绝 type/安全策略（配置归一化、UAC/安全桌面与 DSH 自身窗口硬拒绝、allowedApps/denyApps/readonly/ask/auto、密码框识别与脱敏、安全导航键）
+node --test test/unit.test.js   # 90 个用例：解析/校验/风险分类/审批/像素验证/工作流（含富工作流录制器选择器与预期推导、每步窗口标题记录、首步及后续步骤的窗口句柄/标题校验、截断边界、敏感步骤跳过、草稿保存/命名/变量、变量绑定后文本/标题预期降级、OCR 与坐标降级回放、纯坐标点击无偏差日志、跨窗口与超 8 步录制回放、经 Engine.runCommand 端到端回放）/编号/覆盖层/拖动/重复按键/录屏/裁剪/接管暂停/wait.seconds/waitFor（含 OCR 命中忽略 role 限制）/局部放大 zoom 区域校验与取图/编号点击与旧编号失效/live 零校验快路径/InvokePattern 直接触发与回退（含同名子文本优先取可 Invoke 按钮、坐标点击 hitInvokable）/UIA 控件树跨轮复用/OCR 文本定位回退/scroll 指定坐标/批量状态反思（Changed、NoVisibleChange 2 次换策略、3 次暂停、变化重置、WindowChanged、BlockedByDialog）/盲目连点拦截/borrow 借还（含激活失败拒绝注入、UIA 后台不借用）/setValue 后台赋值与敏感字段拒绝/密码框拒绝 type/安全策略（配置归一化、UAC/安全桌面与 DSH 自身窗口硬拒绝、allowedApps/denyApps/readonly/ask/auto、密码框识别与脱敏、安全导航键）
 node --test test/live.test.mjs  # 31 个用例（假 llm/engine/driver）：流未结束即执行首个完整调用、无效调用整批拒绝、轮数上限、用户接管暂停、外部取消、时限、流错误、消息形状、直连 fastStream、UIA 控件提示、编号 Set-of-Mark 快照与提示词/控件列表一致、旧编号错误可恢复、按名点击失败可恢复、live 默认开启批次反思并在每次运行重置、反思暂停时不再请求下一轮模型、zoom 放大图排在最新整屏截图之前、独立 HUD 外部停止信号、流式思考进度节流、录制开关生成工作流草稿
 node --test test/takeover.test.mjs  # 6 个用例：HUD 进度映射、状态文件/独立停止/接管消息、等待超时与 resume、关闭开关、不同运行 IPC 文件隔离、takeover.ps1 自测渲染 HUD 与面板 PNG
 node --test test/hook.test.mjs      # 3 个用例（真实键盘钩子）：生产模式忽略注入输入、Esc 写停止文件、Ctrl+Alt+Shift+F12 急停与二次按键 resume
@@ -411,7 +415,7 @@ node test/smoke.mjs             # 真实桌面只读冒烟：截图、JPEG、像
 node test/integration.mjs       # 以最小 DSH ctx 加载插件：工具注册（仅 opensky_command + opensky_live，opensky_desktop 已移除）、systemPrompt 触发规则、show numbers、live 参数校验
 ```
 
-分项脚本：`npm test`、`npm run test:live`、`test:fast`、`test:browser`、`test:monitor`、`test:perf`、`test:review`、`test:regression`、`test:keyboard`（接管 + 键盘钩子串行）、`test:wiring`、`integration`、`smoke`。本次发布共 185 个自动化用例（unit 88、live 31、fast 15、browser-cdp 11、window-monitor 7、perf-pipeline 2、review-fixes 10、fixes-regression 12、takeover 6、hook 3），另加 `live-wiring`、`integration`、`smoke` 与 `live-bench`。
+分项脚本：`npm test`、`npm run test:live`、`test:fast`、`test:browser`、`test:monitor`、`test:perf`、`test:review`、`test:regression`、`test:keyboard`（接管 + 键盘钩子串行）、`test:wiring`、`integration`、`smoke`。本次发布共 187 个自动化用例（unit 90、live 31、fast 15、browser-cdp 11、window-monitor 7、perf-pipeline 2、review-fixes 10、fixes-regression 12、takeover 6、hook 3），另加 `live-wiring`、`integration`、`smoke` 与 `live-bench`。
 
 本机实测（2880×1920，Windows PowerShell 5.1 助手）：
 - 助手首次启动约 3–6 s（Add-Type 编译 + UIA 加载），之后单次调用毫秒级；

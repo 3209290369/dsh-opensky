@@ -1942,3 +1942,57 @@ test('first step accepts the same recorded window id when only the title changed
   assert.equal(out, 'Workflow complete')
   assert.equal(calls.some((c) => c.action === 'click' && c.x === 120 && c.y === 240), true, 'same hwnd accepted despite title change')
 })
+
+test('later steps accept a recorded windowId when its title changed mid-workflow', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-cross-hwnd-'))
+  writeFileSync(join(dir, 'workflows.json'), JSON.stringify({
+    'cross-hwnd': {
+      version: 2, name: 'cross-hwnd', draft: false, goal: '', windowTitle: '主窗口',
+      steps: [
+        { action: 'click', effect: 'none', windowTitle: '主窗口', windowId: '100', selector: { name: '打开', role: 'button' }, expect: { stable: true } },
+        { action: 'click', effect: 'none', windowTitle: '旧页面标题', windowId: '200', selector: { name: '确定', role: 'button' }, expect: { stable: true } },
+      ],
+    },
+  }))
+  const itemOpen = { name: '打开', role: 'button', x: 100, y: 200, w: 40, h: 20, invoke: true, target: { window: '100' } }
+  const itemOk = { name: '确定', role: 'button', x: 500, y: 600, w: 40, h: 20, invoke: true, target: { window: '200' } }
+  let n = 0
+  const guard = {
+    observation: null, ocr: null,
+    async map() {
+      n += 1
+      guard.observation = n === 1
+        ? { window: '100', title: '主窗口', items: [itemOpen, itemOk] }
+        : { window: '200', title: '新页面标题', items: [itemOpen, itemOk] }
+      return guard.observation
+    },
+    async refreshOcr() { return { lines: [] } },
+  }
+  const calls = []
+  const runStep = async (step) => { calls.push(step); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } }
+  const out = await workflow('run workflow cross-hwnd', { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(out, 'Workflow complete')
+  assert.equal(calls.some((c) => c.action === 'click' && c.text === '确定'), true, 'second window accepted by windowId despite title change')
+})
+
+test('classic workflow open step resets the expected window for later clicks', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-classic-open-'))
+  writeFileSync(join(dir, 'workflows.json'), JSON.stringify({ 'open-flow': ['click 打开', 'open notepad', 'click 确定'] }))
+  const obsList = [
+    { window: '100', title: '旧窗口', items: [{ name: '打开', role: 'button', x: 10, y: 10, w: 20, h: 20, target: { window: '100' } }] },
+    { window: '200', title: '记事本', items: [{ name: '确定', role: 'button', x: 10, y: 10, w: 20, h: 20, target: { window: '200' } }] },
+  ]
+  let n = 0
+  const guard = {
+    observation: null, ocr: null,
+    async map() { guard.observation = obsList[Math.min(n++, obsList.length - 1)]; return guard.observation },
+    findLabel(text) { return guard.observation.items.find((it) => it.name === text) || null },
+    async refreshOcr() { return { lines: [] } },
+  }
+  const calls = []
+  const runStep = async (step) => { calls.push(step); return { result: 'Done' } }
+  const out = await workflow('run workflow open-flow', { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(out, 'Workflow complete')
+  assert.ok(calls.some((c) => c.action === 'open' && c.text === 'notepad'))
+  assert.ok(calls.some((c) => c.action === 'click' && c.text === '确定'))
+})

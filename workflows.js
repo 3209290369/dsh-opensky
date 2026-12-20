@@ -546,6 +546,14 @@ async function replay(steps, { guard, runStep, signal, check }) {
       await runStep({ action: 'click', x: item.x, y: item.y, effect: 'none', item, text: step.text })
       continue
     }
+    // Classic workflows can contain "open <app>": like rich replay, opening an
+    // app replaces the foreground window, so the previous window expectation
+    // must be cleared instead of rejecting the next click as a window change.
+    if (step.action === 'open') {
+      await runStep(step)
+      expectedWindow = undefined
+      continue
+    }
     if (expectedWindow) {
       const obs = await guard.map({ fresh: true })
       sameWindow(obs)
@@ -670,8 +678,14 @@ async function replayRich(record, steps, { guard, runStep, signal, check, direct
   const sameWindowSafe = (obs, step = currentStep) => {
     if (!expectedWindow || obs?.window == null) return
     if (String(obs.window) === String(expectedWindow)) return
-    // Accept a new window when the recording expected it (the step was captured
-    // with this window title), e.g. a dialog opened by the previous step.
+    // Accept the window the step was recorded in (same hwnd, even if the title
+    // changed because of a document/tab name), or a new window whose title
+    // matches the recorded one (dialog opened by the previous step).
+    const stepWindowId = String(step?.windowId ?? '').trim()
+    if (stepWindowId && String(obs.window) === stepWindowId) {
+      expectedWindow = String(obs.window)
+      return
+    }
     const title = norm(obs.title)
     if (title && step?.windowTitle && title === norm(step.windowTitle)) {
       expectedWindow = String(obs.window)
