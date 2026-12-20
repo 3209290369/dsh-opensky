@@ -1,7 +1,7 @@
 {
   "name": "dsh-opensky",
   "displayName": "dsh-opensky",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Generic Opensky-style desktop agent plugin for DeepSeek Harness (Windows): real-time streaming live loop that follows the session model (or a user-configured fast vision model), local fast-path commands, validated batches of up to 8 mouse/keyboard actions on a 0-1000 grid, screen overlay, and post-action pixel verification. Contains parts derived from Opensky 0.9.2 (MIT).",
   "type": "module",
   "engines": {

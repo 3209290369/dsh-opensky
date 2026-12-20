@@ -292,9 +292,9 @@ function deriveExpect(action, step, selector, beforeObs, afterObs, titleAllowed 
   const after = afterObs || {}
   const beforeTitle = String(before.title ?? '').replace(/\s+/g, ' ').trim()
   const afterTitle = String(after.title ?? '').replace(/\s+/g, ' ').trim()
-  // Only the first recorded step of a call is credited with a window-title change;
-  // later steps share the same before/after snapshots, so they check for new
-  // controls or typed text instead of re-asserting the title that already changed.
+  // Call-level before/after snapshots only describe the UI after the last step
+  // of a batch; WorkflowRecorder passes titleAllowed=true only for that last step
+  // and gives earlier steps {stable:true} so they do not wait for later results.
   if (titleAllowed && afterTitle && afterTitle !== beforeTitle && afterTitle.length >= 2) {
     return { title: afterTitle.slice(0, 60) }
   }
@@ -348,7 +348,8 @@ export class WorkflowRecorder {
   }
 
   addCall({ trace = [], beforeObs = null, afterObs = null } = {}) {
-    let firstInCall = true
+    const startIndex = this.steps.length
+    let lastMeta = null
     for (const entry of Array.isArray(trace) ? trace : []) {
       const step = entry?.step || entry
       const action = String(entry?.action || step?.action || '')
@@ -410,11 +411,22 @@ export class WorkflowRecorder {
         rec.w = Math.round(Number(step.w))
         rec.h = Math.round(Number(step.h))
       }
-      const expect = deriveExpect(action, step, selector, beforeObs, afterObs, firstInCall)
-      if (expect && Object.keys(expect).length) rec.expect = expect
-      // Trim any empty optional fields on the selector.
+      // Expectations are derived from the call-level before/after snapshots,
+      // which only describe the UI after the LAST step of the batch. Assigning
+      // them to earlier steps would wait for results that later steps have not
+      // produced yet (e.g. click then type then press: the new text/title only
+      // appears after pressing Enter), causing guaranteed waitFor timeouts.
+      // Earlier steps therefore only check that the UI settles.
       this.steps.push(rec)
-      firstInCall = false
+      lastMeta = { action, step, selector }
+    }
+    if (this.steps.length > startIndex) {
+      for (let k = startIndex; k < this.steps.length - 1; k++) {
+        this.steps[k].expect = { stable: true }
+      }
+      const expect = deriveExpect(lastMeta.action, lastMeta.step, lastMeta.selector, beforeObs, afterObs, true)
+      if (expect && Object.keys(expect).length) this.steps[this.steps.length - 1].expect = expect
+      else delete this.steps[this.steps.length - 1].expect
     }
   }
 
@@ -567,7 +579,10 @@ async function replay(steps, { guard, runStep, signal, check }) {
 function waitFailed(out) {
   if (out && typeof out === 'object' && out.ok === false) return true
   const text = typeof out === 'string' ? out : [out?.result ?? '', ...(Array.isArray(out?.notes) ? out.notes : [])].join(' ')
-  return /waitFor timed out|timed out/i.test(text)
+  // Only the engine's own timeout wording means a failed waitFor. A successful
+  // waitFor whose "last state" textual detail happens to contain "timed out"
+  // (e.g. OCR text on screen) must not be reported as a missed expectation.
+  return /waitFor timed out/i.test(text)
 }
 
 async function findRichItem(guard, selector, { allowOcr = false } = {}) {

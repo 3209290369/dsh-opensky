@@ -1530,16 +1530,18 @@ test('WorkflowRecorder captures selectors, coords and expectations; skips sensit
   assert.deepEqual(click.selector, { name: '发送', role: 'button', automationId: 'btnSend' })
   assert.deepEqual(click.coords, { x: 500, y: 500 })
   assert.equal(click.windowTitle, '豆包')
-  assert.deepEqual(click.expect, { title: '新对话 - 豆包' })
+  // Call-level before/after snapshots only describe the state after the LAST
+  // step, so earlier steps of a multi-step batch only verify the UI settles.
+  assert.deepEqual(click.expect, { stable: true })
   const type = draft.steps[1]
   assert.equal(type.action, 'type')
   assert.equal(type.text, 'hello')
-  assert.deepEqual(type.expect, { text: 'hello', role: 'text', ocr: true })
+  assert.deepEqual(type.expect, { stable: true })
   const press = draft.steps[2]
   assert.equal(press.action, 'press')
   assert.equal(press.text, 'enter')
   assert.equal(press.effect, 'send')
-  assert.deepEqual(press.expect, { text: 'hello', role: 'text', ocr: true })
+  assert.deepEqual(press.expect, { title: '新对话 - 豆包' })
 
   const rec2 = new WorkflowRecorder({ goal: 'settle check' })
   rec2.addCall({ beforeObs: afterObs, afterObs, trace: [{ action: 'scroll', step: { action: 'scroll', dy: -600, x: 500, y: 400, effect: 'none' }, item: null }] })
@@ -1995,4 +1997,46 @@ test('classic workflow open step resets the expected window for later clicks', a
   assert.equal(out, 'Workflow complete')
   assert.ok(calls.some((c) => c.action === 'open' && c.text === 'notepad'))
   assert.ok(calls.some((c) => c.action === 'click' && c.text === '确定'))
+})
+
+test('multi-step call attributes derived expectations only to the last step', () => {
+  const rec = new WorkflowRecorder({ goal: 'type then enter' })
+  rec.addCall({
+    beforeObs: { title: '旧页面', items: [] },
+    afterObs: { title: '新页面', items: [{ name: 'cats', role: 'text', x: 10, y: 10, w: 20, h: 20 }] },
+    trace: [
+      { action: 'type', step: { action: 'type', text: 'cats', effect: 'none' }, item: null, windowTitle: '旧页面' },
+      { action: 'press', step: { action: 'press', text: 'enter', effect: 'none' }, item: null, windowTitle: '旧页面' },
+    ],
+  })
+  const draft = rec.build()
+  assert.equal(draft.steps.length, 2)
+  assert.deepEqual(draft.steps[0].expect, { stable: true }, 'first step must not wait for UI produced by the last step')
+  assert.deepEqual(draft.steps[1].expect, { title: '新页面' })
+})
+
+test('successful waitFor whose state text mentions timed out is not treated as a missed expectation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-wait-msg-'))
+  writeFileSync(join(dir, 'workflows.json'), JSON.stringify({
+    'msg-flow': {
+      version: 2, name: 'msg-flow', draft: false, goal: '', windowTitle: '聊天',
+      steps: [
+        {
+          action: 'press', effect: 'none', windowTitle: '聊天', text: 'enter',
+          expect: { text: 'timed out error', ocr: true },
+        },
+      ],
+    },
+  }))
+  const guard = {
+    observation: null, ocr: null,
+    async map() { return { window: '100', title: '聊天', items: [] } },
+    async refreshOcr() { return { lines: [] } },
+  }
+  const runStep = async (step) => {
+    if (step.action === 'waitFor') return { result: 'waitFor satisfied after 120ms (text "timed out")' }
+    return { result: 'Done' }
+  }
+  const out = await workflow('run workflow msg-flow', { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(out, 'Workflow complete')
 })
