@@ -1898,6 +1898,26 @@ test('recorder does not flag truncation for trailing non-recordable trace entrie
   assert.equal(draft.truncated, undefined)
 })
 
+test('recorder keeps the last step stable when a call is truncated mid-batch', () => {
+  const rec = new WorkflowRecorder({ goal: 'truncate mid batch' })
+  const first = Array.from({ length: 119 }, (_, i) => ({
+    action: 'press', step: { action: 'press', text: `k${i}`, effect: 'none' },
+  }))
+  rec.addCall({ trace: first })
+  rec.addCall({
+    beforeObs: { title: '旧页面', items: [] },
+    afterObs: { title: '新页面', items: [{ name: '完成提示', role: 'text', x: 10, y: 10, w: 20, h: 20 }] },
+    trace: [
+      { action: 'click', step: { action: 'click', x: 100, y: 100, effect: 'none' }, windowTitle: '旧页面' },
+      { action: 'press', step: { action: 'press', text: 'enter', effect: 'none' }, windowTitle: '旧页面' },
+    ],
+  })
+  const draft = rec.build()
+  assert.equal(draft.steps.length, 120)
+  assert.equal(draft.truncated, true)
+  assert.deepEqual(draft.steps[119].expect, { stable: true }, 'truncated call must not wait for results of dropped actions')
+})
+
 test('variable binding degrades later title expectations that contain the original input', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wf-bind-title-'))
   writeFileSync(join(dir, 'workflows.json'), JSON.stringify({
@@ -2039,4 +2059,42 @@ test('successful waitFor whose state text mentions timed out is not treated as a
   }
   const out = await workflow('run workflow msg-flow', { directory: dir, guard, runStep, check: () => {} })
   assert.equal(out, 'Workflow complete')
+})
+
+test('truncated 96-char recorded title matches a longer live window title by prefix', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-long-title-'))
+  const recordedTitle = 'A very long browser page title '.repeat(6).replace(/\s+/g, ' ').trim().slice(0, 96)
+  assert.equal(recordedTitle.length, 96)
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'long-title', goal: 'x', windowTitle: recordedTitle,
+    steps: [{ action: 'click', coords: { x: 50, y: 60 }, windowTitle: recordedTitle, effect: 'none' }],
+  })
+  let liveTitle = `${recordedTitle} - the rest of a very long title`
+  let calls = []
+  const guard = {
+    observation: null, ocr: null,
+    async map() { guard.observation = { window: '500', title: liveTitle, items: [] }; return guard.observation },
+    async refreshOcr() { return { lines: [] } },
+  }
+  const runStep = async (step) => { calls.push(step); return { result: 'Done' } }
+  const out = await workflow('run workflow long-title', { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(out, 'Workflow complete')
+  assert.equal(calls.some((c) => c.action === 'click'), true)
+  liveTitle = 'Some unrelated window'
+  calls = []
+  await assert.rejects(
+    () => workflow('run workflow long-title', { directory: dir, guard, runStep, check: () => {} }),
+    /active window changed/,
+  )
+})
+
+test('recorder does not flag truncation for skipped sensitive or invalid entries after 120 steps', () => {
+  const rec = new WorkflowRecorder({ goal: 'exact limit skipped tail' })
+  const trace = Array.from({ length: 120 }, () => ({ action: 'press', step: { action: 'press', text: 'enter', effect: 'none' } }))
+  trace.push({ action: 'click', step: { action: 'click', x: 10, y: 10, effect: 'none' }, item: { name: '密码', isPassword: true } })
+  trace.push({ action: 'click', step: { action: 'click', effect: 'none' }, item: null })
+  rec.addCall({ trace })
+  const draft = rec.build()
+  assert.equal(draft.steps.length, 120)
+  assert.equal(draft.truncated, undefined)
 })

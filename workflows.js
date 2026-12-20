@@ -350,15 +350,12 @@ export class WorkflowRecorder {
   addCall({ trace = [], beforeObs = null, afterObs = null } = {}) {
     const startIndex = this.steps.length
     let lastMeta = null
+    let truncatedInCall = false
     for (const entry of Array.isArray(trace) ? trace : []) {
       const step = entry?.step || entry
       const action = String(entry?.action || step?.action || '')
       if (!RECORDABLE_ACTIONS.has(action)) continue
       if (!step || step.field) continue
-      // Only flag truncation when there really is one more recordable action;
-      // trailing non-recordable entries (label/ocr/wait/...) after 120 steps do
-      // not mean anything was dropped.
-      if (this.steps.length >= MAX_RECORDED_STEPS) { this.truncated = true; break }
       const rawItem = entry?.item || step.item || null
       // Never record actions aimed at password / sensitive controls, even when the
       // control cannot be resolved against the observations.
@@ -411,6 +408,10 @@ export class WorkflowRecorder {
         rec.w = Math.round(Number(step.w))
         rec.h = Math.round(Number(step.h))
       }
+      // Only flag truncation when a fully valid recordable step would have been
+      // added: trailing non-recordable, sensitive or malformed entries after 120
+      // steps do not mean anything was dropped.
+      if (this.steps.length >= MAX_RECORDED_STEPS) { this.truncated = true; truncatedInCall = true; break }
       // Expectations are derived from the call-level before/after snapshots,
       // which only describe the UI after the LAST step of the batch. Assigning
       // them to earlier steps would wait for results that later steps have not
@@ -424,9 +425,15 @@ export class WorkflowRecorder {
       for (let k = startIndex; k < this.steps.length - 1; k++) {
         this.steps[k].expect = { stable: true }
       }
-      const expect = deriveExpect(lastMeta.action, lastMeta.step, lastMeta.selector, beforeObs, afterObs, true)
-      if (expect && Object.keys(expect).length) this.steps[this.steps.length - 1].expect = expect
-      else delete this.steps[this.steps.length - 1].expect
+      if (truncatedInCall) {
+        // The call was cut off mid-batch: afterObs reflects actions that were
+        // not kept, so the last kept step must only wait for the UI to settle.
+        this.steps[this.steps.length - 1].expect = { stable: true }
+      } else {
+        const expect = deriveExpect(lastMeta.action, lastMeta.step, lastMeta.selector, beforeObs, afterObs, true)
+        if (expect && Object.keys(expect).length) this.steps[this.steps.length - 1].expect = expect
+        else delete this.steps[this.steps.length - 1].expect
+      }
     }
   }
 
@@ -690,6 +697,16 @@ async function replayRich(record, steps, { guard, runStep, signal, check, direct
     return null
   }
   let currentStep = null
+  // Recorded window titles are stored truncated to 96 characters. For titles
+  // long enough to hit that limit compare as a prefix of the live title instead
+  // of requiring exact equality (which could never match and would falsely
+  // report "The active window changed.").
+  const titleMatches = (obsTitle, stepTitle) => {
+    const a = norm(obsTitle)
+    const b = norm(stepTitle)
+    if (!a || !b) return false
+    return a === b || (b.length >= 96 && a.startsWith(b))
+  }
   const sameWindowSafe = (obs, step = currentStep) => {
     if (!expectedWindow || obs?.window == null) return
     if (String(obs.window) === String(expectedWindow)) return
@@ -701,8 +718,7 @@ async function replayRich(record, steps, { guard, runStep, signal, check, direct
       expectedWindow = String(obs.window)
       return
     }
-    const title = norm(obs.title)
-    if (title && step?.windowTitle && title === norm(step.windowTitle)) {
+    if (titleMatches(obs.title, step?.windowTitle)) {
       expectedWindow = String(obs.window)
       return
     }
@@ -732,7 +748,7 @@ async function replayRich(record, steps, { guard, runStep, signal, check, direct
       if (obs.window != null) expectedWindow = String(obs.window)
       return
     }
-    if (!norm(obs.title) || norm(obs.title) !== title) throw Error('The active window changed.')
+    if (!titleMatches(obs.title, step?.windowTitle)) throw Error('The active window changed.')
     if (obs.window != null) expectedWindow = String(obs.window)
   }
 

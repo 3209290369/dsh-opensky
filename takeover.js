@@ -234,7 +234,19 @@ export class TakeoverHelper {
         { stdio: 'ignore', windowsHide: true },
       )
       this.child = child
-      child?.on?.('error', () => {})
+      const onGone = () => {
+        // Spawn failure or an unexpected helper exit: forget the dead helper so
+        // later finish/stop calls do not leave timers or IPC files behind.
+        if (this.child !== child) return
+        this.child = null
+        this.started = false
+        if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null }
+        if (this.finishTimer) { clearTimeout(this.finishTimer); this.finishTimer = null }
+        if (this.paths && activeHelpers.get(this.paths.dir) === this) activeHelpers.delete(this.paths.dir)
+        this._cleanupFiles()
+      }
+      child?.on?.('error', onGone)
+      child?.on?.('exit', onGone)
       try { child?.unref?.() } catch {}
       this.started = true
       activeHelpers.set(this.paths.dir, this)

@@ -159,6 +159,26 @@ test('disabled helper never spawns and update is a no-op', async () => {
   assert.equal(helper.started, false)
 })
 
+test('helper marks itself stopped and cleans IPC files when spawn fails or exits early', async () => {
+  const first = makeHelper()
+  assert.equal(await first.helper.start(), true)
+  const firstPaths = first.helper.paths
+  assert.equal(existsSync(firstPaths.state), true)
+  first.child.emit('error', new Error('spawn ENOENT'))
+  assert.equal(first.helper.started, false)
+  assert.equal(first.helper.child, null)
+  assert.equal(existsSync(firstPaths.state), false)
+  first.helper.finishAndStop({ holdMs: 0 })
+  assert.equal(first.child.killed, false)
+
+  const second = makeHelper()
+  assert.equal(await second.helper.start(), true)
+  const secondPaths = second.helper.paths
+  second.child.emit('exit', 1)
+  assert.equal(second.helper.started, false)
+  assert.equal(existsSync(secondPaths.state), false)
+})
+
 test('takeover.ps1 selftest renders HUD and takeover panel PNGs', { skip: process.platform !== 'win32' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'opensky-hud-selftest-'))
   const res = await takeoverSelftest(dir)
