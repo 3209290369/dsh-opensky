@@ -2118,3 +2118,18 @@ test('first step rejects a different recorded windowId when no title was recorde
   )
   assert.equal(calls.some((c) => c.action === 'click'), false, 'must not click blindly in a different window')
 })
+
+test('single-variable workflow accepts documented named "with field=value" form and keeps raw values literal', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-single-named-'))
+  saveWorkflowDraft(dir, {
+    version: 2, name: 'single-input', goal: 'x',
+    steps: [{ action: 'type', text: 'cats', field: 'query', effect: 'none', expect: { stable: true } }],
+  })
+  const types = []
+  const runStep = async (step) => { if (step.action === 'type') types.push(step.text); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } }
+  const guard = { observation: { window: '1', title: 'app', items: [] }, ocr: null, async map() { return guard.observation }, async refreshOcr() { return { lines: [] } } }
+  await workflow('run workflow single-input with query=dogs', { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(types.pop(), 'dogs')
+  await workflow('run workflow single-input with a=b', { directory: dir, guard, runStep, check: () => {} })
+  assert.equal(types.pop(), 'a=b')
+})

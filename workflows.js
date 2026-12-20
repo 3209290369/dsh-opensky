@@ -78,8 +78,13 @@ function parseNamedInputs(fields, text) {
 }
 
 function parseInputs(fields, argument, single) {
+  // A single-variable workflow accepts both the positional form ("with dogs")
+  // and the documented named form ("with query=dogs"). Only treat the input as
+  // named when it starts with that workflow's own field name + "=", so raw
+  // values such as "a=b" are still passed through literally.
+  const namedSingle = fields.length === 1 && new RegExp(`^\\s*${fields[0]}\\s*=`, 'i').test(String(single))
   const inputs = single
-    ? fields.length === 1
+    ? fields.length === 1 && !namedSingle
       ? { [fields[0]]: single }
       : parseNamedInputs(fields, single)
     : argument
