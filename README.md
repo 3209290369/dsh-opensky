@@ -6,7 +6,7 @@
 
 > 许可证：MIT（见 `LICENSE`）。本项目含 Opensky 0.9.2（MIT，Copyright (c) 2026 Saad Kamal and Opensky contributors）的衍生部分，完整声明见 `THIRD-PARTY-NOTICES.md`。
 
-> 最新发行版：**v0.1.1** — https://github.com/3209290369/dsh-opensky/releases
+> 最新发行版：**v0.1.2** — https://github.com/3209290369/dsh-opensky/releases
 
 ## 通用安装（给其他人使用）
 
@@ -17,7 +17,7 @@
 - 一个在 DSH 里可用、支持图片输入的模型（例如通过北辰中转站在 DSH 里配置 provider；见下文「模型与中转站」）
 
 **安装步骤**
-1. 从 [GitHub Releases](https://github.com/3209290369/dsh-opensky/releases) 下载 `dsh-opensky-0.1.1.zip`（或 `tar.gz`）并解压，或 `git clone https://github.com/3209290369/dsh-opensky.git`；目录可放在任意位置（不要放进 DSH 安装目录）。
+1. 从 [GitHub Releases](https://github.com/3209290369/dsh-opensky/releases) 下载 `dsh-opensky-0.1.2.zip`（或 `tar.gz`）并解压，或 `git clone https://github.com/3209290369/dsh-opensky.git`；目录可放在任意位置（不要放进 DSH 安装目录）。
 2. 在该目录执行 `node setup.js`：自动在 `~/.dsh/profiles/` 下找到带 `dsh.profile` 的 profile（优先 `desktop`），复制到 `<profile>/vendor/dsh-opensky`、建立 `node_modules/dsh-opensky` junction，并把 `dsh-opensky` 加入该 profile `package.json` 的 `dsh.profile.bundles`。非默认 profile 用 `DSH_PROFILE_DIR=<profile 目录>` 指定。`node setup.js disable` 停用（保留 vendor 文件）。
 3. 重启 DSH（或重载 profile）。
 4. 在 DSH 里配置一个能看图的模型，然后直接说“操作电脑，打开记事本写一句话” / “用 dsh-opensky 看看屏幕上是什么”，外层模型会第一步直接调用 `opensky_live`。
@@ -43,7 +43,7 @@ node setup.js disable    # 从 profile 中停用（保留 vendor 文件）
 | `opensky_command` | 本地命令，不截图、不调模型：`open <应用/文件夹>`、`scroll up/down [a little more\|more\|again\|N]`、`press <快捷键>`、`type <文字>`、`label <文字>`、`record <秒>`、`show numbers`（同时在屏幕画 20 秒编号徽标）、`click N`、`run/save/delete/list workflow(s)`；中文 `打开Chrome`、`按下左键`；70+ 语言滚动短语。未命中返回 `matched:false`。 |
 | `opensky_live` | **操作电脑的唯一入口（实时模式）**：参数 `goal`（必填）、`maxSeconds`（5–120，默认 45）、`maxRounds`（默认 20）。用一个连续实时会话自动循环：看图 → 流式生成 → 首个完整 `desktop` 调用一出现就**立即执行（不等整轮回复结束）**→ 执行完立刻抓新屏幕附回工具结果 → 自动请求下一轮，直到模型给出文字答复 / 到达上限 / 用户接管 / 点停止。最终答复与最后一帧屏幕一起返回。工具内部自带完整桌面动作集：`open/move/click/double_click/right_click/drag/scroll/press(repeat/hold)/type/setValue/label/box/line/copy_region/zoom/record/wait/waitFor/ocr`（1–8 步、0–1000 网格、`effect` 必填、审批面板与像素验证）。**只要用户说“操作电脑/操控桌面/在电脑上做某事/看看屏幕上是什么”或提到 opensky / Opensky / dsh-opensky，就直接调用它**（见下方 systemPrompt 触发规则）。 |
 
-**v0.1.1 新增：截图内嵌编号（Set-of-Mark）、条件等待 `waitFor` 与低干扰执行模式**
+**v0.1.2 新增：截图内嵌编号（Set-of-Mark）、条件等待 `waitFor` 与低干扰执行模式**
 - 每轮实时截图会在前台窗口最多 30 个可操作控件上画蓝色编号徽标（`#1`…`#30`），同时在文字中给出 `#N name (x,y) [role]` 列表；模型可直接调用 `{"action":"click","id":N,"effect":"none"}`（`double_click`/`right_click` 也支持 `id`），插件通过该观察对应的精确控件中心执行，支持 `InvokePattern` 时仍优先直接触发。编号与当前截图/观察绑定，UI 变化或控件树刷新后旧编号会失败关闭并要求看新截图。设 `DSH_OPENSKY_SOM=0` 可关闭编号徽标。
 - **每轮观察一次性绑定（ObsId + element token）**：每次实时截图/观察生成唯一 `Observation ID`（`obs_序号_时间戳`），绑定前台窗口 HWND/PID/窗口类、标题、窗口矩形、DPI、屏幕与缩放尺寸、截图字节数和时间戳。控件列表同时给出元素 token（如 `{e3_2}`），模型可优先调用 `{"action":"click","token":"e3_2","effect":"none"}`，并在 desktop 调用顶层传 `"observation_id":"obs_..."`（省略时自动绑定当前最新观察）。插件在每批开始及每步执行前复核：窗口/标题/大小/DPI 变化、观察过期（默认 8000 ms，可用 `DSH_OPENSKY_OBS_TTL_MS` 调 500–60000 ms）、或本批前面的动作已经改变 UI 后又用旧坐标做第二次指针动作，都会失败关闭为 `StaleObservation`，不执行旧坐标，并立刻返回新截图和新的 `observation_id`/token 让模型下一轮重试。旧的 id/token 在生成新观察后立即失效。
 - 新增只读动作 `waitFor`：`{"action":"waitFor","expect":{"text":"发送","role":"button"},"timeoutMs":3000,"effect":"none"}` 会在控件出现时立即返回；`"state":"disappear"` 等待控件消失；`expect.title` 等待标题包含指定文字；`expect.change:true` 等待屏幕/指定区域发生可见变化；`expect.stable:true` 等待画面连续两帧一致；`expect.ocr:true` 在 UIA 稀疏时启用节流 OCR 回退。轮询默认约 180 ms，命中即返回，超时会跳过本批剩余步骤并把最后状态返回给模型。它解决“固定 wait 秒数要么慢要么不够”的问题。
