@@ -118,6 +118,7 @@ export class RoundHistory {
     for (const m of messages || []) {
       for (const b of m?.content || []) {
         if (b?.type === 'text') weight += String(b.text || '').length
+        else if (b?.type === 'tool-call') weight += String(b.arguments ?? '').length
         else if (b?.type === 'image') weight += MEMORY_IMAGE_WEIGHT
       }
     }
@@ -143,13 +144,14 @@ export class RoundHistory {
         calls.push({ steps, result: `Invalid: ${clipText(r.error, 140)}`, outcome: 'Invalid', failed: true, obsId: null })
         continue
       }
-      const fg = out.fg
-      if (fg) {
-        if (fg.title) windowTitle = fg.title
-        const app = fg.exe || fg.name || fg.process
-        if (app) windowApp = app
-      }
-      if (out.obsId) obsId = out.obsId
+      // A failed or unbound new frame invalidates the old identity. Only
+      // explicitly read-only calls can carry the existing observation forward.
+      if (out.snapError || out.ref || out.frameKey) {
+        const fg = out.snapError ? null : out.fg
+        windowTitle = fg?.title || ''
+        windowApp = fg?.exe || fg?.name || fg?.process || ''
+        obsId = out.snapError ? null : out.obsId || null
+      } else if (out.obsId) obsId = out.obsId
       const notes = (res.notes || []).filter(Boolean).map((n) => String(n))
       const refl = res.reflection || null
       const result = String(res.result || '')
@@ -191,11 +193,11 @@ export class RoundHistory {
 
   buildMemorySummary(memory, records, { workingRounds = this.workingMemoryRounds, currentRound = 0, olderRounds = [] } = {}) {
     const title = `[LIVE MEMORY SUMMARY — deterministic template, no extra model call; updated at round ${currentRound}]`
-    const goalLine = `Goal: ${clipText(memory.goal, 500)}`
+    // The complete goal already precedes this summary; never repeat a clipped copy.
     const constraintLines = memory.constraints.length
       ? memory.constraints.map((c) => `- ${clipText(c, 160)}`)
       : ['- (none explicitly stated)']
-    const headerLines = [title, goalLine, 'Constraints from the user (never violate; if unsure, ask):']
+    const headerLines = [title, 'Constraints from the user (never violate; if unsure, ask):']
 
     const progressLines = []
     const recent = records.slice(-MEMORY_SUMMARY_BULLETS)
@@ -229,11 +231,13 @@ export class RoundHistory {
     const lastText = lastCall
       ? `${lastCall.steps.join(' -> ') || 'desktop'} => ${clipText(lastCall.result || lastCall.outcome, 110)}`
       : ''
+    const olderLabels = olderRounds.length > 5 && olderRounds.every((n, i) => n === olderRounds[0] + i)
+      ? `R${olderRounds[0]}–R${olderRounds.at(-1)}` : olderRounds.map(n => `R${n}`).join(', ')
     const tailLines = [
       `Current state: window "${clipText(cur?.windowTitle || memory.lastWindow?.title || '(unknown)', 80)}" app=${cur?.windowApp || memory.lastWindow?.app || '?'}; latest observation ${memory.lastObsId || '(none)'}${lastText ? `; last round R${cur.round}: ${lastText}` : ''}`,
       'Pending: continue toward the Goal. Treat the newest screenshot + Observation ID as ground truth; do not redo listed milestones unless the user asks.',
       olderRounds.length
-        ? `Older rounds compressed here: ${olderRounds.map((r) => `R${r}`).join(', ')}. Last ${workingRounds} round(s) stay verbatim below; earlier screenshots are omitted from context.`
+        ? `Older rounds compressed here: ${olderLabels}. Last ${workingRounds} round(s) stay verbatim below; earlier screenshots are omitted from context.`
         : 'Recent rounds stay verbatim below; earlier screenshots are omitted from context after the working window fills.',
     ]
 
@@ -313,8 +317,10 @@ export class RoundHistory {
       for (const g of selected) weight += this.memoryMessageWeight(g.messages)
       return weight
     }
-    const selectedRounds = () => new Set(selected.map((g) => g.round))
-    const olderOf = () => memory.records.filter((r) => !selectedRounds().has(r.round))
+    const olderOf = () => {
+      const rounds = new Set(selected.map(g => g.round))
+      return memory.records.filter(r => !rounds.has(r.round))
+    }
 
     let contextWeight = weightOf()
     let overLimit = contextWeight > this.memoryMaxChars
@@ -366,5 +372,8 @@ export class RoundHistory {
     const rendered = [memory.systemMessage, memory.initialMessage]
     for (const g of selected) rendered.push(...g.messages)
     messages.splice(0, messages.length, ...rendered)
+    // Records retain milestones; complete tool arguments and frame references
+    // outside the maximum working window can never be selected again.
+    if (groups.length > this.workingMemoryRounds) groups.splice(0, groups.length - this.workingMemoryRounds)
   }
 }

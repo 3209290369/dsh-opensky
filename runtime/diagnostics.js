@@ -1,11 +1,13 @@
 import { appendFileSync } from 'node:fs'
 
+export const buildId = 'focus7'
+
 // Disk logs are diagnostic counters, not a transcript of the user's desktop.
 // Keep free-form text, model arguments, window titles and URLs in memory only.
 const fields = [
-  'type', 'build', 'round', 'rounds', 'maxRounds', 'maxSeconds', 'elapsedMs', 'ms', 'ttfcMs',
+  'type', 'category', 'tokens', 'build', 'round', 'rounds', 'maxRounds', 'maxSeconds', 'elapsedMs', 'ms', 'ttfcMs',
   'transport', 'routeSource', 'finish', 'reasoningLen', 'textLen', 'goalLength',
-  'reused', 'capture', 'monitor', 'edge', 'bytes', 'items', 'dynamic', 'scanned',
+  'frames', 'requestImages', 'usageRounds', 'sameBytes', 'reused', 'capture', 'monitor', 'edge', 'bytes', 'items', 'dynamic', 'scanned',
   'expanded', 'truncated', 'summaries', 'steps', 'attempt', 'draft',
 ]
 const reasons = new Set(['done', 'paused', 'timeout', 'max-rounds', 'error', 'cancelled'])

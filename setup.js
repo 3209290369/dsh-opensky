@@ -3,6 +3,7 @@
 //        node setup.js disable  → remove from bundles (files stay in vendor/)
 // Set DSH_PROFILE_DIR to target a non-default profile directory.
 import fs from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
@@ -72,12 +73,12 @@ if (
 ) {
   throw Error(`不支持此 DSH 配置格式，需包含 dsh.profile.bundles 数组：${manifest}`)
 }
-config.dependencies ??= {}
+if (action !== 'disable') config.dependencies ??= {}
 const bundles = config.dsh.profile.bundles
 const vendor = join(root, 'vendor', name)
 const link = join(root, 'node_modules', name)
 const source = `file:./vendor/${name}`
-if (config.dependencies[name] && config.dependencies[name] !== source) throw Error('已有其他来源的同名插件')
+if (config.dependencies?.[name] && config.dependencies[name] !== source) throw Error('已有其他来源的同名插件')
 
 const files = [
   'index.js', 'commands.js', 'shortcuts.js', 'app-shortcuts.js', 'cost.js', 'policy.js', 'guard.js', 'driver.js', 'engine.js',
@@ -87,7 +88,7 @@ const files = [
 const dirs = ['scripts', 'test', 'runtime']
 
 if (action !== 'disable') {
-  for (const file of [...files, ...dirs, 'scripts/win-host.ps1', 'scripts/overlay.ps1', 'scripts/approval.ps1', 'scripts/takeover.ps1']) {
+  for (const file of [...files, ...dirs, 'runtime/install.js', 'runtime/capture.js', 'runtime/session.js', 'runtime/diagnostics.js', 'runtime/memory.js', 'runtime/observation.js', 'scripts/win-host.ps1', 'scripts/overlay.ps1', 'scripts/approval.ps1', 'scripts/takeover.ps1']) {
     if (!fs.existsSync(join(here, file))) throw Error(`安装文件不完整，缺少 ${file}。请先完整解压。`)
   }
   const entry = await import('./index.js')
@@ -95,7 +96,8 @@ if (action !== 'disable') {
   if (settings.modeError) throw Error(settings.modeError)
   if (typeof entry.apply !== 'function') throw Error('插件入口不可用，请重新解压。')
   const version = parseJson(fs.readFileSync(join(here, 'package.json'), 'utf8')).version
-  console.log(`插件 ${version} · 操作确认：${settings.review} · 数据目录：${settings.dataDir}`)
+  const { buildId } = await import('./runtime/diagnostics.js')
+  console.log(`插件 ${version} · 构建 ${buildId} · 操作确认：${settings.review} · 数据目录：${settings.dataDir}`)
   const existing = fs.lstatSync(link, { throwIfNoEntry: false })
   if (existing && !existing.isSymbolicLink()) throw Error(`同名文件或目录已存在，未覆盖：${link}`)
   if (fs.lstatSync(vendor, { throwIfNoEntry: false })?.isSymbolicLink()) throw Error(`安装目标是外部链接，未写入：${vendor}`)
@@ -116,11 +118,12 @@ if (action !== 'disable') {
   }
   if (action === 'check') {
     if (!bundles.includes(name)) throw Error('插件未启用，请运行 install.cmd 并重启 DSH。')
-    if (!existing || fs.realpathSync(link) !== fs.realpathSync(vendor)) throw Error('插件链接缺失或目标不匹配，请重新安装。')
+    if (config.dependencies[name] !== source || !(await import('./runtime/install.js')).pointsTo(link, vendor)) throw Error('插件链接缺失或目标不匹配，请重新安装。')
     const installed = parseJson(fs.readFileSync(join(vendor, 'package.json'), 'utf8'))
     if (installed.version !== version) throw Error(`已安装 ${installed.version}，当前包 ${version}，请重新安装。`)
     const verify = (rel) => {
       const path = join(here, rel)
+      if (!fs.existsSync(join(vendor, rel))) throw Error(`已安装的插件缺少 ${rel}。请用当前包重新安装。`)
       if (fs.statSync(path).isDirectory()) {
         for (const leaf of fs.readdirSync(path)) verify(join(rel, leaf))
       } else if (!fs.readFileSync(path).equals(fs.readFileSync(join(vendor, rel)))) {
@@ -135,43 +138,26 @@ if (action !== 'disable') {
 if (action === 'disable') {
   config.dsh.profile.bundles = bundles.filter((x) => x !== name)
 } else {
-  fs.mkdirSync(vendor, { recursive: true })
-  // Running setup.js from the installed vendor copy itself must not copy
-  // files/directories onto themselves (fs.cpSync throws ERR_FS_CP_EINVAL).
-  const sameDir = fs.realpathSync(here).toLowerCase() === fs.realpathSync(vendor).toLowerCase()
-  if (!sameDir) {
-    for (const file of files) fs.copyFileSync(join(here, file), join(vendor, file))
-    for (const dir of dirs) fs.cpSync(join(here, dir), join(vendor, dir), { recursive: true })
-  }
-  const ensureLink = () => {
-    let current = null
-    try { current = fs.realpathSync(link) } catch {}
-    let wanted = null
-    try { wanted = fs.realpathSync(vendor) } catch {}
-    if (current && wanted && current.toLowerCase() === wanted.toLowerCase()) return
-    // A broken junction or one pointing at an old plugin copy makes the module
-    // resolver fail (or load stale code). Only replace entries that are links;
-    // never delete a real user directory/file with the same name.
-    let st = null
-    try { st = fs.lstatSync(link) } catch {}
-    if (st) {
-      if (!st.isSymbolicLink()) throw Error(`node_modules/${name} 已存在且不是链接，请先手动移除：${link}`)
-      fs.unlinkSync(link)
-    }
-    fs.mkdirSync(dirname(link), { recursive: true })
-    fs.symlinkSync(vendor, link, 'junction')
-  }
-  ensureLink()
-  if (fs.realpathSync(createRequire(manifest).resolve(name)) !== fs.realpathSync(join(vendor, 'index.js'))) {
-    throw Error('插件解析路径不一致')
-  }
   config.dependencies[name] = source
   if (!bundles.includes(name)) bundles.push(name)
 }
 
-const after = JSON.stringify(config, null, 2) + '\n'
-if (after !== before) {
-  const temp = `${manifest}.${name}-${Date.now()}`
+// Keep untouched manifests byte-for-byte intact, including BOM/formatting.
+const after = JSON.stringify(config) === JSON.stringify(parseJson(before))
+  ? before : JSON.stringify(config, null, 2) + '\n'
+const { updateProfile } = await import('./runtime/install.js')
+updateProfile({ root, vendor, link, here, entries: action === 'disable' ? null : [...files, ...dirs],
+  check() {
+    if (fs.realpathSync.native(createRequire(manifest).resolve(name)) !== fs.realpathSync.native(join(vendor, 'index.js'))) {
+      throw Error('插件解析路径不一致')
+    }
+  },
+  commit: commitManifest,
+})
+function commitManifest() {
+  if (fs.readFileSync(manifest, 'utf8') !== before) throw Error('配置正在变更，请重试')
+  if (after === before) return
+  const temp = join(root, '.dsh-opensky-install', `manifest-${randomUUID()}`)
   try {
     fs.writeFileSync(temp, after, { flag: 'wx' })
     if (fs.readFileSync(manifest, 'utf8') !== before) throw Error('配置正在变更，请重试')

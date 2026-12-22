@@ -383,10 +383,8 @@ export class FastOpenAIClient {
         if (data === '[DONE]') { yield { type: 'done' }; continue }
         let json
         try { json = JSON.parse(data) } catch { continue }
-        if (json.error) {
-          const err = new Error(json.error.message || JSON.stringify(json.error).slice(0, 300))
-          throw err
-        }
+        if (json.error) throw new Error(json.error.message || JSON.stringify(json.error).slice(0, 300))
+        if (json.usage) yield { type: 'usage', usage: json.usage }
         const choice = json.choices?.[0]
         const delta = choice?.delta
         if (delta) {
@@ -452,6 +450,7 @@ export class FastOpenAIClient {
     const toolStarted = new Set()
     try {
       for await (const ev of this.events({ messages, tools, signal, imageData })) {
+        if (ev.type === 'usage') { yield ev; continue }
         if (sawFinishEvent && ev.type !== 'done') throw Error('Unexpected gateway output after finish_reason')
         if (ev.type === 'reasoning') {
           if (!reasoningStarted) { reasoningStarted = true; onFirstChunk?.(); yield { type: 'block-start', index: 0, blockType: 'reasoning' } }
@@ -686,6 +685,7 @@ export class GoogleGenerativeAIClient {
         if (data === '[DONE]') { yield { type: 'done' }; continue }
         let json
         try { json = JSON.parse(data) } catch { continue }
+        if (json.usageMetadata) yield { type: 'usage', usage: json.usageMetadata }
         if (json.error) {
           const err = new Error(json.error.message || JSON.stringify(json.error).slice(0, 300))
           throw err
@@ -739,6 +739,7 @@ export class GoogleGenerativeAIClient {
     const toolStarted = new Set()
     try {
       for await (const ev of this.events({ messages, tools, signal, imageData })) {
+        if (ev.type === 'usage') { yield ev; continue }
         if (sawFinishEvent && ev.type !== 'done') throw Error('Unexpected Gemini output after finishReason')
         if (ev.type === 'reasoning') {
           if (!reasoningStarted) { reasoningStarted = true; onFirstChunk?.(); yield { type: 'block-start', index: 0, blockType: 'reasoning' } }
@@ -1062,6 +1063,7 @@ export class ResponsesClient {
             anyEmitted = true
             yield { type: 'reasoning-delta', index: 0, text: ev.delta || '' }
           } else if (type === 'response.completed') {
+            if (ev.response?.usage) yield { type: 'usage', usage: ev.response.usage }
             sawTerminal = true
             if (!finishKind) finishKind = toolBlocks.size ? 'tool-calls' : 'stop'
           } else if (type === 'response.incomplete') {

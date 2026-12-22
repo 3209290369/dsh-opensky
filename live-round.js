@@ -7,7 +7,7 @@ const contentEvents = new Set(['block-start', 'block-end', 'text-delta', 'reason
 export async function readReply(stream, { signal, onPreview }) {
   const blocks = new Map()
   const start = performance.now()
-  let firstMs = null, lastPreview = -Infinity, ended = false, finish
+  let usage, firstMs = null, lastPreview = -Infinity, ended = false, finish
   const ordered = () => [...blocks.values()].sort((a, b) => a.index - b.index)
   const join = (type, sep = '') => ordered().filter(b => b.type === type)
     .map(b => sep ? b.text.trim() : b.text).filter(Boolean).join(sep)
@@ -15,6 +15,14 @@ export async function readReply(stream, { signal, onPreview }) {
   for await (const event of stream) {
     signal.throwIfAborted()
     firstMs ??= Math.round(performance.now() - start)
+    if (event?.type === 'usage' || event?.type === 'finish') {
+      const u = event.usage ?? event.reason?.usage ?? event
+      const input = u.inputTokens ?? u.input_tokens ?? u.prompt_tokens ?? u.promptTokenCount
+      const output = u.outputTokens ?? u.output_tokens ?? u.completion_tokens
+      const count = u.totalTokens ?? u.total_tokens ?? u.totalTokenCount ??
+        ([input, output].every(n => Number.isSafeInteger(n) && n >= 0) ? input + output : null)
+      if (Number.isSafeInteger(count) && count > 0) usage = count
+    }
     if (!event || (!contentEvents.has(event.type) && event.type !== 'finish')) continue
     if (ended) throw Error('Unexpected model output after the finish event.')
     if (event.type === 'finish') {
@@ -59,7 +67,7 @@ export async function readReply(stream, { signal, onPreview }) {
   const text = join('text', '\n')
   if (!calls.length && kind === 'tool-calls') throw Error('The model indicated tool calls but supplied none.')
   if (!calls.length && !text) throw Error('The model returned no answer or desktop action.')
-  return { kind, calls, text, reasoning: join('reasoning'), firstMs }
+  return { kind, calls, text, ...(usage ? { tokens: usage } : {}), reasoning: join('reasoning'), firstMs }
 }
 
 export function parseArgs(raw) {

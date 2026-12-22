@@ -512,20 +512,43 @@ export class Guard {
   // short list of actionable controls (never the full UIA tree). Uses only
   // read-only probes, so the bound observation / its tokens / observation_id
   // are NOT replaced.
-  async stateInfo({ limit = 24, maxChars = 1400, cdpFocus = null } = {}) {
+  async stateInfo({ limit = 24, maxChars = 1400, cdpFocus = null, cdpWindow = null } = {}) {
     let probe = { items: [], app: null }
-    try { probe = await this.scanItems() } catch {}
-    let app = probe.app || null
-    if (!app && typeof this.driver.foreground === 'function') {
-      try { app = await this.driver.foreground() } catch {}
-    }
-    app = app || {}
     let focus = null
-    try { focus = this.sanitizeFocus(await this.driver.focus()) } catch {}
+    const matches = (a, b) => a?.hwnd != null && b?.hwnd != null &&
+      ['hwnd', 'pid', 'process', 'className', 'title', 'dpi'].every(k => String(a[k] ?? '') === String(b[k] ?? '')) &&
+      ((!a.rect && !b.rect) || (Array.isArray(a.rect) && Array.isArray(b.rect) &&
+        a.rect.length === b.rect.length && a.rect.every((v, i) => v === b.rect[i])))
+    if (typeof this.driver.state === 'function') {
+      // One HWND-bound scan, then verify the foreground after slow UIA providers return.
+      let sample, current
+      try {
+        sample = await this.driver.state({ verifyForeground: true, mark: false, uia: true, maxItems: 40, maxNodes: 300 })
+        current = sample && Object.hasOwn(sample, 'verifiedForeground')
+          ? sample.verifiedForeground : await this.driver.foreground()
+      } catch {}
+      if (!matches(sample?.foreground, current) || (sample.focus?.hwnd != null && String(sample.focus.hwnd) !== String(current.hwnd))) {
+        return { text: 'Observation: foreground changed or unavailable during scan. Take a fresh screenshot.', at: this.now(), needsFrame: true }
+      }
+      probe = { app: current, items: mapControls(sample.items || [], current, this.view()) }
+      focus = this.sanitizeFocus(sample.focus)
+    } else {
+      try { probe = await this.scanItems() } catch {}
+      if (!probe.app && typeof this.driver.foreground === 'function') {
+        try { probe.app = await this.driver.foreground() } catch {}
+      }
+      try { focus = this.sanitizeFocus(await this.driver.focus()) } catch {}
+    }
+    const app = probe.app || {}
+    if (cdpWindow && !matches(cdpWindow, app)) cdpFocus = null
     const now = this.now()
     const obs = this.observation
     const sameWindow = !!obs && obs.window != null && app.hwnd != null &&
-      String(obs.window) === String(app.hwnd) && (obs.title || '') === (app.title || '')
+      String(obs.window) === String(app.hwnd) && (obs.title || '') === (app.title || '') &&
+      ['pid', 'process', 'dpi'].every(k => obs[k] == null || String(obs[k]) === String(app[k])) &&
+      (!obs.rect || (Array.isArray(app.rect) && obs.rect.every((v, i) => v === app.rect[i]))) &&
+      (!obs.screen || sameSurface(obs.screen, this.view())) &&
+      (obs.expiresAt == null || now <= obs.expiresAt)
     const out = []
     const rect = Array.isArray(app.rect) ? app.rect.join(',') : (app.rect ? String(app.rect) : '?')
     const exeName = app.exe || app.processName || app.process || '?'
@@ -534,7 +557,7 @@ export class Guard {
     out.push(obs
       ? (sameWindow
         ? `Observation: unchanged (${obs.id}) — this state still matches the screenshot you are looking at.`
-        : `Observation: NOTE — the foreground window differs from the screenshot's observation (${obs.id}); take a fresh screenshot before acting on stale coordinates.`)
+        : `Observation: NOTE — the window changed or the screenshot observation expired (${obs.id}); take a fresh screenshot before acting on stale coordinates.`)
       : 'Observation: none yet (no screenshot has been bound in this session).')
     const field = focus?.field
     const rawRole = String(field?.role || '').toLowerCase()
@@ -619,7 +642,7 @@ export class Guard {
     } else {
       out.push('Actionable controls: none named in the foreground window (use ocr or zoom on the screenshot).')
     }
-    return { text: out.join('\n'), at: now }
+    return { text: out.join('\n'), at: now, needsFrame: !sameWindow }
   }
 
   // Resolve an element token from the observation the model was shown. Tokens

@@ -434,10 +434,10 @@ export class WindowsDriver {
   // One-shot lightweight state for batch reflection: optional in-memory mark,
   // foreground/focus, and optionally a fresh UIA scan (skipped when the caller
   // reuses the observation from the latest screenshot).
-  async state({ mark = false, uia = true, maxItems = 64, maxNodes = 320, markRect = null } = {}) {
+  async state({ verifyForeground = false, mark = false, uia = true, maxItems = 64, maxNodes = 320, markRect = null } = {}) {
     const r = markRect
     const mr = Array.isArray(r) ? r : (r && typeof r === 'object' ? [r.x, r.y, r.width, r.height] : null)
-    return this.call('state', { mark, uia, maxItems, maxNodes, ...(mr ? { markRect: mr.map((n) => Math.round(Number(n) || 0)) } : {}) }, 20000)
+    return this.call('state', { ...(verifyForeground ? { verifyForeground } : {}), mark, uia, maxItems, maxNodes, ...(mr ? { markRect: mr.map((n) => Math.round(Number(n) || 0)) } : {}) }, 20000)
   }
 
   // Validate a target window by HWND / PID / title. Returns
@@ -927,9 +927,12 @@ export class WindowsDriver {
   async openVerified(name, prev, check) {
     const calculator = name === 'calculator'
     const resume = name === 'resume notepad'
+    // Ctrl+N can create a different top-level editor than the one launched.
+    // Remember the window actually being left; resume rechecks class, exe and PID.
+    const leavingEditor = calculator && prev?.pid > 0 && prev.hwnd && !prev.secureDesktop &&
+      /^notepad$/i.test(prev.process) && /^notepad[.]exe$/i.test(prev.exe)
     const saved = resume && this.lastEditor
-    const windows = async () => (await this.call('appwindows', { calculator })).handles.map(String)
-    const existing = new Set(await windows())
+    const existing = new Set((await this.call('appwindows', { calculator })).handles.map(String))
     check?.()
     if (resume && (saved ? !existing.has(saved.hwnd) : existing.size !== 1)) throw Error('Previous Notepad window not identified. Ask the user to select it.')
     if (!resume && !(calculator && existing.size === 1)) await this.openProgram(name)
@@ -937,13 +940,24 @@ export class WindowsDriver {
     let attempted = false
     while (performance.now() - start < 3000) {
       check?.()
-      const handles = await windows()
-      const fg = await this.foreground()
+      const state = await this.call('appwindows', { calculator, includeForeground: true })
+      check?.()
+      const handles = state.handles.map(String)
+      const fg = state.foreground
+      if (fg?.secureDesktop) throw Error('Cannot activate an app on a protected desktop.')
       const fresh = handles.filter(h => !existing.has(h))
       const target = resume ? (saved?.hwnd || [...existing][0]) : fresh.length === 1 ? fresh[0] : handles.length === 1 ? handles[0] : null
       const elapsed = performance.now() - start
       const active = String(fg?.hwnd)
       if (handles.includes(active) && (resume ? active === target && (!saved || saved.pid === fg.pid) : calculator || fresh.includes(active) || (!fresh.length && elapsed >= 600))) {
+        if (leavingEditor) this.lastEditor = { hwnd: String(prev.hwnd), pid: prev.pid }
+        if (!calculator && !resume && existing.has(active)) {
+          if (existing.size > 1 && String(prev?.hwnd) === active && prev.title === fg.title) {
+            throw Error('Multiple Notepad windows; the original window is still active. Verify the document; do not relaunch or type.')
+          }
+          this.lastEditor = { hwnd: active, pid: fg.pid }
+          return { ...fg, existingEditor: true }
+        }
         if (!calculator) this.lastEditor = { hwnd: active, pid: fg.pid }
         return fg
       }
@@ -952,7 +966,13 @@ export class WindowsDriver {
         if (!info.pid || (saved && saved.pid !== info.pid)) break
         check?.()
         attempted = true
-        await this.call('focusapp', { hwnd: target, pid: info.pid, calculator })
+        if (!prev.pid || prev.pid !== fg.pid) break
+        const status = await this.call('focusapp', {
+          hwnd: target, pid: info.pid, calculator, source: active, sourcePid: fg.pid,
+        })
+        if (status === 'changed' || status === 'lost') throw Error('StaleObservation: window changed before activation. Check the foreground before continuing.')
+        // Verify successful activation immediately instead of waiting a polling interval.
+        if (status === 'activated') continue
       }
       await delay(90)
     }

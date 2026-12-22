@@ -685,31 +685,36 @@ public static class OSK {
   }
 
   [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc cb, IntPtr lParam);
-  static bool CalculatorFrame(IntPtr parent) {
+  // Keep this lookup local to one enumeration: PIDs can be reused between calls.
+  static string WindowExe(IntPtr h, System.Collections.Generic.Dictionary<int,string> names) {
+    int pid = WindowPid(h.ToInt64());
+    string exe;
+    if (!names.TryGetValue(pid, out exe)) {
+      exe = System.IO.Path.GetFileName(ProcessPath(pid)).ToLowerInvariant();
+      names[pid] = exe;
+    }
+    return exe;
+  }
+  static bool CalculatorFrame(IntPtr parent, System.Collections.Generic.Dictionary<int,string> names) {
     bool found = false;
     EnumChildWindows(parent, (child, unused) => {
       if (!IsWindowVisible(child)) return true;
-      try {
-        using (var proc = System.Diagnostics.Process.GetProcessById(WindowPid(child.ToInt64()))) {
-          found = String.Equals(proc.ProcessName, "CalculatorApp", StringComparison.OrdinalIgnoreCase);
-        }
-      } catch {}
+      try { found = WindowExe(child, names) == "calculatorapp.exe"; } catch {}
       return !found;
     }, IntPtr.Zero);
     return found;
   }
   public static long[] AppWindows(bool calculator) {
     var result = new System.Collections.Generic.List<long>();
+    var names = new System.Collections.Generic.Dictionary<int,string>();
     EnumWindows((hw, l) => {
       if (!IsWindowVisible(hw) || IsCloakedWindow(hw)) return true;
-      var cls = new System.Text.StringBuilder(128);
-      GetClassNameW(hw, cls, cls.Capacity);
-      if (!calculator && !String.Equals(cls.ToString(), "Notepad", StringComparison.OrdinalIgnoreCase)) return true;
+      if (!calculator && !String.Equals(WindowClass(hw.ToInt64()), "Notepad", StringComparison.OrdinalIgnoreCase)) return true;
       try {
-        using (var proc = System.Diagnostics.Process.GetProcessById(WindowPid(hw.ToInt64()))) {
-          string exe = proc.ProcessName.ToLowerInvariant();
-          if (calculator ? (exe == "calculatorapp" || exe == "calculator" || exe == "calc" || (exe == "applicationframehost" && CalculatorFrame(hw))) : exe == "notepad") result.Add(hw.ToInt64());
-        }
+        string exe = WindowExe(hw, names);
+        bool match = calculator ? (exe == "calculatorapp.exe" || exe == "calculator.exe" || exe == "calc.exe" ||
+          (exe == "applicationframehost.exe" && CalculatorFrame(hw, names))) : exe == "notepad.exe";
+        if (match) result.Add(hw.ToInt64());
       } catch {}
       return true;
     }, IntPtr.Zero);
@@ -1070,18 +1075,31 @@ public static class OSK {
 
   // Timing hint only: never used for image reuse or authorization. Sample
   // the display locally, avoiding full-size 24-bit conversion and JPEG / IPC.
+  [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
+  [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+  [DllImport("gdi32.dll")] static extern bool StretchBlt(IntPtr dest, int x, int y, int w, int h, IntPtr src, int sx, int sy, int sw, int sh, uint mode);
   public static string SettleSample(int x, int y, int w, int h) {
     var rect = ClampToVirtual(x, y, w, h);
-    using (var bmp = new Bitmap(rect.Width, rect.Height, PixelFormat.Format32bppRgb)) {
-      using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(rect.Location, Point.Empty, rect.Size);
-      var bits = bmp.LockBits(new Rectangle(Point.Empty, rect.Size), ImageLockMode.ReadOnly, bmp.PixelFormat);
+    int width = Math.Min(480, rect.Width), height = Math.Min(320, rect.Height);
+    using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppRgb)) {
+      using (var g = Graphics.FromImage(bmp)) {
+        IntPtr src = GetDC(IntPtr.Zero);
+        if (src == IntPtr.Zero) throw new InvalidOperationException("Display unavailable");
+        try {
+          IntPtr dest = g.GetHdc();
+          try {
+            if (!StretchBlt(dest, 0, 0, width, height, src, rect.X, rect.Y, rect.Width, rect.Height, 0x00CC0020))
+              throw new InvalidOperationException("Display sampling failed");
+          } finally { g.ReleaseHdc(dest); }
+        } finally { ReleaseDC(IntPtr.Zero, src); }
+      }
+      var bits = bmp.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, bmp.PixelFormat);
       try {
-        int dx = Math.Max(1, rect.Width / 400), dy = Math.Max(1, rect.Height / 300);
-        int[] row = new int[rect.Width];
+        int[] row = new int[width];
         ulong v = 1469598103934665603UL;
-        for (int j = 0; j < rect.Height; j += dy) {
+        for (int j = 0; j < height; j++) {
           Marshal.Copy(IntPtr.Add(bits.Scan0, j * bits.Stride), row, 0, row.Length);
-          for (int i = j % dx; i < row.Length; i += dx) {
+          for (int i = 0; i < row.Length; i++) {
             v ^= (uint)(row[i] & 0x00ffffff); v *= 1099511628211UL;
           }
         }
@@ -2351,11 +2369,19 @@ function Handle-Request($req) {
       $c = [OSK]::Cursor()
       return [pscustomobject]@{ cursor = [pscustomobject]@{ x = $c[0]; y = $c[1] }; idle = [long][OSK]::IdleMs() }
     }
-    'appwindows' { return @{ handles = @([OSK]::AppWindows([bool]$req.calculator)) } }
+    'appwindows' {
+      $handles = @([OSK]::AppWindows([bool]$req.calculator))
+      $result = @{ handles = $handles }
+      if ($req.includeForeground) { $result.foreground = Get-ForegroundInfo }
+      return $result
+    }
     'focusapp' {
       $target = [long]$req.hwnd
-      if ([OSK]::AppWindows([bool]$req.calculator) -notcontains $target -or [OSK]::WindowPid($target) -ne [int]$req.pid) { return $false }
-      return [OSK]::ForceForeground($target, $false)
+      $source = [long]$req.source
+      if ([OSK]::AppWindows([bool]$req.calculator) -notcontains $target -or [OSK]::WindowPid($target) -ne [int]$req.pid) { return 'lost' }
+      if (!$source -or [OSK]::WindowPid($source) -ne [int]$req.sourcePid -or [OSK]::ForegroundLong() -ne $source) { return 'changed' }
+      if ([OSK]::ForceForeground($target, $false)) { return 'activated' }
+      return 'pending'
     }
     'activate' { return [OSK]::Activate([long]$req.hwnd) }
     'crop' {
@@ -2399,12 +2425,14 @@ function Handle-Request($req) {
       $maxItems = 64; if ($req.maxItems) { $maxItems = [int]$req.maxItems }
       $items = @()
       if ($withUia) { $items = @(Uia-Items $maxNodes $maxItems $hwnd) }
-      return [pscustomobject]@{
+      $result = @{
         foreground = $fg
         focus = [pscustomobject]@{ hwnd = "$hwnd"; rect = [OSK]::WindowRect($hwnd); field = $field }
         items = $items
         mark = $mk
       }
+      if ($req.verifyForeground) { $result['verifiedForeground'] = Get-ForegroundInfo }
+      return [pscustomobject]$result
     }
     'capture' {
       if ($null -ne $req.rect -and @($req.rect).Count -ge 4) {

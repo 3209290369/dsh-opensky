@@ -193,3 +193,237 @@ test('settling checks the requested monitor until two samples match and stops du
   c.abort()
   await assert.rejects(wait, { name: 'AbortError' })
 })
+
+import { WindowsDriver } from '../driver.js'
+
+function focusDriver({ windows = ['20'], active = fg, status = 'activated', targetPid = 2 } = {}) {
+  const calls = []
+  const target = { hwnd: '20', pid: targetPid }
+  const d = Object.create(WindowsDriver.prototype)
+  d.openProgram = async () => assert.fail('existing windows must not be launched again')
+  d.window = async () => target
+  d.call = async (method, args) => {
+    calls.push(method)
+    if (method === 'appwindows') return { handles: windows, foreground: active }
+    assert.equal(method, 'focusapp')
+    assert.equal(args.source, fg.hwnd)
+    assert.equal(args.sourcePid, fg.pid)
+    if (status === 'activated') active = target
+    return status
+  }
+  return { d, calls, target }
+}
+
+test('resume uses the original process, verifies focus and never launches another Notepad', async () => {
+  const {d,calls,target} = focusDriver({ windows: ['20','30'] })
+  d.lastEditor = target
+  assert.equal(await d.openVerified('resume notepad',fg),target)
+  assert.deepEqual(calls,['appwindows','appwindows','focusapp','appwindows'])
+  for (const options of [{windows: []}, {targetPid: 99}]) {
+    const next = focusDriver(options)
+    next.d.lastEditor = target
+    await assert.rejects(next.d.openVerified('resume notepad',fg))
+    assert.ok(!next.calls.includes('focusapp'))
+  }
+})
+
+test('window activation stops on changed foreground, lost process or cancellation', async () => {
+  for (const status of ['changed','lost']) {
+    const {d,calls} = focusDriver({ status })
+    await assert.rejects(d.openVerified('calculator',fg), /StaleObservation/)
+    assert.equal(calls.filter(c => c === 'focusapp').length,1)
+  }
+  const {d,calls} = focusDriver()
+  let checks=0
+  await assert.rejects(d.openVerified('calculator',fg,()=>{if (++checks === 4) throw Error('cancelled')}), /cancelled/)
+  assert.ok(!calls.includes('focusapp'))
+})
+test('equal JPEG bytes share storage but never share an observation or inherit a monitor', async () => {
+  let saves = 0, count = 0
+  const jpeg = Buffer.from('same')
+  const driver = { snap: async () => ++count === 1
+    ? { jpeg, items: [good], foreground: fg, monitor: { index: 2 } }
+    : { jpeg, items: [], foreground: { ...fg, hwnd: '91' } } }
+  const guard = new Guard({ driver, bounds })
+  const runner = makeRunner(driver, guard)
+  runner.attachments.saveImages = async () => [`frame-${++saves}`]
+  const a = await runner.annotatedSnap(), b = await runner.annotatedSnap()
+  assert.equal(a.ref, b.ref)
+  assert.notEqual(a.obsId, b.obsId)
+  assert.equal(guard.observation.window, '91')
+  assert.deepEqual(guard.observation.items, [])
+  assert.equal(b.monitor, null)
+  jpeg[0]++
+  assert.notEqual((await runner.annotatedSnap()).ref, a.ref)
+  runner.invalidateSnapForFailure()
+  await runner.annotatedSnap()
+  assert.equal(saves, 3)
+})
+
+test('switching to Calculator remembers the actual Notepad left after Ctrl+N', async () => {
+  const { d } = focusDriver()
+  d.lastEditor = { hwnd: '99', pid: 17 }
+  const editor = { ...fg, process: 'Notepad', exe: 'Notepad.EXE' }
+  await d.openVerified('calculator', editor)
+  assert.deepEqual(d.lastEditor, { hwnd: fg.hwnd, pid: fg.pid })
+  const other = focusDriver()
+  await other.d.openVerified('calculator', { ...editor, exe: 'Other.exe' })
+  assert.equal(other.d.lastEditor, undefined)
+})
+
+test('old Notepad foreground is not proof of a new document', async () => {
+  const ambiguous = focusDriver({ windows: [fg.hwnd, '33'] })
+  const single = focusDriver({ windows: [fg.hwnd] })
+  let launches = 0
+  ambiguous.d.openProgram = single.d.openProgram = async () => { launches++ }
+  const [, result] = await Promise.all([
+    assert.rejects(ambiguous.d.openVerified('notepad', fg), /Multiple Notepad/),
+    single.d.openVerified('notepad', fg),
+  ])
+  assert.equal(result.existingEditor, true)
+  assert.equal(ambiguous.d.lastEditor, undefined)
+  assert.equal(launches, 2)
+})
+
+test('get_state detects a window move during its scan and stops the remaining batch', async () => {
+  let scans = 0, presses = 0
+  const driver = { foreground: async () => fg, focus: async () => null, press: async () => { presses++ } }
+  const guard = new Guard({ driver, bounds })
+  const obs = guard.adoptSnapshot([], fg)
+  guard.scanItems = async () => ({ items: [], app: ++scans === 1 ? fg : { ...fg, rect: [5, 10, 900, 600] } })
+  const engine = new Engine({ driver, guard })
+  assert.equal((await guard.stateInfo()).needsFrame, false)
+  const out = await engine.runSteps([{ action: 'get_state', effect: 'none' }, { action: 'press', text: 'enter', effect: 'none' }], { requireObservation: true, observationId: obs.id, verify: false })
+  assert.equal(out.stale, true)
+  assert.equal(presses, 0)
+  assert.match(out.notes.join(' '), /1 remaining/)
+})
+
+test('stable wait needs consecutive valid samples on one monitor and resets on capture failure', async () => {
+  const guard = { surfaceMeta: { monitor: { index: 2 } } }
+  const seen = []
+  const driver = {
+    async settleSample(monitor) {
+      seen.push(monitor)
+      if (seen.length === 1) guard.surfaceMeta.monitor.index = 3
+      if (seen.length === 3) throw Error('sample lost')
+      return 'a'
+    },
+    async snap({ monitor }) {
+      seen.push(`jpeg-${monitor}`)
+      if (seen.length === 5) throw Error('capture failed')
+      return { jpeg: Buffer.from('a') }
+    },
+  }
+  const out = await new Engine({ driver, guard }).waitFor({ expect: { stable: true }, intervalMs: 50, timeoutMs: 2000 }, () => {})
+  assert.ok(out.ok)
+  assert.deepEqual(seen, ['2', '3', '3', 'jpeg-3', 'jpeg-3', 'jpeg-3', 'jpeg-3'])
+})
+
+test('stable wait honors cancellation while sampling without issuing a fallback capture', async () => {
+  let cancelled = false, reads = 0
+  const driver = {
+    async settleSample() { cancelled = true; throw Error('interrupted') },
+    async snap() { reads++ },
+  }
+  await assert.rejects(new Engine({ driver, guard: {} }).waitFor({ expect: { stable: true } }, () => {
+    if (cancelled) throw Error('cancelled')
+  }), /cancelled/)
+  assert.equal(reads, 0)
+})
+
+test('lost change mark uses the exact region and ignores empty or unrelated frames', async () => {
+  let reads = 0
+  const driver = {
+    async markScreen() { return { left: 0, top: 0, width: 1000, height: 1000 } },
+    async diffMark() { return undefined },
+    async snap({ rect }) {
+      assert.deepEqual(rect, { x: 100, y: 200, width: 300, height: 300 })
+      reads++
+      return {
+        capture: { x: reads === 3 ? 0 : rect.x, y: rect.y, w: rect.width, h: rect.height },
+        jpeg: Buffer.from(['', 'A', '', 'B', 'A', 'C'][reads]),
+      }
+    },
+  }
+  const guard = new Guard({driver, bounds: {x:0,y:0,width:1000,height:1000}})
+  const out = await new Engine({ driver, guard }).waitFor({ expect: { change: true }, x: 100, y: 200, w: 300, h: 300, intervalMs: 50, timeoutMs: 900 }, () => {})
+  assert.ok(out.ok)
+  assert.equal(reads, 5)
+})
+
+import { RoundHistory } from '../runtime/memory.js'
+
+test('history counts long tool arguments, keeps complete pairs and clears failed frame identity', () => {
+  const history = new RoundHistory({ memoryMaxChars: 5000 }, () => {})
+  const memory = history.createMemory('never submit', { fg, obsId: 'obs_previous' })
+  memory.baseUserText = 'Goal: never submit'
+  memory.initialMessage = { role: 'user' }
+  memory.systemMessage = { role: 'system', content: [] }
+  for (const round of [1, 2]) {
+    const id = `call-${round}`
+    history.recordMemoryRound(memory, {
+      round, results: [{ block: { steps: [{action:'type',text:'x'.repeat(3000)}] }, out: round === 1
+        ? { readOnly: true, res: {result: 'Inspected'} }
+        : { snapError: Error('lost'), res: {result: 'Typed'} } }],
+      groupMessages: [
+        { role: 'assistant', content: [{ type: 'tool-call', id, arguments: JSON.stringify({text: 'x'.repeat(3000)}) }] },
+        { role: 'tool', toolCallId: id, content: [{type:'text',text:'Done'}] },
+      ],
+    })
+  }
+  const messages = []
+  history.prepareMemoryMessages(messages, memory, 3)
+  assert.deepEqual(messages.map(m => m.role), ['system', 'user', 'assistant', 'tool'])
+  assert.equal(messages[2].content[0].id, messages[3].toolCallId)
+  assert.equal(messages[3].toolCallId, 'call-2')
+  assert.match(messages[1].content[0].text, /never submit/)
+  assert.doesNotMatch(memory.summary, /obs_previous|Editor|xxxx/)
+})
+
+
+test('get_state verifies the combined scan and rejects cross-window focus', async () => {
+  let current = fg, owner = fg.hwnd, calls = 0
+  const driver = {
+    async state() {
+      calls++
+      return { foreground: fg, focus: { hwnd: owner, field: { role: 'edit', name: 'Local editor' } }, items: [] }
+    },
+    async foreground() { calls++; return current },
+  }
+  const guard = new Guard({ driver, bounds })
+  const obs = guard.adoptSnapshot([], fg)
+  const good = await guard.stateInfo({ cdpWindow: { ...fg, pid: 99 }, cdpFocus: { label: 'Foreign browser', editable: true } })
+  assert.equal(calls, 2)
+  assert.equal(good.needsFrame, false)
+  assert.match(good.text, /Local editor/)
+  assert.doesNotMatch(good.text, /Foreign browser/)
+  for (const change of [{ pid: 2 }, { title: 'Other' }, { dpi: 96 }, { className: 'Dialog' }, { rect: [0,0,10,10] }, null]) {
+    current = change ? { ...fg, ...change } : null
+    const result = await guard.stateInfo()
+    assert.equal(result.needsFrame, true)
+    assert.doesNotMatch(result.text, /Local editor/)
+  }
+  current = fg
+  owner = '1234'
+  assert.equal((await guard.stateInfo()).needsFrame, true)
+  assert.equal(guard.observation.id, obs.id)
+})
+
+test('native verified state takes one call and never replaces a failed verification with a later read', async () => {
+  let reads = 0, verifiedForeground = fg
+  const driver = {
+    async state(options) {
+      reads++
+      return { foreground: fg, items: [], focus: { hwnd: fg.hwnd },
+        ...(options.verifyForeground ? { verifiedForeground } : {}) }
+    },
+    async foreground() { reads++; return fg },
+  }
+  const guard = new Guard({ driver, bounds })
+  guard.adoptSnapshot([], fg)
+  assert.equal((await guard.stateInfo()).needsFrame, false)
+  verifiedForeground = null
+  assert.equal((await guard.stateInfo()).needsFrame, true)
+  assert.equal(reads, 2)
+})

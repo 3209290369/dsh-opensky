@@ -287,6 +287,7 @@ export class Engine {
     let changeBaseRect = null
     let changeRegionError = null
     if (wantChange) {
+      check()
       if (typeof this.driver?.markScreen === 'function') {
         try {
           // Mark the same monitor/window view used by the 0-1000 grid.
@@ -294,6 +295,7 @@ export class Engine {
           mark = await this.driver.markScreen({ rect: { x: v.x, y: v.y, width: v.width, height: v.height } })
         } catch {}
       }
+      check()
       // Snapshot baseline for the fallback path when markScreen/diffMark is
       // missing or fails transiently. Captured before polling so a change that
       // happens on the first poll is still detected reliably. A region-scoped
@@ -307,7 +309,7 @@ export class Engine {
               changeRegionError = 'region diff unavailable'
             } else {
               const shot = await this.driver.snap({ maxEdge: 360, quality: 25, monitor: snapMonitor(), rect })
-              if (shot?.jpeg && matchesRegionCapture(shot, rect)) {
+              if (shot?.jpeg?.length && matchesRegionCapture(shot, rect)) {
                 changeBase = Buffer.from(shot.jpeg)
                 changeBaseRect = rect
               } else {
@@ -316,7 +318,7 @@ export class Engine {
             }
           } else {
             const shot = await this.driver.snap({ maxEdge: 360, quality: 25, monitor: snapMonitor() })
-            if (shot?.jpeg) changeBase = Buffer.from(shot.jpeg)
+            if (shot?.jpeg?.length) changeBase = Buffer.from(shot.jpeg)
           }
         } catch {
           if (regionReady) changeRegionError = 'region snapshot unavailable'
@@ -325,7 +327,8 @@ export class Engine {
         changeRegionError = 'region snapshot unavailable'
       }
     }
-    let stablePrev = null
+    let stablePrev = null, stableMonitor = null
+    let sampleLight = typeof this.driver?.settleSample === 'function'
     let ocrAt = -Infinity
     let lastDetail = ''
 
@@ -349,7 +352,8 @@ export class Engine {
               details.push('region diff unavailable')
             } else {
               const d = await this.driver.diffMark(region)
-              changed = !!(d && (d.mismatch || d.changed >= 12))
+              if (!d || (!d.mismatch && !Number.isFinite(d.changed))) throw Error('Missing baseline')
+              changed = !!d.mismatch || d.changed >= 12
               details.push(changed ? 'screen changed' : 'no change yet')
             }
           } catch {
@@ -359,6 +363,7 @@ export class Engine {
         } else {
           details.push('diff unavailable')
         }
+        check()
         // Fallback when mark/diff is unavailable: compare a small poll snapshot
         // against the pre-wait baseline so one transient capture failure does
         // not doom the whole change wait. Region waits only trust a snapshot
@@ -368,7 +373,7 @@ export class Engine {
             if (changeBase && changeBaseRect) {
               try {
                 const shot = await this.driver.snap({ maxEdge: 360, quality: 25, monitor: snapMonitor(), rect: changeBaseRect })
-                if (!shot?.jpeg || !matchesRegionCapture(shot, changeBaseRect)) {
+                if (!shot?.jpeg?.length || !matchesRegionCapture(shot, changeBaseRect)) {
                   details.push('region snapshot unavailable')
                 } else {
                   const buf = Buffer.from(shot.jpeg)
@@ -382,6 +387,7 @@ export class Engine {
           } else if (changeBase) {
             try {
               const shot = await this.driver.snap({ maxEdge: 360, quality: 25, monitor: snapMonitor() })
+              if (!shot?.jpeg?.length) throw Error('Empty change sample')
               const buf = Buffer.from(shot.jpeg)
               changed = buf.length !== changeBase.length || !buf.equals(changeBase)
               details.push(changed ? 'screen changed' : 'no change yet')
@@ -392,20 +398,34 @@ export class Engine {
       }
 
       if (wantStable) {
-        let same = false
-        if (typeof this.driver?.snap === 'function') {
+        // Stability is a timing hint only. Always require two consecutive
+        // successful samples from the same method and monitor.
+        check()
+        const monitor = snapMonitor()
+        let sample = null
+        if (sampleLight) {
           try {
-            // Snap the same monitor as the active screenshot surface so
-            // stable:true does not report stable while another monitor animates.
-            const shot = await this.driver.snap({ maxEdge: 360, quality: 25, monitor: snapMonitor() })
-            const buf = Buffer.from(shot.jpeg)
-            if (stablePrev && stablePrev.equals(buf)) same = true
-            stablePrev = buf
-            details.push(same ? 'screen stable' : 'screen still changing')
-          } catch { details.push('snapshot unavailable') }
-        } else {
-          details.push('snapshot unavailable')
+            sample = await this.driver.settleSample(monitor)
+            if (typeof sample !== 'string' || !sample.length) sample = null
+          } catch {}
+          if (sample === null) {
+            sampleLight = false
+            stablePrev = null
+          }
         }
+        check()
+        if (!sampleLight && typeof this.driver?.snap === 'function') {
+          try {
+            const shot = await this.driver.snap({ maxEdge: 360, quality: 25, monitor })
+            if (shot?.jpeg?.length) sample = Buffer.from(shot.jpeg)
+          } catch {}
+        }
+        check()
+        const same = sample !== null && stablePrev !== null && stableMonitor === monitor &&
+          (sampleLight ? sample === stablePrev : sample.equals(stablePrev))
+        stablePrev = sample
+        stableMonitor = monitor
+        details.push(sample === null ? 'snapshot unavailable' : same ? 'screen stable' : 'screen still changing')
         if (!same) ok = false
       }
 
@@ -536,6 +556,7 @@ export class Engine {
 
     for (;;) {
       const result = await poll()
+      check()
       if (result.ok) {
         const ms = Math.round(performance.now() - started)
         return { ok: true, ms, message: `waitFor satisfied after ${ms}ms (${label})${lastDetail ? `: ${lastDetail}` : ''}` }
@@ -616,7 +637,7 @@ export class Engine {
         ...(step.label ? { label: step.label } : {}),
       }
       const what = step.label ? `Zoomed control "${String(step.label).slice(0, 60)}" region` : 'Zoomed region'
-      return `${what} x=${step.x} y=${step.y} w=${step.w} h=${step.h} (enlarged ${img.width || rect.w}x${img.height || rect.h} image attached; coordinates stay on the current screenshot's 0–1000 grid, not the zoom crop).`
+      return `${what} x=${step.x} y=${step.y} w=${step.w} h=${step.h} (enlarged ${img.width || rect.w}x${img.height || rect.h} pixels; coordinates stay on the current screenshot's 0–1000 grid, not the zoom crop).`
     } catch (e) {
       return `Zoom failed: ${e?.message || e}`
     }
@@ -684,6 +705,7 @@ export class Engine {
     this.guard.lastCrop = null
     this.guard.lastZoom = null
     let justTyped = false
+    let stableAtEnd = false
 
     // Observation binding: one live batch is authorized against exactly one
     // observation (id + element tokens + window identity + TTL). If it is stale
@@ -732,6 +754,7 @@ export class Engine {
             notes.push('waitFor timed out — remaining actions were skipped.')
             break
           }
+          stableAtEnd = i === steps.length - 1 && step.expect?.stable === true
           // A waitFor that succeeds means the UI may now match a new state
           // that was not in the bound screenshot (text appeared, a region
           // changed, etc.). Never let later pointer actions in this batch
@@ -752,17 +775,26 @@ export class Engine {
           continue
         }
         if (step.action === 'get_state') {
-          let cdpFocus = null
+          let cdpFocus = null, cdpWindow = null
           if (this.browser && this.browser.enabled !== false && typeof this.browser.activeFocus === 'function') {
             try {
               // Use the live foreground window (not an older round's app) so a
               // DOM focus value can never come from a different window than the
               // Window line reported by stateInfo.
               const fg = await this.driver.foreground()
-              if (fg && await this.browserAttached(fg)) cdpFocus = await this.browser.activeFocus()
+              if (fg && await this.browserAttached(fg)) {
+                cdpWindow = fg
+                cdpFocus = await this.browser.activeFocus()
+              }
             } catch {}
           }
-          lines.push((await this.guard.stateInfo({ cdpFocus })).text)
+          const state = await this.guard.stateInfo({ cdpFocus, cdpWindow })
+          lines.push(state.text)
+          if (strict && state.needsFrame) {
+            aborted = 'stale'
+            notes.push(`StaleObservation: state changed during inspection. ${steps.length - i - 1} remaining action(s) skipped. Inspect the new frame.`)
+            break
+          }
           continue
         }
         if (['label', 'box', 'line'].includes(step.action)) {
@@ -1329,6 +1361,7 @@ export class Engine {
       trace,
       ...(this.guard.lastZoom ? { zoom: this.guard.lastZoom } : {}),
       ...(mutated ? { mutated: true } : {}),
+      ...(stableAtEnd ? { stableAtEnd: true } : {}),
       ...(aborted ? { interrupted: aborted } : {}),
       ...(aborted === 'stale' ? { stale: true } : {}),
       ...(reflection ? { reflection } : {}),
@@ -1369,7 +1402,8 @@ export class Engine {
         let prev = null
         try { prev = await driver.foreground() } catch {}
         if ((programs[step.text]?.[1] === 'notepad.exe' || step.text === 'calculator') && driver.openVerified) {
-          await driver.openVerified(step.text, prev, check)
+          const focused = await driver.openVerified(step.text, prev, check)
+          if (focused?.existingEditor) return 'Existing Notepad window focused. New document unconfirmed; inspect the tab and verify it is blank before new input.'
           if (step.text === 'calculator') return 'Calculator focused. Check display before input.'
           if (step.text === 'resume notepad') return 'Notepad focused. Verify document before appending.'
           return 'Opened Notepad; verify the new frame and document before typing.'

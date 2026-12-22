@@ -88,3 +88,91 @@ test('a stale screen or interrupted batch requires replanning before the next ca
     assert.match(tools[1].content[0].text, /skipped/i)
   }
 })
+
+test('storage retry preserves actions, drops obsolete controls and reports partial usage', async () => {
+  let saves = 0, frames = 0, clicks = 0
+  const requests = []
+  const runner = new LiveRunner({
+    route: { provider: 'test', model: 'test' },
+    attachments: { async saveImages() { return ++saves === 2 ? [] : [`frame-${frames}`] } },
+    driver: {
+      async activity() { return { idle: 999999 } },
+      async snap() { return { jpeg: Buffer.from(`test-${frames}`), items: [{ name: `button-${++frames}`, role: 'button', id: 1, x: 10, y: 10, w: 50, h: 50 }] } },
+    },
+    engine: { guard: { adoptSnapshot(items) { return this.observation = { id: `obs-${frames}`, items } } }, exclusive: fn => fn(), async runSteps() { return { result: `Clicked-${++clicks}`, notes: [], marks: [] } } },
+    llm: { async *stream({ messages }) {
+      requests.push(messages)
+      if (requests.length <= 2) yield { type: 'tool-call-delta', index: 0, id: `c${requests.length}`, name: 'desktop', argumentsDelta: click }
+      else yield { type: 'text-delta', index: 0, text: 'Done' }
+      if (requests.length === 1) yield { type: 'usage', usage: { prompt_tokens: 10, completion_tokens: 5 } }
+      yield { type: 'finish', reason: { kind: requests.length <= 2 ? 'tool-calls' : 'completed' }, ...(requests.length === 3 ? {usage:{totalTokens:20}} : {}) }
+    } },
+  })
+  const out = await runner.run('preserve-goal')
+  assert.equal(out.reason,'done')
+  assert.deepEqual([clicks,frames,saves],[2,3,4])
+  assert.deepEqual(out.stats,{frames:3,reused:0,requestImages:5,tokens:35,usageRounds:2})
+  const text = JSON.stringify(requests[2])
+  assert.match(text,/preserve-goal/)
+  assert.match(text,/Clicked-1/)
+  assert.match(text,/button-3/)
+  assert.doesNotMatch(text,/button-[12]/)
+})
+
+test('permanent frame failures pause before another model request or desktop action', async () => {
+  for (const [fault, message] of [['driver', /驱动/], ['permission', /不允许截图/], ['storage', /无法保存/]]) {
+    let asks = 0, inputs = 0, frames = 0, saves = 0
+    const runner = new LiveRunner({
+      route: { provider: 'test', model: 'test' },
+      attachments: { async saveImages() { return ++saves === 1 ? ['first'] : [] } },
+      driver: {
+        async activity() { return { idle: 99999 } },
+        async snap() {
+          if (++frames > 1 && fault !== 'storage') throw Error(fault === 'driver' ? 'desktop helper is not running' : 'Access denied')
+          return { jpeg: Buffer.from(`mock-${frames}`) }
+        },
+      },
+      engine: { exclusive: fn => fn(), async runSteps() { inputs++; return { result: 'Clicked', notes: [], marks: [] } } },
+      llm: { async *stream() {
+        asks++
+        yield { type: 'tool-call-delta', index: 0, id: 'click1', name: 'desktop', argumentsDelta: click }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      } },
+    })
+    const out = await runner.run('test')
+    assert.equal(out.reason, 'paused')
+    assert.match(out.error, message)
+    assert.equal(out.lastImage, null)
+    assert.deepEqual([asks,inputs,frames,saves],[1,1,2,fault === 'storage' ? 3 : 1])
+  }
+})
+
+test('cancelled numbered capture never requests a second frame', async () => {
+  const controller = new AbortController()
+  let captures = 0
+  const runner = new LiveRunner({
+    route: { provider: 'test', model: 'test' }, engine: {},
+    driver: { async snap() { captures++; controller.abort(); throw Error('transient') } },
+  })
+  await assert.rejects(runner.annotatedSnap({signal:controller.signal}), {name:'AbortError'})
+  assert.equal(captures, 1)
+})
+
+test('first capture permission or storage failure pauses without any model request', async () => {
+  for (const storage of [false, true]) {
+    let requests = 0, captures = 0
+    const runner = new LiveRunner({
+      route: {}, engine: {}, llm: { stream() { requests++ } },
+      attachments: { async saveImages() { throw Error('disk full') } },
+      driver: { async snap() {
+        captures++
+        if (!storage) throw Error('access denied')
+        return { jpeg: Buffer.from('image') }
+      } },
+    })
+    const out = await runner.run('inspect only')
+    assert.equal(out.reason, 'paused')
+    assert.match(out.error, storage ? /磁盘空间/ : /不允许截图/)
+    assert.deepEqual([requests, captures, out.rounds], [0, 1, 0])
+  }
+})

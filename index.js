@@ -641,6 +641,11 @@ export function apply(ctx) {
       if (lines.length) parts.push('操作记录：\n' + lines.join('\n'))
       const secs = ((value.elapsedMs || 0) / 1000).toFixed(1)
       parts.push(`共 ${value.rounds} 轮，用时 ${secs} 秒。`)
+      if (value.stats) {
+        const { frames, reused, requestImages, tokens, usageRounds } = value.stats
+        parts.push(`新画面 ${frames} 张，复用 ${reused} 次，模型请求累计带图 ${requestImages} 张（含历史图和放大图）。`)
+        if (usageRounds) parts.push(`模型回报 ${tokens} tokens（覆盖 ${usageRounds}/${value.rounds} 轮）。`)
+      }
       if (value.image === 'attached') parts.push('已附最后一张截图。')
       return [{ type: 'text', text: parts.join('\n') }]
     },
@@ -1021,6 +1026,7 @@ export function apply(ctx) {
         const value = {
           say: out.say || '',
           reason: out.reason,
+          stats: out.stats,
           rounds: out.rounds,
           elapsedMs: out.elapsedMs,
           notes: out.notes,

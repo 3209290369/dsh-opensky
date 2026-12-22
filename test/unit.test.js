@@ -3584,3 +3584,20 @@ test('waitFor change ignores a region with non-numeric coordinates', async () =>
   assert.equal(regions[0], undefined, 'invalid region coordinates must fall back to full-screen diff')
   assert.match(out.result, /waitFor satisfied.*screen changed/)
 })
+
+test('local Windows aliases match live targets without accepting paths or multi-step requests', () => {
+  for (const [target, commands] of [
+    ['notepad', ['打开记事本。', '開啟記事本', 'open Notepad.exe', '打开 notepad.exe']],
+    ['calculator', ['打开计算器', '打開計算機', 'open calc', 'open calc.exe']],
+    ['resume notepad', ['返回记事本', '切回原来的记事本', 'resume notepad', 'open resume notepad']],
+  ]) {
+    for (const input of commands) {
+      const step = parseLocal(input,'auto','win32')
+      assert.deepEqual(step,{action:'open',text:target})
+      assert.equal(evaluatePolicy({denyApps:[target === 'calculator' ? 'calc.exe' : 'notepad.exe']},{exe:'editor.exe'},step).allowed,false)
+    }
+  }
+  for (const input of ['打开记事本并保存', 'open calc.exe & foo', 'open unknown.exe', '请不要打开记事本', '返回记事本然后删除']) {
+    assert.equal(parseLocal(input,'auto','win32'),undefined)
+  }
+})

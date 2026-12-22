@@ -50,7 +50,7 @@ function fakeDriver({ takeOverAfter } = {}) {
   const d = {
     snaps: 0,
     activityCalls: 0,
-    async snap() { d.snaps++; return { jpeg: Buffer.from('jpgdata') } },
+    async snap() { d.snaps++; return { jpeg: Buffer.from(d.snaps === 1 ? 'jpgdata' : `jpgdata-${d.snaps}`) } },
     async activity() {
       d.activityCalls++
       if (takeOverAfter !== undefined && d.activityCalls > takeOverAfter) return { idle: 5 }
@@ -1181,11 +1181,11 @@ function memoryHarness({ toolRounds = 6, working = 3, summaryEvery = 5, maxChars
     },
     attachSnapshot() {},
   }
-  const snapJpeg = Buffer.from('memory-jpeg')
+  let frameNumber = 0
   const driver = {
     async snap() {
       return {
-        jpeg: snapJpeg,
+        jpeg: Buffer.from(`memory-jpeg-${++frameNumber}`),
         items: [{ id: 4, name: '发送', role: 'button', x: 100, y: 200, w: 120, h: 40, invoke: false, iid: null }],
         foreground: fg,
         screen: { left: 0, top: 0, width: 1600, height: 900 },
@@ -1877,4 +1877,55 @@ test('internal live pause (external stop) cancels an in-flight desktop RPC', asy
   assert.equal(out.reason, 'stopped by user')
   assert.equal(String(cancelReason), 'stopped by user', 'live.signal abort must forward the pause reason to cancelPending')
   assert.equal(call, 1, 'no next model round may start after the internal pause')
+})
+
+test('post-action settling trusts a completed final stability check only on the same single screen', async () => {
+  for (const [count, interrupted, configured, expected] of [
+    [1, false, null, true], [2, false, null, false], [1, true, null, false], [1, false, 500, false],
+  ]) {
+    const engine = { exclusive: fn => fn(), async runSteps() {
+      return { result: 'Clicked', notes: [], marks: [], mutated: true, interrupted, stableAtEnd: true }
+    } }
+    const runner = new LiveRunner({ llm: {}, route: ROUTE, attachments: fakeAttachments(), engine, driver: fakeDriver(), liveSettleMs: configured })
+    runner.knownMonitorCount = count
+    let skipped
+    runner.waitScreenSettled = async ({skip}) => { skipped = skip }
+    const out = await runner.startCall({ args: '{}' }, [
+      { action: 'click', x: 20, y: 20, effect: 'none' },
+      { action: 'waitFor', expect: { stable: true }, effect: 'none' },
+    ], new AbortController().signal).promise
+    assert.ok(out.ref)
+    assert.equal(skipped, expected)
+  }
+})
+
+test('a previous zoom is never counted as a full screen and obsolete state coordinates are retired', async () => {
+  const requests = []
+  const steps = [
+    { action: 'zoom', x: 100, y: 200, w: 300, h: 200 },
+    { action: 'get_state' },
+    { action: 'wait', seconds: 0.2 },
+  ]
+  const runner = new LiveRunner({
+    route: ROUTE, driver: fakeDriver(), attachments: fakeAttachments(),
+    engine: { exclusive: fn => fn(), async runSteps([step]) {
+      const res = { notes: [], marks: [], result: step.action === 'get_state' ? 'OLD-CONTROL-XYZ (5,8)' : step.action }
+      if (step.action === 'zoom') res.zoom = { jpeg: Buffer.from('crop'), width: 300, height: 200 }
+      return res
+    } },
+    llm: { async *stream({messages}) {
+      const step = steps[requests.length]
+      requests.push(messages)
+      if (step) yield { type: 'tool-call-delta', index: 0, id: `t${requests.length}`, name: 'desktop', argumentsDelta: JSON.stringify({ steps: [{...step, effect: 'none'}] }) }
+      else yield { type: 'text-delta', index: 0, text: 'Done' }
+      yield { type: 'finish', reason: { kind: step ? 'tool-calls' : 'stop' } }
+    } },
+  })
+  assert.equal((await runner.run('inspect')).reason, 'done')
+  const refs = i => requests[i].flatMap(m => m.content.filter(b => b.type === 'image').map(b => b.attachment.attachmentId))
+  assert.deepEqual(refs(1), ['att-1', 'att-2'])
+  assert.deepEqual(refs(2), ['att-1'])
+  assert.match(JSON.stringify(requests[2]), /OLD-CONTROL-XYZ/)
+  assert.deepEqual(refs(3), ['att-1', 'att-3'])
+  assert.doesNotMatch(JSON.stringify(requests[3]), /OLD-CONTROL-XYZ|Zoomed image attached/)
 })

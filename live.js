@@ -10,8 +10,9 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { RoundHistory } from './runtime/memory.js'
-import { appendDiag } from './runtime/diagnostics.js'
+import { appendDiag, buildId } from './runtime/diagnostics.js'
 import { statSync, writeFileSync } from 'node:fs'
+import { acquireFrame, captureFailure, captureAdvice } from './runtime/capture.js'
 import { bindCapture } from './runtime/observation.js'
 import { LiveSession } from './runtime/session.js'
 import { readReply, parseArgs, planRound, dispatchRound } from './live-round.js'
@@ -45,10 +46,10 @@ export const desktopParameters = {
             type: 'string',
             enum: ['open', 'move', 'click', 'double_click', 'right_click', 'drag', 'scroll', 'press', 'type', 'setValue', 'label', 'box', 'line', 'copy_region', 'zoom', 'zoomTo', 'get_state', 'record', 'wait', 'waitFor', 'ocr'],
           },
-          x: { type: 'number', description: 'Horizontal position 0–1000 (drag start x; waitFor change region top-left x; zoom region left edge, or center x when w/h are omitted)' },
-          y: { type: 'number', description: 'Vertical position 0–1000 (drag start y; waitFor change region top-left y; zoom region top edge, or center y when w/h are omitted)' },
-          w: { type: 'number', description: 'Width 0–1000 (drag end x; waitFor change region width; zoom region width — omit with h to center a default 420x320 zoom box on x,y)' },
-          h: { type: 'number', description: 'Height 0–1000 (drag end y; waitFor change region height; zoom region height — omit with w to center a default 420x320 zoom box on x,y)' },
+          x: { type: 'number', description: '0–1000: left/start or zoom center.' },
+          y: { type: 'number', description: '0–1000: top/start or zoom center.' },
+          w: { type: 'number', description: 'Width or drag end X, 0–1000.' },
+          h: { type: 'number', description: 'Height or drag end Y, 0–1000.' },
           id: { type: 'integer', minimum: 1, maximum: 60, description: 'Current badge for clicks, setValue or zoomTo.' },
           token: { type: 'string', description: 'Current click target, e.g. e3_2.' },
           browser_ref: { type: 'string', description: 'Current DOM ref for clicks or type (replaces field).' },
@@ -86,7 +87,7 @@ export const desktopParameters = {
 
 export const desktopDeclaration = {
   name: 'desktop',
-  description: `Run 1–${maxSteps} ordered Windows actions. Use current screenshot coordinates; drag (x,y start → w,h end). open takes an http(s) URL or one of: ${appNames.join(', ')}. Set effect on the step that actually causes it.`,
+  description: `Run 1–${maxSteps} ordered Windows actions. Use current screenshot coordinates; drag (x,y start → w,h end); zoom without w,h centers at x,y; waitFor change uses x,y,w,h. open takes an http(s) URL or one of: ${appNames.join(', ')}. Set effect on the step that actually causes it.`,
   parameters: desktopParameters,
 }
 
@@ -188,6 +189,8 @@ export class LiveRunner {
     const cropEnv = process.env.DSH_OPENSKY_CROP
     this.snapCrop = snapCrop || (cropEnv === '0' || cropEnv === 'full' ? 'full' : cropEnv === 'window' ? 'window' : 'auto')
     this.latestZoom = null
+    this.frameDetails = new WeakMap()
+    this.zoomBlocks = new WeakSet()
     this.lastSnap = null
     // Multi-monitor preference: "auto" follows the foreground window's monitor,
     // "primary", "all" (whole virtual desktop) or a 1-based monitor index.
@@ -212,6 +215,9 @@ export class LiveRunner {
   // requested zoom, even when several read-only rounds evicted the source.
   pruneOldImages(messages) {
     const full = this.lastSnap?.ref
+    // With the default two-frame budget, compare the last two observations,
+    // not the last two distinct images (which can be many actions apart).
+    const limit = this.keepImages === 2 && this.lastSnap?.repeatImage ? 1 : this.keepImages
     const kept = new Set()
     const zoom = this.latestZoom
     if (full) kept.add(full)
@@ -224,7 +230,7 @@ export class LiveRunner {
         const block = content[j]
         if (block?.type !== 'image') continue
         const ref = block.attachment
-        if (!full || seen.has(ref) || (this.fastStream && !this.imageData.has(ref)) || (!kept.has(ref) && kept.size >= this.keepImages)) {
+        if (!full || seen.has(ref) || (this.fastStream && !this.imageData.has(ref)) || (!kept.has(ref) && kept.size >= limit)) {
           content.splice(j, 1)
           continue
         }
@@ -363,7 +369,7 @@ export class LiveRunner {
       ? `captured region ${Math.round(cw)}x${Math.round(ch)} at (${Math.round(Number(capture.x) || 0)},${Math.round(Number(capture.y) || 0)})${cropNote}`
       : ''
     const sizes = [monSize, capSize].filter(Boolean).join('; ')
-    return `Screenshot: ${label}${sizes ? ` — ${sizes}` : ''}. The 0–1000 grid applies ONLY to this captured region (absolute desktop pixels internally). On a multi-monitor PC pass "monitor":"all" or "monitor":"1"|"2" at the top level of a desktop call to look at another monitor, or "monitor":"auto" (default) to follow the foreground window.`
+    return `Screenshot: ${label}${sizes ? ` — ${sizes}` : ''}. The 0–1000 grid applies ONLY to this captured region.`
   }
 
   // A failed post-action snapshot means the screen is no longer bound to the
@@ -401,6 +407,28 @@ export class LiveRunner {
     }
   }
 
+  async saveFrame(jpeg, signal) {
+    // A transient storage failure needs the same bytes, not another UIA scan.
+    let refs
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        refs = await this.attachments.saveImages([{ data: jpeg, mediaType: 'image/jpeg' }])
+      } catch (error) {
+        if (attempt || !/timeout|temporar|busy|EAGAIN/i.test(error.message)) throw Object.assign(new Error(captureAdvice.storage, { cause: error }), { code: 'SNAP_STORAGE' })
+      }
+      signal?.throwIfAborted()
+      if (refs?.[0]) break
+      if (!attempt) {
+        this.diag({ type: 'attachment-retry' })
+        await delay(80, undefined, { signal })
+      }
+    }
+    if (!refs?.[0]) throw Object.assign(new Error(captureAdvice.storage), { code: 'SNAP_STORAGE' })
+    const ref = refs[0]
+    try { if (this.fastStream) this.imageData.set(ref, Buffer.from(jpeg).toString('base64')) } catch {}
+    return ref
+  }
+
   async captureFrame({ monitor = null, keepOcr = false, signal } = {}) {
     const guard = this.engine?.guard
     // A fresh screenshot invalidates OCR text captured from an earlier frame:
@@ -414,13 +442,12 @@ export class LiveRunner {
     const monPref = monitor != null && String(monitor).trim() ? String(monitor).trim() : (this.monitor || 'auto')
     const opts = { maxEdge: this.snapMaxEdge, quality: this.snapQuality, monitor: monPref }
     const prev = this.lastSnap
-    let img = null
-    let snapErr = null
+    let request = opts
     if (this.som && typeof this.driver?.snap === 'function') {
-      const req = { ...opts, numbers: true, crop: this.snapCrop, monitor: monPref }
-      if (prev?.fullItems?.length || prev?.items?.length) req.prevItems = (prev?.fullItems?.length ? prev.fullItems : prev.items)
+      request = { ...opts, numbers: true, crop: this.snapCrop }
+      if (prev?.fullItems?.length || prev?.items?.length) request.prevItems = (prev?.fullItems?.length ? prev.fullItems : prev.items)
       if (prev?.ref && prev?.capture && prev?.visualHash && prev?.pixelHash && prev?.itemsSig) {
-        req.reuse = {
+        request.reuse = {
           hwnd: String(prev.fg?.hwnd ?? ''),
           title: String(prev.fg?.title ?? ''),
           capture: prev.capture,
@@ -432,31 +459,19 @@ export class LiveRunner {
           ...(prev.monitor?.index != null ? { monitorIndex: prev.monitor.index } : {}),
         }
       }
-      try { img = await this.driver.snap(req) } catch (e) { snapErr = e }
-      signal?.throwIfAborted()
-      const usable = img && (img.jpeg || (img.unchanged === true && prev?.ref))
-      if (!usable) {
-        try { img = await this.driver.snap(opts) } catch (e) { img = null; snapErr = e }
-      }
-    } else {
-      img = await this.driver.snap(opts)
     }
-    signal?.throwIfAborted()
-    if (!img) {
-      if (/Invalid monitor/i.test(String(snapErr?.message || ''))) throw snapErr
-      throw Error('Snapshots are not available in this session.')
-    }
+    const img = await acquireFrame(this.driver, request, opts, prev, signal, event => this.diag(event))
     const reused = img.unchanged === true && !!prev?.ref
     if (!reused && !img.jpeg?.length) throw Error('Snapshot contains no image data.')
+    // Exact JPEG equality saves attachment I/O only. It must never authorize
+    // carrying forward window, geometry, monitor or UIA state.
+    const sameBytes = !reused && !!prev?.ref && Buffer.isBuffer(prev.jpeg) &&
+      img.jpeg instanceof Uint8Array && prev.jpeg.equals(img.jpeg)
     let ref = null
-    if (reused) {
+    if (reused || sameBytes) {
       ref = prev.ref
     } else {
-      const refs = await this.attachments.saveImages([{ data: img.jpeg, mediaType: 'image/jpeg' }])
-      signal?.throwIfAborted()
-      if (!refs?.[0]) throw Error('Snapshots are not available in this session.')
-      ref = refs[0]
-      try { if (this.fastStream) this.imageData.set(ref, Buffer.from(img.jpeg).toString('base64')) } catch {}
+      ref = await this.saveFrame(img.jpeg, signal)
     }
     const num = (v) => (v == null || typeof v === 'boolean' || (typeof v === 'string' && v.trim() === '') ? NaN : Number(v))
     const capX = num(img.capture?.x), capY = num(img.capture?.y), capW = num(img.capture?.w), capH = num(img.capture?.h)
@@ -528,7 +543,8 @@ export class LiveRunner {
     const monInfo = img.monitor || (reused ? prev?.monitor : null) || null
     const monCount = Array.isArray(img.monitors) ? img.monitors.length : (reused ? (prev?.monitorCount ?? null) : null)
     this.lastSnap = {
-      ref, meta, fg, capture,
+      key: Symbol(), ref, meta, fg, capture, repeatImage: reused || sameBytes,
+      jpeg: reused || sameBytes ? prev.jpeg : img.jpeg instanceof Uint8Array ? Buffer.from(img.jpeg) : null,
       monitor: monInfo ? { ...monInfo, ...(monCount ? { count: monCount } : {}) } : null,
       monitorCount: monCount,
       visualHash: img.visualHash || (reused ? prev?.visualHash || null : null),
@@ -537,7 +553,8 @@ export class LiveRunner {
       items: lastItems,
       fullItems,
     }
-    this.diag({ type: 'snapshot', reused, capture: capture?.mode || 'full', monitor: monInfo?.index ?? null, edge: this.snapMaxEdge, bytes: meta.bytes || null, items: lastItems.length })
+    if (this.runStats) this.runStats[reused || sameBytes ? 'reused' : 'frames']++
+    this.diag({ type: 'snapshot', reused: reused || sameBytes, sameBytes, capture: capture?.mode || 'full', monitor: monInfo?.index ?? null, edge: this.snapMaxEdge, bytes: meta.bytes || null, items: lastItems.length })
     return { ref, controls, obsId, fg, monitor: this.lastSnap.monitor, capture }
   }
 
@@ -887,13 +904,14 @@ export class LiveRunner {
           let zoomMeta = null
           if (res?.zoom?.jpeg) {
             try {
-              const zrefs = await this.attachments.saveImages([{ data: res.zoom.jpeg, mediaType: 'image/jpeg' }])
-              if (zrefs?.[0]) {
-                zoomRef = zrefs[0]
-                try { if (this.fastStream) this.imageData.set(zoomRef, Buffer.from(res.zoom.jpeg).toString('base64')) } catch {}
-                zoomMeta = { width: res.zoom.width, height: res.zoom.height, bytes: res.zoom.bytes }
-              }
-            } catch {}
+              zoomRef = await this.saveFrame(res.zoom.jpeg, signal)
+              zoomMeta = { width: res.zoom.width, height: res.zoom.height, bytes: res.zoom.bytes }
+            } catch {
+              signal?.throwIfAborted()
+              this.diag({ type: 'zoom-storage-failed' })
+              res.notes ??= []
+              res.notes.push('Zoom unavailable: attachment storage failed. Use the full screenshot only; do not guess small targets.')
+            }
           }
           const last = [...steps].reverse().find((s) => !['label', 'box', 'line'].includes(s.action))
           // A call made ONLY of read-only actions (zoom/zoomTo/get_state) does
@@ -906,13 +924,18 @@ export class LiveRunner {
             const keptObsId = boundObsId || this.currentObsId || this.engine?.guard?.observation?.id || null
             const afterObs = this.observationSnapshot()
             if (signal?.aborted) throw signal.reason || Error('Cancelled')
-            return { res, ref: null, snapError: null, controls: '', appCard: '', obsId: null, keptObsId, readOnly: true, browser: '', zoomRef, zoomMeta, fg: null, beforeObs, afterObs, monitor: this.lastSnap?.monitor || null, capture: this.lastSnap?.capture || null }
+            return { frameKey: this.lastSnap?.key, res, ref: null, snapError: null, controls: '', appCard: '', obsId: null, keptObsId, readOnly: true, browser: '', zoomRef, zoomMeta, fg: null, beforeObs, afterObs, monitor: this.lastSnap?.monitor || null, capture: this.lastSnap?.capture || null }
           }
           // A trailing wait of 150ms+ already let the UI settle. Other trailing
           // read-only actions (ocr / waitFor / zoom / get_state) do not wait for
           // an earlier mutating action's animation, so only a no-op batch may skip
           // the settle poll here.
-          const alreadyWaited = last?.action === 'wait' && (Number(last.seconds) || 0) >= 0.15
+          // Only an executed final stability check may stand in for automatic
+          // settling. A skipped wait in a stale batch proves nothing.
+          const autoSettle = this.liveSettleMs == null && process.env.DSH_OPENSKY_LIVE_SETTLE === undefined
+          const verifiedStable = res?.stableAtEnd && autoSettle && !monitorChanged && knownCount === 1
+          const alreadyWaited = !res?.interrupted && !res?.stale && (verifiedStable ||
+            (last?.action === 'wait' && (Number(last.seconds) || 0) >= 0.15))
           // Stale rejection / failed batch / pure read-only actions changed
           // nothing on screen: skip the settle poll (saves 90–480 ms per call).
           const noMutation = !res?.mutated
@@ -940,16 +963,7 @@ export class LiveRunner {
               steps.slice(lastOcrIndex + 1).every((s) => ['label', 'box', 'line', 'get_state', 'zoom', 'zoomTo'].includes(s.action))
             const ocrRefreshed = !!(guard?.ocr && guard.ocr !== ocrBefore)
             const ranOcr = ocrSafeAfter && !settled && ocrRefreshed
-            let snap
-            try {
-              snap = await this.annotatedSnap({ keepOcr: ranOcr, signal })
-            } catch (error) {
-              signal.throwIfAborted()
-              if (!/Snapshots are not available|Snapshot contains no image data/.test(error.message)) throw error
-              // Retry capture only, never repeat the desktop actions.
-              this.diag({ type: 'snapshot-retry' })
-              snap = await this.annotatedSnap({ signal })
-            }
+            const snap = await this.annotatedSnap({ keepOcr: ranOcr, signal })
             signal.throwIfAborted()
             ref = snap.ref
             controls = snap.controls
@@ -976,7 +990,7 @@ export class LiveRunner {
           } catch {}
           const afterObs = this.observationSnapshot()
           if (signal?.aborted) throw signal.reason || Error('Cancelled')
-          return { res, ref, snapError, controls, appCard, obsId, browser, zoomRef, zoomMeta, fg: fgApp, beforeObs, afterObs, monitor: monInfo, capture: this.lastSnap?.capture || null }
+          return { frameKey: this.lastSnap?.key, res, ref, snapError, controls, appCard, obsId, browser, zoomRef, zoomMeta, fg: fgApp, beforeObs, afterObs, monitor: monInfo, capture: this.lastSnap?.capture || null }
         })
         if (out.obsId) this.currentObsId = out.obsId
         else if (out.snapError || !out.readOnly) this.currentObsId = null
@@ -1011,6 +1025,7 @@ export class LiveRunner {
       live.check()
       this.currentObsId = snap.obsId || null
       Object.assign(result, snap, {
+        frameKey: this.lastSnap?.key,
         appCard: this.shortcutCardFor(snap.fg || this.engine?.guard?.observation?.app || null),
         browser: await this.browserHint(snap.obsId, snap.fg).catch(() => ''),
       })
@@ -1025,14 +1040,26 @@ export class LiveRunner {
 
   requestReply(messages, round, signal) {
     const { provider, model, reasoningEffort } = this.route
+    // Only the current frame can supply actionable control IDs. Keep the
+    // actual action result and zoom context from earlier tool responses.
     const copy = messages.map(m => Array.isArray(m.content)
-      ? { ...m, content: m.content.map(block => ({ ...block })) } : { ...m })
+      ? { ...m, content: m.content.filter(block => !this.zoomBlocks.has(block) || block.attachment === this.latestZoom).map(block => {
+          const detail = this.frameDetails.get(block)
+          if (detail && detail.frame !== this.lastSnap?.key) return { ...block, text: detail.summary }
+          if (detail?.zoom && detail.zoom !== this.latestZoom) return { ...block, text: detail.withoutZoom }
+          return { ...block }
+        }) } : { ...m })
     this.pruneOldImages(copy)
+    if (this.runStats) {
+      for (const m of copy) if (Array.isArray(m.content)) {
+        for (const b of m.content) if (b.type === 'image') this.runStats.requestImages++
+      }
+    }
     // Do not keep showing the model obsolete controls/DOM references as part
     // of the goal. Preserve the goal verbatim, including its constraints.
     const user = copy.find(m => m.role === 'user')
     if (this.initialText && user?.content?.[0]?.text?.startsWith(this.initialText) &&
-        !user.content.some(b => b.type === 'image')) {
+        (this.initialFrame !== this.lastSnap?.key || !user.content.some(b => b.type === 'image'))) {
       user.content[0].text = this.goalText + user.content[0].text.slice(this.initialText.length)
     }
     const options = {
@@ -1088,14 +1115,16 @@ export class LiveRunner {
     let say = ''
     let reason = 'done'
     let error = ''
-    let rounds = 0, captureFailures = 0
+    const stats = { frames: 0, reused: 0, requestImages: 0, tokens: 0, usageRounds: 0 }
+    this.runStats = stats
+    let rounds = 0, captureFailures = 0, awaitingFirstFrame = true
     let consecutiveInvalid = 0
     let lastImage = null
 
     if (this.logFile) {
       try { if (statSync(this.logFile).size > 1_500_000) writeFileSync(this.logFile, '') } catch {}
     }
-    this.diag({ type: 'run-start', build: '2.1.0-local-focus2', goalLength: text.length, maxSeconds, maxRounds, transport: this.transport, routeSource: this.routeSource, route: { provider, model, reasoningEffort } })
+    this.diag({ type: 'run-start', build: buildId, goalLength: text.length, maxSeconds, maxRounds, transport: this.transport, routeSource: this.routeSource, route: { provider, model, reasoningEffort } })
 
     const messages = [
       { id: randomUUID(), role: 'system', content: [{ type: 'text', text: liveInstructions }] },
@@ -1108,6 +1137,8 @@ export class LiveRunner {
       if (live.signal.aborted) throw Error(live.reason || 'cancelled')
       const first = await this.annotatedSnap({ signal: live.signal })
       live.check()
+      awaitingFirstFrame = false
+      this.initialFrame = this.lastSnap?.key
       const firstRef = first.ref
       lastImage = firstRef
       if (first.obsId) this.currentObsId = first.obsId
@@ -1162,6 +1193,7 @@ export class LiveRunner {
         const reply = await live.readModel(modelSignal => this.requestReply(messages, round, modelSignal))
         if (reply.kind === 'aborted') { reason = 'cancelled'; break }
         const { text: roundText, reasoning: reasoningText, firstMs: ttfcMs, calls } = reply
+        if (reply.tokens) { stats.tokens += reply.tokens; stats.usageRounds++ }
         if (reasoningText || roundText) {
           this.onProgress?.({ type: 'thinking', round, reasoning: reasoningText.slice(-600), text: roundText.slice(-400) })
         }
@@ -1169,7 +1201,7 @@ export class LiveRunner {
           type: 'round-model',
           round,
           ms: Math.round(performance.now() - roundStart),
-          ttfcMs,
+          ttfcMs, tokens: reply.tokens,
           transport: this.transport,
           finish: reply.kind,
           reasoningLen: reasoningText.length,
@@ -1212,6 +1244,7 @@ export class LiveRunner {
         consecutiveInvalid = plan.error ? consecutiveInvalid + 1 : 0
         if (consecutiveInvalid > 3) throw Error(`Invalid tool call: ${plan.error}`)
 
+        const actionStart = performance.now()
         const { results, stop, failure } = await dispatchRound(plan, live, block => {
           this.onProgress?.({ type: 'call-start', round, id: block.id, steps: block.steps.map(s => s.action) })
           return this.startCall(block, block.steps, live.signal).promise
@@ -1265,8 +1298,10 @@ export class LiveRunner {
               ? `Zoomed image attached (enlarged to ${out.zoomMeta?.width || '?'}x${out.zoomMeta?.height || '?'} px; coordinates stay on the current screenshot's 0–1000 grid). No new full screenshot was taken because this call was read-only.`
               : `Zoomed image attached (enlarged to ${out.zoomMeta?.width || '?'}x${out.zoomMeta?.height || '?'} px; coordinates stay on the current screenshot's 0–1000 grid).`)
           }
+          const summary = out.readOnly && b.steps.every(s => s.action === 'get_state')
+            ? 'Inspected a previous window state. Use only current controls.' : parts[0]
           if (out.readOnly) {
-            parts.push(`${out.keptObsId ? `Observation ID unchanged: ${out.keptObsId}.` : 'Observation ID unchanged.'} The current screenshot remains valid; zoom/zoomTo/get_state are read-only and did not change the screen.`)
+            parts.push(`${out.keptObsId ? `Observation ID unchanged: ${out.keptObsId}.` : 'Observation ID unchanged.'} Read-only; keep the current screenshot.`)
           } else {
             if (out.snapError) {
               parts.push(`A fresh screenshot could not be taken: ${out.snapError?.message || out.snapError}`)
@@ -1291,7 +1326,15 @@ export class LiveRunner {
 
           }
           const content = [{ type: 'text', text: parts.join('\n') }]
-          if (out.zoomRef) content.push({ type: 'image', attachment: out.zoomRef })
+          if (out.ref || out.readOnly) this.frameDetails.set(content[0], {
+            frame: out.frameKey, summary, zoom: out.zoomRef,
+            withoutZoom: out.zoomRef ? [parts[0], ...parts.slice(2)].join('\n') : null,
+          })
+          if (out.zoomRef) {
+            const crop = { type: 'image', attachment: out.zoomRef }
+            this.zoomBlocks.add(crop)
+            content.push(crop)
+          }
           if (out.ref) content.push({ type: 'image', attachment: out.ref })
           pushMsg({
             id: randomUUID(),
@@ -1308,7 +1351,7 @@ export class LiveRunner {
         this.diag({
           type: 'round-actions',
           round,
-          ms: Math.round(performance.now() - roundStart),
+          ms: Math.round(performance.now() - actionStart),
           actions: actions.map(a => a.steps),
           results: results.map(({ error, skipped, out }) => ({
             status: error ? 'invalid' : skipped ? 'skipped' : out.snapError ? 'capture-failed'
@@ -1325,8 +1368,18 @@ export class LiveRunner {
           lastImage = null
           break
         }
-        if (results.some(r => r.out?.snapError)) captureFailures++
-        else if (results.some(r => r.out?.ref)) captureFailures = 0
+        const failedFrame = results.find(r => r.out?.snapError)?.out?.snapError
+        if (failedFrame) {
+          const category = captureFailure(failedFrame)
+          this.diag({ type: 'frame-failed', category, round })
+          if (captureAdvice[category]) {
+            reason = 'paused'
+            error = captureAdvice[category]
+            lastImage = null
+            break
+          }
+          captureFailures++
+        } else if (results.some(r => r.out?.ref)) captureFailures = 0
         if (captureFailures >= 2) {
           reason = 'paused'
           error = 'Paused · Cannot refresh the screen twice. Check the desktop and attachment service before retrying.'
@@ -1344,7 +1397,12 @@ export class LiveRunner {
       }
     } catch (err) {
       if (live.signal.aborted) reason = live.reason || 'cancelled'
-      else { reason = 'error'; error = err?.message || String(err) }
+      else if (awaitingFirstFrame && captureAdvice[captureFailure(err)]) {
+        const category = captureFailure(err)
+        this.diag({ type: 'frame-failed', category, round: 0 })
+        reason = 'paused'
+        error = captureAdvice[category]
+      } else { reason = 'error'; error = err?.message || String(err) }
     } finally {
       live.close()
       try { this.shortcutCache?.runEnded?.() } catch {}
@@ -1354,6 +1412,7 @@ export class LiveRunner {
       this.currentObsId = null
       this.baseline = null
       this.turnObsId = null
+      this.initialFrame = null
       this.initialText = this.goalText = null
       this.imageData = new Map()
       this.latestZoom = null
@@ -1405,9 +1464,11 @@ export class LiveRunner {
       }
     }
 
-    this.diag({ type: 'run-end', reason, error, rounds, elapsedMs: Math.round(performance.now() - started) })
+    this.runStats = null
+    this.diag({ type: 'run-end', ...stats, reason, error, rounds, elapsedMs: Math.round(performance.now() - started) })
+    this.runStats = null
     return {
-      say, reason, error, notes, rounds, log, lastImage,
+      say, reason, error, notes, rounds, log, lastImage, stats,
       elapsedMs: Math.round(performance.now() - started),
       ...(workflowDraft ? { workflowDraft } : {}),
     }

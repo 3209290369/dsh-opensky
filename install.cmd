@@ -9,7 +9,7 @@ if errorlevel 1 (
   exit /b 1
 )
 if not exist "%~dp0setup.js" (
-  echo 请先将整个 ZIP 解压到普通文件夹，再双击运行。
+  echo 请完整解压 .tar.gz 压缩包，确认同一目录有 setup.js 后再双击运行。
   pause
   exit /b 1
 )

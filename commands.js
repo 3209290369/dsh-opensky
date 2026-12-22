@@ -34,6 +34,7 @@ const appNames = [...new Set([...Object.keys(programs), ...folders, ...windowsAp
 // Names models often use for the same programs.
 const aliases = {
   'notepad.exe': 'notepad', 'calc.exe': 'calculator', calc: 'calculator', '返回记事本': 'resume notepad',
+  '記事本': 'notepad', '計算機': 'calculator', '計算器': 'calculator', '返回記事本': 'resume notepad',
   safari: 'browser', 'web browser': 'browser', 'default browser': 'browser',
   'google chrome': 'chrome', 'microsoft edge': 'edge', 'microsoft word': 'word',
   'microsoft excel': 'excel', 'microsoft teams': 'teams', 'visual studio code': 'vscode',
@@ -127,12 +128,17 @@ export function local(input, language, platform = process.platform) {
   if (chineseCommands(language)) {
     if (/^(?:打开|打開|开启|開啟) *(?:Google +)?Chrome[。！.!]?$/i.test(input.trim()))
       return { action: 'open', text: 'chrome' }
+    const app = /^(?:打开|打開|开启|開啟) *(记事本|記事本|计算器|計算器|計算機|notepad(?:\.exe)?|calc(?:\.exe)?|calculator)[。！.!]?$/i.exec(input.trim())
+    if (app) return { action: 'open', text: appName(app[1]) }
+    if (/^(?:返回|切回|回到) *(?:原来的|原來的)?(?:记事本|記事本)[。！.!]?$/.test(input.trim()))
+      return { action: 'open', text: 'resume notepad' }
     const arrow = /^按下?(?:向)?([左右上下])[键鍵][。！.!]?$/.exec(input.trim())
     if (arrow) return { action: 'press', text: arrows[arrow[1]] }
   }
   const text = spoken(input)
+  if (text === 'resume notepad') return { action: 'open', text }
   // "Open up Safari", "open the calculator app" and "open my pictures folder".
-  const open = /^open (?:up )?(?:(?:my|the) )?([a-z ]+?)(?: (app|folder))?$/.exec(text)
+  const open = /^open (?:up )?(?:(?:my|the) )?([a-z ]+?(?:\.exe)?)(?: (app|folder))?$/.exec(text)
   if (open) {
     const name = appName(open[1])
     const kind = open[2]
