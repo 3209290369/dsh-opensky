@@ -1,24 +1,44 @@
 // Wiring test for opensky_live: loads the real plugin through a DSH-like ctx that
-// provides `llm` (fake streaming) and `attachments`, and runs one text-only live round
-// against the real Windows helper snapshot (no clicks/keys injected).
+// provides `llm` (fake streaming) and `attachments`, and runs read-only live rounds
+// against the real Windows helper (no clicks/keys injected).
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { apply } from '../index.js'
 
-process.env.DSH_OPENSKY_DATA = join(tmpdir(), 'dsh-opensky-live-wiring')
+const scratch = mkdtempSync(join(tmpdir(), 'dsh-opensky-live-wiring-'))
+process.env.DSH_OPENSKY_DATA = scratch
+process.env.DSH_OPENSKY_TRANSPORT = 'dsh'
+process.env.DSH_OPENSKY_HUD = '0'
+process.env.DSH_OPENSKY_CDP = '0'
+process.env.DSH_OPENSKY_DYNAMIC_SHORTCUTS = '0'
+process.env.DSH_OPENSKY_MODE = 'local'
+process.on('exit', () => {
+  try { disposer?.() } catch {}
+  try { rmSync(scratch, { recursive: true, force: true }) } catch {}
+})
 
 const registered = new Map()
 const streamCalls = []
 const saved = []
+const modelLookups = []
+let requestState = false
 const llm = {
   async resolveModelInfo(provider, model) {
+    modelLookups.push(model)
     if (model === 'text-only') return { inputModalities: ['text'], reasoning: { efforts: [{ id: 'low', name: 'Low' }] } }
     return { inputModalities: ['text', 'image'], reasoning: { efforts: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] } }
   },
   stream(options) {
     streamCalls.push(options)
     return (async function* () {
+      if (requestState) {
+        requestState = false
+        yield { type: 'tool-call-delta', index: 0, id: 'state-probe', name: 'desktop',
+          argumentsDelta: JSON.stringify({ steps: [{ action: 'get_state', effect: 'none' }] }) }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text: '屏幕一切正常。' }
       yield { type: 'block-end', index: 0, block: { type: 'text', text: '屏幕一切正常。' } }
@@ -83,7 +103,17 @@ const out2 = await live.execute({ goal: '看看屏幕上有什么', maxSeconds: 
 if (out2.reason !== 'done' || out2.say !== '屏幕一切正常。') throw Error('fallback live run failed for a text-only session route')
 const req2 = streamCalls.at(-1)
 if (req2.provider !== 'vision' || req2.model !== 'vision-v1') throw Error('live fallback route was not used for a text-only session model')
+if (modelLookups.join(',') !== 'test-vision,text-only,vision-v1') throw Error('redundant model lookup')
 console.log('text-only session → fallback vision route:', `${req2.provider}/${req2.model}`)
+
+requestState = true
+const probe = await live.execute({ goal: '只读检查前台状态，不操作键鼠', maxSeconds: 15 }, { ...exec, callId: 'live-3' })
+const receipt = streamCalls.at(-1).messages.find(m => m.role === 'tool' && m.toolCallId === 'state-probe')
+if (probe.reason !== 'done' || probe.rounds !== 2 || !receipt || receipt.isError ||
+    !receipt.content.some(b => b.type === 'text' && b.text.includes('Observation ID unchanged'))) {
+  throw Error(`read-only state probe failed: ${probe.reason}, rounds=${probe.rounds}`)
+}
+console.log('two-round desktop get_state → tool receipt OK')
 
 // opensky_command must also run against the real helper after live mode (and
 // constructs/closes its own BrowserCDP lane without breaking local commands).
@@ -95,7 +125,5 @@ const cmdOut = await command.execute({ command: 'list workflows' }, {
 if (cmdOut.matched !== true) throw Error('opensky_command list workflows did not match')
 console.log('opensky_command list workflows:', String(cmdOut.result).slice(0, 80))
 
-try { disposer?.() } catch {}
-try { rmSync(process.env.DSH_OPENSKY_DATA, { recursive: true, force: true }) } catch {}
 console.log('LIVE WIRING OK')
 process.exit(0)

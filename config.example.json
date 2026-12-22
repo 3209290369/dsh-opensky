@@ -1,34 +1,16 @@
 {
   "mode": "borrow",
-  "review": "never",
-  "autoApprove": true,
-  "security": {
-    "allowedApps": [],
-    "denyApps": [],
-    "appPolicies": {}
-  },
-  "browser": {
-    "enabled": true,
-    "cdpUrl": "http://127.0.0.1:9222",
-    "maxElements": 24
-  },
-  "hud": {
-    "enabled": true,
-    "escStops": true,
-    "messageWaitMs": 6000
-  },
+  "review": "matters",
+  "security": { "allowedApps": [], "denyApps": [], "appPolicies": {} },
+  "browser": { "enabled": true, "cdpUrl": "http://127.0.0.1:9222", "maxElements": 24 },
+  "hud": { "enabled": true, "escStops": true, "messageWaitMs": 6000 },
   "live": {
     "mode": "auto",
-    "slowRoutes": [],
-    "uiaHints": true,
-    "fallback": {
-      "provider": "your-fast-vision-provider",
-      "model": "your-model-id"
-    },
-    "hedge": {
-      "provider": "your-backup-vision-provider",
-      "model": "your-backup-model-id"
-    },
-    "hedgeMs": 5000
+    "effort": "low",
+    "keepImages": 2,
+    "memoryWindow": 4,
+    "snapMaxEdge": 900,
+    "snapQuality": 68,
+    "hedgeMs": 0
   }
 }

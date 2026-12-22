@@ -412,6 +412,114 @@ test('ResponsesClient rejects an empty 200 SSE stream and a stream cut off befor
   }
 })
 
+test('ResponsesClient keeps parallel tool calls separate when output_index is omitted', async () => {
+  const { ResponsesClient } = await import('../fast-client.js')
+  const a1 = '{"steps":[{"action":"click","x":1}]}'
+  const a2 = '{"steps":[{"action":"type","text":"hi","effect":"none"}]}'
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const send = (o) => res.write('data: ' + JSON.stringify(o) + '\n\n')
+      send({ type: 'response.output_item.added', item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'desktop' } })
+      send({ type: 'response.output_item.added', item: { type: 'function_call', id: 'fc_2', call_id: 'call_2', name: 'desktop' } })
+      // No output_index anywhere after added; identity travels via item_id only.
+      send({ type: 'response.function_call_arguments.delta', item_id: 'fc_1', delta: a1.slice(0, 20) })
+      send({ type: 'response.function_call_arguments.delta', item_id: 'fc_2', delta: a2.slice(0, 25) })
+      send({ type: 'response.function_call_arguments.delta', item_id: 'fc_1', delta: a1.slice(20) })
+      send({ type: 'response.function_call_arguments.delta', item_id: 'fc_2', delta: a2.slice(25) })
+      send({ type: 'response.function_call_arguments.done', item_id: 'fc_1', arguments: a1 })
+      send({ type: 'response.function_call_arguments.done', item_id: 'fc_2', arguments: a2 })
+      send({ type: 'response.output_item.done', item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'desktop', arguments: a1 } })
+      send({ type: 'response.output_item.done', item: { type: 'function_call', id: 'fc_2', call_id: 'call_2', name: 'desktop', arguments: a2 } })
+      send({ type: 'response.completed' })
+      res.end()
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  try {
+    const client = new ResponsesClient({ baseURL: `http://127.0.0.1:${port}/v1`, apiKey: 'k', model: 'm' })
+    const chunks = []
+    for await (const c of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }] })) chunks.push(c)
+    const starts = chunks.filter((c) => c.type === 'block-start' && c.blockType === 'tool-call')
+    assert.equal(starts.length, 2)
+    assert.notEqual(starts[0].index, starts[1].index)
+    assert.deepEqual(starts.map((s) => s.id), ['call_1', 'call_2'])
+    assert.deepEqual(starts.map((s) => s.name), ['desktop', 'desktop'])
+    const args = new Map(starts.map((s) => [s.id, '']))
+    for (const c of chunks) {
+      if (c.type === 'tool-call-delta') args.set(c.id, args.get(c.id) + c.argumentsDelta)
+    }
+    assert.equal(args.get('call_1'), a1)
+    assert.equal(args.get('call_2'), a2)
+    assert.equal(chunks.at(-1).type, 'finish')
+    assert.equal(chunks.at(-1).reason.kind, 'tool-calls')
+  } finally {
+    server.close()
+  }
+})
+
+test('ResponsesClient tolerates keyless tool deltas and late identity metadata', async () => {
+  const { ResponsesClient } = await import('../fast-client.js')
+  const full = '{"steps":[{"action":"click","text":"OK"}]}'
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const send = (o) => res.write('data: ' + JSON.stringify(o) + '\n\n')
+      send({ type: 'response.output_item.added', item: { type: 'function_call' } })
+      send({ type: 'response.function_call_arguments.delta', delta: full.slice(0, 10) })
+      send({ type: 'response.function_call_arguments.delta', delta: full.slice(10) })
+      send({ type: 'response.function_call_arguments.done', arguments: full })
+      send({ type: 'response.output_item.done', item: { type: 'function_call', id: 'fc_9', call_id: 'call_9', name: 'desktop', arguments: full } })
+      send({ type: 'response.completed' })
+      res.end()
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  try {
+    const client = new ResponsesClient({ baseURL: `http://127.0.0.1:${port}/v1`, apiKey: 'k', model: 'm' })
+    const chunks = []
+    for await (const c of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }] })) chunks.push(c)
+    const starts = chunks.filter((c) => c.type === 'block-start' && c.blockType === 'tool-call')
+    assert.equal(starts.length, 1)
+    assert.equal(chunks.filter((c) => c.type === 'tool-call-delta' && c.argumentsDelta).map((c) => c.argumentsDelta).join(''), full)
+    assert.equal(chunks.some((c) => c.type === 'tool-call-delta' && c.id === 'call_9' && c.name === 'desktop' && c.argumentsDelta === ''), true)
+    assert.equal(chunks.at(-1).type, 'finish')
+    assert.equal(chunks.at(-1).reason.kind, 'tool-calls')
+  } finally {
+    server.close()
+  }
+})
+
+test('ResponsesClient refuses keyless deltas when multiple parallel tools are open', async () => {
+  const { ResponsesClient } = await import('../fast-client.js')
+  const server = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const send = (o) => res.write('data: ' + JSON.stringify(o) + '\n\n')
+      send({ type: 'response.output_item.added', item: { type: 'function_call' } })
+      send({ type: 'response.output_item.added', item: { type: 'function_call' } })
+      send({ type: 'response.function_call_arguments.delta', delta: '{"steps":[]}' })
+      send({ type: 'response.completed' })
+      res.end()
+    })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  try {
+    const client = new ResponsesClient({ baseURL: `http://127.0.0.1:${port}/v1`, apiKey: 'k', model: 'm' })
+    await assert.rejects(async () => {
+      for await (const _c of client.stream({ messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }] })) { /* consume */ }
+    }, /missing tool identity while 2 tool calls are open/)
+  } finally {
+    server.close()
+  }
+})
+
 test('createFastClient picks the client matching the configured API protocol', async () => {
   const { ResponsesClient, GoogleGenerativeAIClient, createFastClient } = await import('../fast-client.js')
   const ctx = { get: () => ({ resolve: async () => ({ value: 'k' }) }) }
@@ -757,6 +865,46 @@ test('Responses incomplete content_filter maps to error finish instead of execut
   }
 })
 
+test('direct streams cannot turn a truncated action into a normal finish or append late calls', async () => {
+  const { GoogleGenerativeAIClient } = await import('../fast-client.js')
+  for (const [Client, blocked, normal] of [
+    [FastOpenAIClient, 'length', 'tool_calls'],
+    [GoogleGenerativeAIClient, 'MAX_TOKENS', 'STOP'],
+  ]) {
+    const client = new Client({ baseURL: 'http://127.0.0.1', apiKey: 'k', model: 'test' })
+    const action = { type: 'tool', index: 0, id: 'id', name: 'desktop', argumentsDelta: '{"steps":[{"action":"wait","effect":"none"}]}' }
+    for (const late of [{ type: 'finish', finishReason: normal }, action]) {
+      client.events = async function* () {
+        yield action
+        yield { type: 'finish', finishReason: blocked }
+        yield late
+      }
+      await assert.rejects(async () => {
+        for await (const e of client.stream({ messages: [], tools: [] })) assert.notEqual(e.type, 'finish')
+      }, /after finish/)
+    }
+  }
+})
+
+test('Responses rejects conflicting terminal events before returning a tool result', async () => {
+  const server = http.createServer((req, res) => {
+    req.resume()
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    for (const event of [
+      { type: 'response.output_text.delta', delta: 'unfinished' },
+      { type: 'response.completed' }, { type: 'response.incomplete' },
+    ]) res.write(`data: ${JSON.stringify(event)}\n\n`)
+    res.end()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const client = new ResponsesClient({ baseURL: `http://127.0.0.1:${server.address().port}/v1`, apiKey: 'k', model: 'test' })
+    await assert.rejects(async () => {
+      for await (const e of client.stream({ messages: [], tools: [] })) assert.notEqual(e.type, 'finish')
+    }, /after terminal/)
+  } finally { server.close() }
+})
+
 test('resolveLiveRoute: auto follows the session model, falls back only for known-slow routes', async () => {
   const { resolveLiveRoute } = await import('../index.js')
   const canUse = async () => true
@@ -772,16 +920,42 @@ test('resolveLiveRoute: auto follows the session model, falls back only for know
   assert.deepEqual(await resolveLiveRoute({ sessionProvider: 'deep', sessionModel: 'deepseek-v4.1-flash', cfg: auto, env: {}, canUse: async (p) => p === 'deep' }), { provider: 'deep', model: 'deepseek-v4.1-flash', source: 'session' })
   // generic default: no slowRoutes in config → nothing is treated as slow, always follows session
   assert.deepEqual(await resolveLiveRoute({ sessionProvider: 'deep', sessionModel: 'deepseek-v4.1-flash', cfg: { live: { mode: 'auto', fallback: { provider: 'c', model: 'gpt-6.2-sol' } } }, env: {}, canUse }), { provider: 'deep', model: 'deepseek-v4.1-flash', source: 'session' })
-  // mode: fixed falls back to `fallback` when the fixed route is not usable
+  // mode: fixed falls back to `fallback` when the fixed route is not usable,
+  // then to the session route when neither is usable
   assert.deepEqual(await resolveLiveRoute({ sessionProvider: 's', sessionModel: 's1', cfg: { live: { mode: 'fixed', provider: 'x', model: 'm', fallback: { provider: 'c', model: 'fb' } } }, env: {}, canUse: async (p) => p === 'c' }), { provider: 'c', model: 'fb', source: 'fallback' })
-  // mode: session forces following the session model even when slow
+  assert.deepEqual(await resolveLiveRoute({ sessionProvider: 's', sessionModel: 's1', cfg: { live: { mode: 'fixed', provider: 'x', model: 'm', fallback: { provider: 'c', model: 'fb' } } }, env: {}, canUse: async () => false }), { provider: 's', model: 's1', source: 'session' })
+  // mode: fixed without provider/model is a config error, not a silent session fallback
+  await assert.rejects(
+    resolveLiveRoute({ sessionProvider: 's', sessionModel: 's1', cfg: { live: { mode: 'fixed', fallback: { provider: 'c', model: 'fb' } } }, env: {}, canUse }),
+    /live\.mode is "fixed".*live\.provider.*live\.model/,
+  )
+  // mode: session follows the session model even when slow
   assert.deepEqual(await resolveLiveRoute({ sessionProvider: 'deep', sessionModel: 'deepseek-v4.1-flash', cfg: { live: { mode: 'session' } }, env: {}, canUse }), { provider: 'deep', model: 'deepseek-v4.1-flash', source: 'session' })
+  // mode: session falls back only when the session model cannot take images
+  assert.deepEqual(await resolveLiveRoute({ sessionProvider: 'x', sessionModel: 'text-only', cfg: { live: { mode: 'session', fallback: { provider: 'c', model: 'gpt-6.2-sol' } } }, env: {}, canUse: async (p) => p !== 'x' }), { provider: 'c', model: 'gpt-6.2-sol', source: 'fallback' })
+  // mode: session with a text-only model and no usable fallback keeps the session route
+  // (assertImageModel then raises an actionable "configure live.fallback" error)
+  assert.deepEqual(await resolveLiveRoute({ sessionProvider: 'x', sessionModel: 'text-only', cfg: { live: { mode: 'session' } }, env: {}, canUse: async (p) => p !== 'x' }), { provider: 'x', model: 'text-only', source: 'session' })
   // legacy {provider, model} without mode = fixed
   assert.deepEqual(await resolveLiveRoute({ sessionProvider: 'g8', sessionModel: 'gpt-6.3-astra', cfg: { live: { provider: 'c', model: 'gpt-6.2-sol' } }, env: {}, canUse }), { provider: 'c', model: 'gpt-6.2-sol', source: 'fixed' })
   // no config → session
   assert.deepEqual(await resolveLiveRoute({ sessionProvider: 'deep', sessionModel: 'deepseek-v4.1-flash', cfg: null, env: {}, canUse }), { provider: 'deep', model: 'deepseek-v4.1-flash', source: 'session' })
   // env override wins over config
   assert.deepEqual(await resolveLiveRoute({ sessionProvider: 'deep', sessionModel: 'deepseek-v4.1-flash', cfg: auto, env: { DSH_OPENSKY_PROVIDER: 'a', DSH_OPENSKY_MODEL: 'gpt-6.3-astra' }, canUse }), { provider: 'a', model: 'gpt-6.3-astra', source: 'env' })
+})
+
+test('assertImageModel: requires declared image input and gives actionable config guidance', async () => {
+  const { assertImageModel, modelSupportsImage } = await import('../index.js')
+  assert.equal(modelSupportsImage({ inputModalities: ['text', 'image'] }), true)
+  assert.equal(modelSupportsImage({ inputModalities: ['text'] }), false)
+  assert.equal(modelSupportsImage({ input: ['text', 'image'] }), true, 'legacy input modality field is accepted')
+  assert.equal(modelSupportsImage({ input: ['text'] }), false)
+  assert.equal(modelSupportsImage({}), false)
+  const ctx = { get: (name) => name === 'llm' ? { resolveModelInfo: async () => ({ inputModalities: ['text'] }) } : undefined }
+  await assert.rejects(
+    assertImageModel(ctx, { signal: new AbortController().signal }, 'x', 'text-only'),
+    /does not declare image input.*live\.fallback/,
+  )
 })
 
 test('resolveHedgeRoutes never switches a session-routed live run to another model', async () => {

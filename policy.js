@@ -102,11 +102,32 @@ function matchValue(pattern, value) {
   return String(value).toLowerCase() === pattern.toLowerCase()
 }
 
-// Used for open targets, aliases and exe names: exact OR substring/wildcard.
-function matchText(pattern, value) {
+// Exact token/wildcard match against a security-relevant identity field.
+// Plain patterns never use substring matching: a window title or path that
+// merely contains an allowed name must not satisfy an allowlist.
+function matchToken(pattern, value) {
   if (!pattern || !value) return false
   if (pattern.includes('*') || pattern.includes('?')) return wildcardRegExp(pattern).test(value)
-  return String(value).toLowerCase().includes(pattern.toLowerCase())
+  return String(value).toLowerCase() === pattern.toLowerCase()
+}
+
+// Expand a configured pattern through the built-in friendly alias table
+// (e.g. "豆包" -> doubao -> Doubao.exe), so friendly names still work without
+// trusting whatever text happens to be in the foreground window title.
+function patternTokens(patternRaw) {
+  const pattern = String(patternRaw || '').trim()
+  if (!pattern) return []
+  const out = new Set([pattern])
+  const alias = appName(pattern)
+  if (alias) out.add(alias)
+  for (const value of programs[alias] || []) {
+    const s = String(value || '').trim()
+    if (!s) continue
+    out.add(s)
+    // Let an alias/pattern entry like "notepad" match "notepad.exe" too.
+    if (!/\.exe$/i.test(s) && !/[\\/:]/.test(s)) out.add(`${s}.exe`)
+  }
+  return [...out]
 }
 
 export function appDisplayName(app) {
@@ -115,15 +136,16 @@ export function appDisplayName(app) {
 }
 
 export function matchesApp(patternRaw, app) {
-  const pattern = String(patternRaw || '').trim()
-  if (!pattern) return false
+  const tokens = patternTokens(patternRaw)
+  if (!tokens.length) return false
   const d = details(app)
   const stem = d.exeLower.replace(/\.exe$/, '')
-  const values = [d.exeLower, stem, d.exePath, d.processLower, d.title, d.desktopName].filter(Boolean)
-  if (values.some((v) => matchValue(pattern, v))) return true
-  // Friendly user names from a window title ("豆包", "记事本") or process class.
-  if (pattern.length >= 2 && d.title && d.title.toLowerCase().includes(pattern.toLowerCase())) return true
-  return false
+  // Only executable identity takes part in security decisions. Title and
+  // window class (`d.process`) are app-chosen labels that can be spoofed, so
+  // they are intentionally excluded and cannot satisfy allowedApps or change
+  // appPolicies/denyApps matching.
+  const values = [d.exeLower, stem, d.exePath].filter(Boolean)
+  return tokens.some((token) => values.some((v) => matchToken(token, v)))
 }
 
 export function secureWindowReason(app) {
@@ -150,7 +172,10 @@ export function isHostApp(app) {
     const path = d.exePath.toLowerCase().replace(/\\/g, '/')
     if (/(^|\/)deepseek harness(\.exe)?$/.test(path) || /(^|\/)dsh(\.exe)?$/.test(path)) return true
   }
-  if (/\bdeepseek\s+harness\b/i.test(d.title)) return true
+  // Title matching is only a fallback for legacy foreground data with no exe
+  // identity at all. A normal app whose window title happens to mention
+  // "DeepSeek Harness" (a note, a browser tab, etc.) must not be locked out.
+  if (!d.exe && !d.exePath && /\bdeepseek\s+harness\b/i.test(d.title)) return true
   return false
 }
 
@@ -202,10 +227,12 @@ function block(code, message) {
 function openTargets(step) {
   const raw = String(step?.text ?? '').trim()
   if (!raw) return []
+  const isUrl = /^https?:\/\//i.test(raw)
   const alias = appName(raw)
   const mapped = programs[alias] || []
-  const values = [raw, alias, baseName(raw), ...mapped]
-  if (/^https?:\/\//i.test(raw)) values.push(...URL_BROWSERS)
+  // A URL's last path segment is not the application that will open it: only
+  // match URL opens against URL-capable browser names, never `baseName(raw)`.
+  const values = isUrl ? [raw, alias, ...URL_BROWSERS] : [raw, alias, baseName(raw), ...mapped]
   const out = []
   for (const v of values) {
     const s = String(v || '').trim()
@@ -221,12 +248,13 @@ function evaluateOpen(policy, step, currentApp) {
   const raw = String(step?.text ?? '').trim()
   if (!raw) return block('APP_POLICY_BLOCKED', 'AppPolicyBlocked: open requires a target application or URL.')
   const targets = openTargets(step)
-  const denied = policy.denyApps.find((pat) => targets.some((v) => matchText(pat, v)))
+  const targetMatches = (pat) => patternTokens(pat).some((token) => targets.some((v) => matchToken(token, v)))
+  const denied = policy.denyApps.find((pat) => targetMatches(pat))
   if (denied) {
     return block('APP_POLICY_BLOCKED', `AppPolicyBlocked: open target "${raw.slice(0, 80)}" is blocked by denyApps ("${denied}").`)
   }
   if (policy.allowedApps.length) {
-    const allowed = policy.allowedApps.some((pat) => targets.some((v) => matchText(pat, v)))
+    const allowed = policy.allowedApps.some((pat) => targetMatches(pat))
     if (!allowed) {
       return block('APP_POLICY_BLOCKED', `AppPolicyBlocked: open target "${raw.slice(0, 80)}" is not in allowedApps (${policy.allowedApps.join(', ')}).`)
     }

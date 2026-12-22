@@ -1,7 +1,7 @@
 {
   "name": "dsh-opensky",
   "displayName": "dsh-opensky",
-  "version": "0.1.9",
+  "version": "2.1.0",
   "description": "Generic Opensky-style desktop agent plugin for DeepSeek Harness (Windows): real-time streaming live loop that follows the session model (or a user-configured fast vision model), local fast-path commands, validated batches of up to 8 mouse/keyboard actions on a 0-1000 grid, screen overlay, and post-action pixel verification. Contains parts derived from Opensky 0.9.2 (MIT).",
   "type": "module",
   "engines": {
@@ -17,7 +17,7 @@
   },
   "scripts": {
     "test": "node --test test/unit.test.js",
-    "test:live": "node --test test/live.test.mjs",
+    "test:live": "node --test test/live.test.mjs test/live-round.test.mjs test/runtime.test.mjs",
     "test:fast": "node --test test/fast.test.mjs",
     "test:browser": "node --test test/browser-cdp.test.mjs",
     "test:shortcuts": "node --test test/app-shortcuts.test.mjs",
@@ -28,10 +28,11 @@
     "test:takeover": "node --test test/takeover.test.mjs",
     "test:hook": "node --test test/hook.test.mjs",
     "test:keyboard": "node --test --test-concurrency=1 test/takeover.test.mjs test/hook.test.mjs",
-    "test:all": "node --test --test-concurrency=1 test/app-shortcuts.test.mjs test/browser-cdp.test.mjs test/fast.test.mjs test/fixes-regression.test.mjs test/hook.test.mjs test/live.test.mjs test/perf-pipeline.test.mjs test/review-fixes.test.mjs test/takeover.test.mjs test/unit.test.js test/window-monitor.test.mjs",
+    "test:all": "node --test --test-concurrency=1 test/app-shortcuts.test.mjs test/browser-cdp.test.mjs test/fast.test.mjs test/fixes-regression.test.mjs test/hook.test.mjs test/live.test.mjs test/live-round.test.mjs test/perf-pipeline.test.mjs test/review-fixes.test.mjs test/takeover.test.mjs test/unit.test.js test/window-monitor.test.mjs test/runtime.test.mjs",
     "test:wiring": "node test/live-wiring.mjs",
     "smoke": "node test/smoke.mjs",
-    "integration": "node test/integration.mjs"
+    "integration": "node test/integration.mjs",
+    "test:offline": "node --test --test-skip-pattern=takeover.ps1.selftest --test-concurrency=1 test/app-shortcuts.test.mjs test/browser-cdp.test.mjs test/fast.test.mjs test/fixes-regression.test.mjs test/live.test.mjs test/live-round.test.mjs test/perf-pipeline.test.mjs test/review-fixes.test.mjs test/takeover.test.mjs test/unit.test.js test/window-monitor.test.mjs test/runtime.test.mjs"
   },
   "files": [
     "index.js",
@@ -47,10 +48,12 @@
     "browser-cdp.js",
     "workflows.js",
     "live.js",
+    "live-round.js",
     "takeover.js",
     "fast-client.js",
     "phrases.json",
     "cordis.patch.yml",
+    "runtime/",
     "scripts/",
     "test/",
     "docs/",
@@ -58,7 +61,9 @@
     "README.md",
     "LICENSE",
     "THIRD-PARTY-NOTICES.md",
-    "config.example.json"
+    "config.example.json",
+    "install.cmd",
+    "check.cmd"
   ],
   "keywords": [
     "deepseek-harness",

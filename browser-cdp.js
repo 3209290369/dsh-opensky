@@ -20,6 +20,7 @@ import { isSafePasswordKey } from './policy.js'
 const DEFAULT_ENDPOINT = 'http://127.0.0.1:9222'
 const TITLE_RE = /\b(google chrome|microsoft edge|chromium|brave)\b/i
 const REF_RE = /^[A-Za-z0-9_]+$/
+export const BROWSER_SCROLL_LIMIT = 3000
 
 function normText(value) {
   return String(value ?? '')
@@ -446,6 +447,7 @@ ${DOM_SENSITIVE_HELPER}
   };
   const sel = 'a[href],button,input,textarea,select,summary,[role="button"],[role="link"],[role="textbox"],[role="searchbox"],[role="tab"],[role="menuitem"],[role="option"],[role="checkbox"],[role="radio"],[role="combobox"],[contenteditable=""],[contenteditable="true"],[onclick],[tabindex]:not([tabindex="-1"])';
   const raw = [];
+  const offscreen = [];
   const seen = new Set();
   for (const el of Array.from(document.querySelectorAll(sel))) {
     if (seen.has(el)) continue;
@@ -460,10 +462,15 @@ ${DOM_SENSITIVE_HELPER}
     if (!name) continue;
     const disabled = !!(el.disabled || el.getAttribute('aria-disabled') === 'true');
     if (disabled) continue;
-    raw.push({ el, r, role, tag, type, sensitive, name: name.slice(0, 80) });
-    if (raw.length >= 240) break;
+    const item = { el, r, role, tag, type, sensitive, name: name.slice(0, 80) };
+    if (inView(r)) {
+      raw.push(item);
+      if (raw.length >= 240) break;
+    } else if (offscreen.length < 240) {
+      offscreen.push(item);
+    }
   }
-  raw.sort((a, b) => (inView(b.r) ? 1 : 0) - (inView(a.r) ? 1 : 0));
+  if (raw.length < 240 && offscreen.length) raw.push(...offscreen.slice(0, 240 - raw.length));
   const elements = [];
   let n = 0;
   for (const item of raw) {
@@ -625,21 +632,40 @@ export class BrowserCDP {
     if (this.conn?.closed) this.closeConnection()
     if (this.conn && this.attached && !fresh) {
       const sameHwnd = String(this.attached.hwnd) === String(fg.hwnd)
-      if (sameHwnd && this.attached.fgTitle === fg.title) return this.attached
-      // Only reuse with a title match when it is still the SAME foreground
-      // window (hwnd equal as strings). Two Chrome windows can share the same
-      // page title; reusing by title alone would click the wrong window's tab.
-      if (sameHwnd) {
-        const still = matchPageTarget([{
-          type: 'page', id: this.attached.id, title: this.attached.pageTitle || this.attached.title,
-          webSocketDebuggerUrl: this.attached.wsUrl, url: this.attached.url,
-        }], fg.title)
-        if (still && this.now() - this.attached.at < 6000) {
-          this.attached.hwnd = fg.hwnd
-          this.attached.fgTitle = fg.title
-          this.attached.fg = fg
-          return this.attached
+      // A cached attachment must still be the visible page in this window.
+      // Two tabs can share the same title (and hence the same window title);
+      // reusing by hwnd/title alone would send clicks to a background tab.
+      const stillVisible = async () => {
+        try {
+          const st = await this.rawEvaluate('({ vis: document.visibilityState, title: document.title, href: location.href })', { timeoutMs: 1200 })
+          if (!st || typeof st !== 'object' || st.vis !== 'visible') return false
+          if (typeof st.title !== 'string' || st.title !== String(this.attached.pageTitle || this.attached.title || '')) return false
+          if (this.attached.url && (typeof st.href !== 'string' || st.href !== String(this.attached.url))) return false
+          return true
+        } catch {
+          return false
         }
+      }
+      if (sameHwnd) {
+        if (this.attached.fgTitle === fg.title) {
+          if (await stillVisible()) return this.attached
+        } else {
+          const still = matchPageTarget([{
+            type: 'page', id: this.attached.id, title: this.attached.pageTitle || this.attached.title,
+            webSocketDebuggerUrl: this.attached.wsUrl, url: this.attached.url,
+          }], fg.title)
+          // Only reuse with a title match when it is still the SAME foreground
+          // window (hwnd equal as strings) and the page is still the visible one.
+          if (still && this.now() - this.attached.at < 6000 && await stillVisible()) {
+            this.attached.hwnd = fg.hwnd
+            this.attached.fgTitle = fg.title
+            this.attached.fg = fg
+            return this.attached
+          }
+        }
+        // Cached page was hidden/replaced or its socket is stale: reconnect and
+        // let the normal target matching / visibility disambiguation run.
+        this.closeConnection()
       }
     }
     if (!this.conn && this.now() < this.unavailableUntil) return null
@@ -977,6 +1003,13 @@ export class BrowserCDP {
       if (!editable) return { ok: true, editable: false };
       try { el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }); } catch (e) {}
       try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
+      // Confirm focus and sensitivity before selecting or clearing anything:
+      // a hidden/covered field may reject focus, and number/date inputs can
+      // fall through to clearValue(), firing input and wiping the value even
+      // though typeRef later throws "nothing was typed".
+      if (!el.isConnected) return { missing: true };
+      if (document.activeElement !== el) return { ok: true, editable: true, active: false };
+      if (domFieldSensitive(el)) return { sensitive: true };
       let cleared = false;
       const clearValue = () => {
         if (typeof el.value !== 'string' || !el.value.length) return false;
@@ -1007,7 +1040,7 @@ export class BrowserCDP {
       // clearing the value so the following insertText replaces instead of
       // appending, and empty text can still clear the field.
       if (!cleared && !el.isContentEditable) cleared = clearValue();
-      return { ok: true, editable: true, cleared, active: document.activeElement === el };
+      return { ok: true, editable: true, cleared, active: true };
     })()`)
     if (!res || res.missing) throw Error(`StaleObservation: browser ref "${ref}" no longer exists in the page (the UI changed).`)
     if (res.sensitive) throw sensitiveFieldError('password field is protected. Ask the user to type it.')
@@ -1073,9 +1106,18 @@ export class BrowserCDP {
         }
       } catch (e) {}
       try { el.focus({ preventScroll: true }); } catch (e) {}
+      // focus() can run page handlers that move focus elsewhere (e.g. to a
+      // password field). Re-check the actual active element after focusing so
+      // insertText can never land in a different or sensitive control.
+      const active = deepActiveElement();
+      if (active && active !== el && domFieldSensitive(active)) return { sensitive: true };
+      if (!el.isConnected || active !== el) return { ok: false, focusMoved: true };
+      if (domFieldSensitive(el)) return { sensitive: true };
+      if (el.disabled || el.readOnly) return { ok: false };
       return { ok: true };
     })()`)
     if (res?.sensitive) throw sensitiveFieldError('password field is protected. Ask the user to type it.')
+    if (res?.focusMoved) throw Error('Refused: focus moved to another element while focusing the browser input; nothing was typed.')
     if (!res?.ok) return false
     if (text) {
       try {
@@ -1147,26 +1189,28 @@ export class BrowserCDP {
     // (Escape, Tab, arrows, Home/End, PageUp/PageDown) may reach a password box.
     const chordNorm = normalizeShortcut(chord)
     const needsFieldProbe = !isSafePasswordKey(chordNorm)
-    if (needsFieldProbe) {
-      let probe
-      try {
-        probe = await this.rawEvaluate(`(() => {
-          ${DOM_SENSITIVE_HELPER}
-          const el = deepActiveElement();
-          return { sensitive: !!(el && domFieldSensitive(el)) };
-        })()`)
-      } catch {
-        throw sensitiveFieldError('could not verify the active page field before sending this key. Ask the user to type it.')
-      }
-      if (!probe || typeof probe !== 'object') {
-        throw sensitiveFieldError('could not verify the active page field before sending this key. Ask the user to type it.')
-      }
-      if (probe.sensitive) {
-        throw sensitiveFieldError('password field is protected. Ask the user to type it.')
-      }
-    }
     try {
       for (let i = 0; i < times; i++) {
+        // Re-check the active element before every repeated key press: focus
+        // can move into a password/OTP field between repetitions.
+        if (needsFieldProbe) {
+          let probe
+          try {
+            probe = await this.rawEvaluate(`(() => {
+              ${DOM_SENSITIVE_HELPER}
+              const el = deepActiveElement();
+              return { sensitive: !!(el && domFieldSensitive(el)) };
+            })()`)
+          } catch {
+            throw sensitiveFieldError('could not verify the active page field before sending this key. Ask the user to type it.')
+          }
+          if (!probe || typeof probe !== 'object') {
+            throw sensitiveFieldError('could not verify the active page field before sending this key. Ask the user to type it.')
+          }
+          if (probe.sensitive) {
+            throw sensitiveFieldError('password field is protected. Ask the user to type it.')
+          }
+        }
         const base = {
           modifiers: def.modifiers,
           key: def.key,
@@ -1192,9 +1236,51 @@ export class BrowserCDP {
     return true
   }
 
+  async _scrollOffset() {
+    try {
+      const v = await this.rawEvaluate(`(() => {
+        const doc = document;
+        const se = doc.scrollingElement || doc.documentElement || doc.body;
+        let y = Number((typeof scrollY === 'number' ? scrollY : (se && se.scrollTop)) || 0) || 0;
+        try {
+          const cx = typeof innerWidth === 'number' ? innerWidth / 2 : 0;
+          const cy = typeof innerHeight === 'number' ? innerHeight / 2 : 0;
+          const start = typeof doc.elementFromPoint === 'function' ? doc.elementFromPoint(cx, cy) : null;
+          let node = start;
+          let depth = 0;
+          // Sum every scrollable ancestor, not only the innermost one: when an
+          // inner list reaches its edge the browser chains the wheel to an outer
+          // scroller/page. Tracking only the first ancestor would read 0 there
+          // and report a no-op even though the page actually scrolled.
+          while (node && depth++ < 24) {
+            if (node !== se && node !== doc.documentElement && node !== doc.body) {
+              const cs = typeof getComputedStyle === 'function' ? getComputedStyle(node) : null;
+              const oy = String((cs && cs.overflowY) || '');
+              if (/(auto|scroll|overlay)/.test(oy) && Number(node.scrollHeight) > Number(node.clientHeight) + 1) {
+                y += Number(node.scrollTop) || 0;
+              }
+            }
+            node = node.parentElement || null;
+          }
+        } catch (e) {}
+        return Math.round(y);
+      })()`, { timeoutMs: 1500 })
+      const n = (v == null || typeof v === 'boolean' || (typeof v === 'string' && v.trim() === '')) ? NaN : Number(v)
+      return Number.isFinite(n) ? n : null
+    } catch {
+      return null
+    }
+  }
+
   async scrollBy(dy) {
+    this.scrollUnverified = false
     const vp = await this._viewport()
-    const amount = Math.max(-3000, Math.min(3000, Number(dy) || 0))
+    const amount = Math.max(-BROWSER_SCROLL_LIMIT, Math.min(BROWSER_SCROLL_LIMIT, Number(dy) || 0))
+    const before = await this._scrollOffset()
+    // Without a baseline offset we cannot tell what the wheel changed. Do not
+    // dispatch through CDP at all: null tells the engine to use the native
+    // wheel lane once instead of reporting an unverified distance.
+    if (before == null) return null
     try {
       await this.cdp('Input.dispatchMouseEvent', {
         type: 'mouseWheel', x: Math.round(vp.width / 2), y: Math.round(vp.height / 2),
@@ -1208,7 +1294,51 @@ export class BrowserCDP {
       err.ambiguousInput = true
       throw err
     }
-    return true
+    // Wheel scrolling may animate (Chrome's default smooth scroll can take
+    // 100-300 ms), so a single 20 ms read reports 0 or a partial distance.
+    // Poll until the expected delta is reached, or the offset stays unchanged
+    // for a few samples / the bounded deadline expires.
+    const expected = Math.round(amount)
+    const started = Date.now()
+    let last = null
+    let stable = 0
+    for (let i = 0; i < 24; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      const cur = await this._scrollOffset()
+      if (cur == null) {
+        const err = Error('Browser scroll offset could not be verified after dispatching the wheel event.')
+        err.ambiguousInput = true
+        throw err
+      }
+      if (expected !== 0
+        && cur !== before
+        && Math.sign(cur - before) === Math.sign(expected)
+        && Math.abs(cur - before) >= Math.abs(expected)) {
+        last = cur
+        break
+      }
+      if (last != null && cur === last) {
+        stable++
+        if (stable >= 3) break
+      } else {
+        stable = 0
+      }
+      last = cur
+      if (Date.now() - started >= 420) break
+    }
+    if (last == null) {
+      const err = Error('Browser scroll offset could not be verified after dispatching the wheel event.')
+      err.ambiguousInput = true
+      throw err
+    }
+    const delta = Math.round(last - before)
+    // A readable native offset that never moved after the wheel event is not
+    // proof of a no-op: pages with custom wheel handlers / virtualized scrollers
+    // may scroll without changing scrollTop/scrollY. Let the caller report it as
+    // unverified (check the screenshot before retrying) instead of claiming the
+    // scroll definitely had no effect, and never dispatch a second native wheel.
+    if (delta === 0) this.scrollUnverified = true
+    return delta
   }
 
   async pageText(maxChars = 3000) {

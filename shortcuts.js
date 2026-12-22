@@ -45,6 +45,11 @@ const navigation = {
   'select next word': ['alt+shift+right', 'ctrl+shift+right'],
 }
 const press = (text) => ({ action: 'press', text })
+export const CURSOR_TARGET = Symbol('desktop cursor target')
+export function markCursorTarget(step) {
+  Object.defineProperty(step, CURSOR_TARGET, { value: true, enumerable: false })
+  return step
+}
 export function shortcut(text, platform = process.platform) {
   if (Object.hasOwn(navigation, text)) return press(navigation[text][platform === 'darwin' ? 0 : 1])
   if (Object.hasOwn(keys, text)) return press(keys[text])
@@ -65,7 +70,7 @@ export function shortcut(text, platform = process.platform) {
     return { action: 'scroll', dy: direction === 'up' ? -dy : dy }
   }
   if (/^(?:right|double)[ -]click$/.test(text))
-    return { action: text.startsWith('right') ? 'right_click' : 'double_click' }
+    return markCursorTarget({ action: text.startsWith('right') ? 'right_click' : 'double_click' })
   if (/^(?:take a |copy a )?screenshot$/.test(text))
     return { action: 'copy_region', x: 0, y: 0, w: 1000, h: 1000 }
   return undefined

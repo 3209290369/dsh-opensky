@@ -19,11 +19,16 @@ import {
 } from '../policy.js'
 
 const BOUNDS = { x: 0, y: 0, width: 1000, height: 1000 }
+const inputField = (window = '1') => ({
+  name: '输入框', role: 'edit', automationId: 'inputField',
+  x: 120, y: 160, w: 220, h: 32, focused: true, target: { window },
+})
+const INPUT_SELECTOR = { name: '输入框', role: 'edit' }
 
 function mockDriver({ changed = true, now } = {}) {
   const calls = []
   let frameN = 0
-  const fg = { hwnd: '100', title: 'Test Window', process: 'test.exe', pid: 1, rect: [0, 0, 1000, 1000] }
+  const fg = { hwnd: '100', title: 'Test Window', process: 'test.exe', pid: 1, rect: [0, 0, 1000, 1000], dpi: 96 }
   const items = [
     { name: 'Delete project', role: 'button', x: 100, y: 200, w: 120, h: 40 },
     { name: 'Save', role: 'button', x: 400, y: 200, w: 80, h: 30 },
@@ -702,9 +707,11 @@ test('scroll passes the target x,y point to the driver so the wheel does not hit
   assert.equal(scrolls.length, 1)
   assert.equal(scrolls[0].dy, -300)
   assert.deepEqual(scrolls[0].at, { x: 1300, y: 450 })
-  // A command without x,y (local "scroll down") keeps using the current pointer.
+  // A command without x,y in local mode must also anchor at the captured
+  // surface center: otherwise the OS wheel lands on whatever window is under
+  // the user's pointer instead of the current target.
   await engine.runSteps([{ action: 'scroll', dy: 600, effect: 'none' }], { skipReview: true, verify: false })
-  assert.equal(scrolls[1].at, undefined)
+  assert.deepEqual(scrolls[1].at, { x: 1000, y: 500 })
   // Borrow mode activates the target window but leaves the user's pointer
   // elsewhere; anchor an unqualified scroll at the center of the captured
   // window so the wheel cannot scroll whatever app happens to be under the
@@ -765,6 +772,23 @@ test('stale InvokePattern handle falls back to a normal mouse click', async () =
   const out = await engine.runSteps([{ action: 'click', text: '确定', effect: 'none' }], { skipReview: true, verify: false })
   const click = driver.calls.find((c) => c[0] === 'click')
   assert.ok(click, 'stale InvokePattern handle fell back to driver.click')
+  assert.equal(click[1].x, 160)
+  assert.equal(click[1].y, 220)
+  assert.match(out.result, /Clicked 确定/)
+})
+
+test('.NET unsupported InvokePattern error falls back to a normal mouse click', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.items = [{ name: '确定', role: 'button', x: 100, y: 200, w: 120, h: 40, invoke: true, iid: 'nopat9' }]
+  driver.uia = async () => driver.items
+  driver.invoke = async () => { throw Error('Element does not support the requested pattern.') }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const out = await engine.runSteps([{ action: 'click', text: '确定', effect: 'none' }], { skipReview: true, verify: false })
+  const click = driver.calls.find((c) => c[0] === 'click')
+  assert.ok(click, 'missing InvokePattern fell back to driver.click')
   assert.equal(click[1].x, 160)
   assert.equal(click[1].y, 220)
   assert.match(out.result, /Clicked 确定/)
@@ -955,6 +979,7 @@ test('waitFor timeout skips the remaining actions in the batch', async () => {
   ], { skipReview: true, verify: false })
   assert.ok(performance.now() - t0 >= 100)
   assert.match(out.result, /waitFor timed out/)
+  assert.equal(out.interrupted, 'wait-timeout')
   assert.ok(out.notes.some((n) => /remaining actions were skipped/.test(n)))
   assert.equal(driver.calls.some((c) => c[0] === 'press'), false)
 })
@@ -1003,7 +1028,7 @@ test('numbered snapshot click-by-id invokes the exact item and old ids fail clos
   const driver = mockDriver()
   const invoked = []
   driver.invoke = async (iid) => { invoked.push(iid); return true }
-  const fg = { hwnd: '100', title: 'Test Window', process: 'test.exe', pid: 1, rect: [0, 0, 1000, 1000] }
+  const fg = { hwnd: '100', title: 'Test Window', process: 'test.exe', pid: 1, rect: [0, 0, 1000, 1000], dpi: 96 }
   const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
   guard.dataDir = dir
   const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
@@ -1251,7 +1276,7 @@ test('borrow mode keeps UIA InvokePattern and ValuePattern in the background (no
   const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
   guard.dataDir = dir
   const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false, mode: 'borrow' })
-  const fg = { hwnd: '100', title: 'Test Window', process: 'test.exe', pid: 1, rect: [0, 0, 1000, 1000] }
+  const fg = { hwnd: '100', title: 'Test Window', process: 'test.exe', pid: 1, rect: [0, 0, 1000, 1000], dpi: 96 }
 
   guard.adoptSnapshot([
     { id: 1, name: '发送', role: 'button', x: 100, y: 200, w: 100, h: 40, invoke: true, iid: 'b1' },
@@ -1361,6 +1386,44 @@ test('observation binds window identity, title, bounds, DPI, snapshot meta and T
   await assert.rejects(() => guard.verifyObservation(obs2), (e) => e.code === 'STALE_OBSERVATION' && /expired/.test(e.message))
 })
 
+test('observation verification fails closed when live foreground has no bounds', async () => {
+  const driver = mockDriver()
+  const fg = { hwnd: '100', title: '豆包', process: 'Doubao.exe', pid: 7, rect: [0, 0, 1600, 900], dpi: 96 }
+  let curFg = { ...fg }
+  driver.foreground = async () => curFg
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 1600, height: 900 }, review: 'never', settle: 0 })
+  const obs = guard.adoptSnapshot([
+    { id: 3, name: '发送', role: 'button', x: 100, y: 200, w: 120, h: 40, invoke: true, iid: 'send3' },
+  ], curFg)
+  await assert.doesNotReject(() => guard.verifyObservation(obs))
+  curFg = { ...fg, rect: undefined }
+  await assert.rejects(() => guard.verifyObservation(obs), (e) => e.code === 'STALE_OBSERVATION' && /bounds could not be verified/.test(e.message))
+  curFg = { ...fg, rect: null }
+  await assert.rejects(() => guard.verifyObservation(obs), (e) => e.code === 'STALE_OBSERVATION' && /bounds could not be verified/.test(e.message))
+  curFg = { ...fg }
+  await assert.doesNotReject(() => guard.verifyObservation(obs))
+})
+
+test('observation verification fails closed when live identity fields are missing', async () => {
+  const driver = mockDriver()
+  const fg = { hwnd: '100', title: '豆包', process: 'Doubao.exe', pid: 7, rect: [0, 0, 1600, 900], dpi: 144 }
+  let curFg = { ...fg }
+  driver.foreground = async () => curFg
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 1600, height: 900 }, review: 'never', settle: 0 })
+  const obs = guard.adoptSnapshot([
+    { id: 3, name: '发送', role: 'button', x: 100, y: 200, w: 120, h: 40, invoke: true, iid: 'send3' },
+  ], curFg)
+  await assert.doesNotReject(() => guard.verifyObservation(obs))
+  curFg = { ...fg, pid: undefined }
+  await assert.rejects(() => guard.verifyObservation(obs), (e) => e.code === 'STALE_OBSERVATION' && /process identity could not be verified/.test(e.message))
+  curFg = { ...fg, process: '' }
+  await assert.rejects(() => guard.verifyObservation(obs), (e) => e.code === 'STALE_OBSERVATION' && /window class could not be verified/.test(e.message))
+  curFg = { ...fg, dpi: null }
+  await assert.rejects(() => guard.verifyObservation(obs), (e) => e.code === 'STALE_OBSERVATION' && /DPI could not be verified/.test(e.message))
+  curFg = { ...fg }
+  await assert.doesNotReject(() => guard.verifyObservation(obs))
+})
+
 test('strict observation batch: token works once, replay and stale tokens/ids/expired obs fail closed', async () => {
   let clock = 20000
   const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
@@ -1451,8 +1514,10 @@ test('hard blocks: secure desktop, UAC/logon processes and DeepSeek Harness itse
   // Read-only observation and switching away with open stay possible.
   assert.equal(evaluatePolicy({}, host, { action: 'wait', seconds: 1 }).allowed, true)
   assert.equal(evaluatePolicy({}, host, { action: 'open', text: '豆包' }).allowed, true)
-  // Host UI is protected even when its exe is not named (title-only match).
-  assert.equal(evaluatePolicy({}, { exe: 'other.exe', title: 'DeepSeek Harness - 会话' }, { action: 'click' }).code, 'SENSITIVE_WINDOW_BLOCKED')
+  // A normal app whose window title merely mentions the host is not blocked.
+  assert.equal(evaluatePolicy({}, { exe: 'notepad.exe', title: 'DeepSeek Harness - 记事本' }, { action: 'click' }).allowed, true)
+  // Legacy foreground data without any executable identity still fails safe by title.
+  assert.equal(evaluatePolicy({}, { title: 'DeepSeek Harness - 会话' }, { action: 'click' }).code, 'SENSITIVE_WINDOW_BLOCKED')
 })
 
 test('optional app policies: allowedApps, denyApps and readonly/ask/auto modes', () => {
@@ -1460,7 +1525,7 @@ test('optional app policies: allowedApps, denyApps and readonly/ask/auto modes',
   const chrome = { exe: 'chrome.exe', process: 'Chrome_WidgetWin_1', title: 'Chrome' }
   assert.equal(matchesApp('Doubao.exe', doubao), true)
   assert.equal(matchesApp('doubao', doubao), true)
-  assert.equal(matchesApp('Chrome_WidgetWin_1', doubao), true)
+  assert.equal(matchesApp('Chrome_WidgetWin_1', doubao), false, 'window class is app-chosen and not a trusted app identity')
   assert.equal(matchesApp('*.exe', chrome), true)
   assert.equal(appDisplayName(doubao), 'Doubao.exe')
 
@@ -1491,6 +1556,37 @@ test('optional app policies: allowedApps, denyApps and readonly/ask/auto modes',
   assert.equal(asked.ask, true)
   assert.equal(asked.mode, 'ask')
   assert.equal(evaluatePolicy({}, { exe: 'notepad.exe' }, { action: 'type', text: 'hello' }).ask, false)
+})
+
+test('app policies match executable identity, not title or path substrings', () => {
+  const spoofedTitle = { exe: 'evil.exe', exePath: 'C:\\tmp\\evil.exe', process: 'EvilWindow', title: 'My Chrome helper' }
+  assert.equal(matchesApp('chrome', spoofedTitle), false)
+  assert.equal(matchesApp('My Chrome helper', spoofedTitle), false, 'a full title is not an app identity either')
+  assert.equal(evaluatePolicy({ allowedApps: ['chrome'] }, spoofedTitle, { action: 'click' }).code, 'APP_POLICY_BLOCKED')
+  assert.equal(evaluatePolicy({ appPolicies: { 'Chrome': 'readonly' } }, spoofedTitle, { action: 'click' }).allowed, true)
+
+  const evilTarget = { exe: 'explorer.exe', title: 'Explorer' }
+  assert.equal(
+    evaluatePolicy({ allowedApps: ['notepad'] }, evilTarget, { action: 'open', text: 'C:\\tmp\\notepad-evil.exe' }).code,
+    'APP_POLICY_BLOCKED',
+  )
+  assert.equal(
+    evaluatePolicy({ allowedApps: ['notepad'] }, evilTarget, { action: 'open', text: 'notepad' }).allowed,
+    true,
+  )
+
+  const fakeDoubao = { exe: 'evil.exe', title: '豆包' }
+  const realDoubao = { exe: 'Doubao.exe', title: '豆包' }
+  assert.equal(evaluatePolicy({ allowedApps: ['豆包'] }, fakeDoubao, { action: 'click' }).code, 'APP_POLICY_BLOCKED')
+  assert.equal(evaluatePolicy({ allowedApps: ['豆包'] }, realDoubao, { action: 'click' }).allowed, true)
+  assert.equal(evaluatePolicy({ allowedApps: ['Doubao'] }, realDoubao, { action: 'click' }).allowed, true)
+  assert.equal(evaluatePolicy({ allowedApps: ['*.exe'] }, { exe: 'anything.exe', title: 'x' }, { action: 'click' }).allowed, true)
+
+  const spoofedClass = { exe: 'evil.exe', exePath: 'C:\\tmp\\evil.exe', process: 'notepad', title: '记事本' }
+  assert.equal(matchesApp('notepad', spoofedClass), false, 'a spoofed window class must not satisfy an allowlist')
+  assert.equal(matchesApp('Chrome_WidgetWin_1', spoofedClass), false)
+  assert.equal(evaluatePolicy({ allowedApps: ['notepad'] }, spoofedClass, { action: 'click', x: 1, y: 1 }).code, 'APP_POLICY_BLOCKED')
+  assert.equal(evaluatePolicy({ denyApps: ['notepad'] }, spoofedClass, { action: 'click', x: 1, y: 1 }).allowed, true)
 })
 
 test('password field detection, redaction and safe navigation keys', () => {
@@ -1661,7 +1757,7 @@ test('zoomTo validates text/id and magnifies a padded region around the resolved
   const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
   guard.dataDir = dir
   guard.observation = {
-    id: 'obs_zoomto', window: '100', title: 'Test Window',
+    id: 'obs_zoomto', window: '100', title: 'Test Window', expiresAt: guard.now() + 60000,
     items: [{ id: 2, name: '发送', role: 'button', x: 860, y: 900, w: 40, h: 30, invoke: true }],
   }
   const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
@@ -1817,7 +1913,7 @@ test('recorded workflow drafts: save, rename, add variables, replay with OCR/vis
   rec.addCall({
     beforeObs: obs, afterObs, trace: [
       { action: 'click', step: { action: 'click', x: 820, y: 910, effect: 'none', token: 'e1_1' }, item: { name: '发送', role: 'button', automationId: 'btnSend', x: 800, y: 900, w: 50, h: 30, invoke: true, source: 'uia' } },
-      { action: 'type', step: { action: 'type', text: 'hello', effect: 'none' }, item: null },
+      { action: 'type', step: { action: 'type', text: 'hello', effect: 'none' }, item: { name: '输入框', role: 'edit' } },
     ],
   })
   const saved = saveWorkflowDraft(dir, rec.build())
@@ -1843,7 +1939,8 @@ test('recorded workflow drafts: save, rename, add variables, replay with OCR/vis
   const guard = {
     observation: null, ocr: null,
     async map() {
-      return { window: '100', title: '豆包', items: [{ name: '发送', role: 'button', automationId: 'btnSend', x: 800, y: 900, w: 50, h: 30, invoke: true, target: { window: '100' } }] }
+      guard.observation = { window: '100', title: '豆包', items: [inputField('100'), { name: '发送', role: 'button', automationId: 'btnSend', x: 800, y: 900, w: 50, h: 30, invoke: true, target: { window: '100' } }] }
+      return guard.observation
     },
     async refreshOcr() { return null },
   }
@@ -1869,7 +1966,7 @@ test('recorded workflow drafts: save, rename, add variables, replay with OCR/vis
   const calls2 = []
   const guard2 = {
     observation: null, ocr: null,
-    async map() { return { window: '100', title: '豆包', items: [] } },
+    async map() { guard2.observation = { window: '100', title: '豆包', items: [inputField('100')] }; return guard2.observation },
     async refreshOcr() {
       guard2.ocr = { window: '100', lines: [{ name: '发送', role: 'ocr-text', x: 150, y: 250, w: 60, h: 20, target: { window: '100' } }] }
       return guard2.ocr
@@ -1906,7 +2003,7 @@ test('recorded workflow drafts: save, rename, add variables, replay with OCR/vis
   const calls4 = []
   const guard4 = {
     observation: null, ocr: null,
-    async map() { return { window: '100', title: '豆包', items: [] } },
+    async map() { guard4.observation = { window: '100', title: '豆包', items: [inputField('100')] }; return guard4.observation },
     async refreshOcr() { guard4.ocr = { window: '100', lines: [] }; return guard4.ocr },
   }
   const runStep4 = async (step) => {
@@ -1989,14 +2086,18 @@ test('rich workflow replay runs end-to-end through Engine.runCommand (waitFor, g
       version: 2, name: 'real-flow', draft: false, goal: '', windowTitle: 'Test Window',
       steps: [
         { action: 'click', effect: 'none', windowTitle: 'Test Window', selector: { name: 'Save', role: 'button' }, coords: { x: 440, y: 215 }, expect: { stable: true } },
-        { action: 'type', effect: 'none', windowTitle: 'Test Window', text: 'abc', expect: { stable: true } },
+        { action: 'type', effect: 'none', windowTitle: 'Test Window', text: 'abc', selector: { name: 'Input', role: 'edit' }, expect: { stable: true } },
         { action: 'press', effect: 'none', windowTitle: 'Test Window', text: 'enter', expect: { stable: true } },
       ],
     },
   }
   writeFileSync(join(dir, 'workflows.json'), JSON.stringify(stored))
   const driver = mockDriver()
+  driver.items.push({ name: 'Input', role: 'edit', x: 120, y: 160, w: 220, h: 32, focused: true, target: { window: '100' } })
   driver.snap = async () => ({ jpeg: Buffer.from('stable-frame') })
+  // Replay runs multiple steps with real waits; keep the mock activity idle so
+  // a slow test host cannot be mistaken for a user takeover mid-workflow.
+  driver.idleMs = 600000
   const { engine } = makeEngine({ driver, review: 'never', dir })
   const out = await engine.runCommand('run workflow real-flow')
   assert.equal(out.matched, true)
@@ -2174,16 +2275,16 @@ test('variable binding degrades later title expectations that contain the origin
     search: {
       version: 2, name: 'search', draft: false, goal: '', windowTitle: '浏览器',
       steps: [
-        { action: 'type', effect: 'none', windowTitle: '浏览器', text: 'cats', field: 'query', expect: { stable: true } },
+        { action: 'type', effect: 'none', windowTitle: '浏览器', text: 'cats', field: 'query', selector: INPUT_SELECTOR, expect: { stable: true } },
         { action: 'press', effect: 'none', windowTitle: '浏览器', text: 'enter', expect: { title: 'cats - 搜索' } },
-        { action: 'type', effect: 'none', windowTitle: '浏览器', text: 'done', expect: { stable: true } },
+        { action: 'type', effect: 'none', windowTitle: '浏览器', text: 'done', selector: INPUT_SELECTOR, expect: { stable: true } },
       ],
       fields: ['query'],
     },
   }))
   const guard = {
     observation: null, ocr: null,
-    async map() { return { window: '100', title: '浏览器', items: [] } },
+    async map() { guard.observation = { window: '100', title: '浏览器', items: [inputField('100')] }; return guard.observation },
     async refreshOcr() { return { lines: [] } },
   }
   const waits = []
@@ -2373,11 +2474,11 @@ test('single-variable workflow accepts documented named "with field=value" form 
   const dir = mkdtempSync(join(tmpdir(), 'wf-single-named-'))
   saveWorkflowDraft(dir, {
     version: 2, name: 'single-input', goal: 'x',
-    steps: [{ action: 'type', text: 'cats', field: 'query', effect: 'none', expect: { stable: true } }],
+    steps: [{ action: 'type', text: 'cats', field: 'query', effect: 'none', selector: INPUT_SELECTOR, expect: { stable: true } }],
   })
   const types = []
   const runStep = async (step) => { if (step.action === 'type') types.push(step.text); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } }
-  const guard = { observation: { window: '1', title: 'app', items: [] }, ocr: null, async map() { return guard.observation }, async refreshOcr() { return { lines: [] } } }
+  const guard = { observation: { window: '1', title: 'app', items: [inputField('1')] }, ocr: null, async map() { return guard.observation }, async refreshOcr() { return { lines: [] } } }
   await workflow('run workflow single-input with query=dogs', { directory: dir, guard, runStep, check: () => {} })
   assert.equal(types.pop(), 'dogs')
   await workflow('run workflow single-input with a=b', { directory: dir, guard, runStep, check: () => {} })
@@ -2708,11 +2809,11 @@ test('variable binding degrades exact one-character expectations from the origin
   saveWorkflowDraft(dir, {
     version: 2, name: 'onechar', goal: 'x', windowTitle: '搜索',
     steps: [
-      { action: 'type', text: 'a', field: 'query', effect: 'none', windowTitle: '搜索', windowId: '100', expect: { stable: true } },
+      { action: 'type', text: 'a', field: 'query', effect: 'none', windowTitle: '搜索', windowId: '100', selector: INPUT_SELECTOR, expect: { stable: true } },
       { action: 'press', text: 'enter', effect: 'send', windowTitle: '搜索', windowId: '100', expect: { text: 'a', ocr: true } },
     ],
   })
-  const guard = { observation: null, ocr: null, async map() { guard.observation = { window: '100', title: '搜索', items: [] }; return guard.observation }, async refreshOcr() { return { lines: [] } } }
+  const guard = { observation: null, ocr: null, async map() { guard.observation = { window: '100', title: '搜索', items: [inputField('100')] }; return guard.observation }, async refreshOcr() { return { lines: [] } } }
   const waits = []
   const runStep = async (step) => {
     if (step.action === 'waitFor') waits.push(step.expect)
@@ -2756,7 +2857,7 @@ test('recorder keeps input values beyond char 60 in title expectations so variab
   const rec = new WorkflowRecorder({ goal: 'search cats' })
   rec.addCall({
     beforeObs, afterObs,
-    trace: [{ action: 'type', step: { action: 'type', text: 'cats', effect: 'none' }, item: null }],
+    trace: [{ action: 'type', step: { action: 'type', text: 'cats', effect: 'none' }, item: { name: '输入框', role: 'edit' } }],
   })
   const draft = rec.build()
   assert.equal(draft.steps[0].expect.title, title)
@@ -2764,7 +2865,7 @@ test('recorder keeps input values beyond char 60 in title expectations so variab
   await workflow('name workflow ' + saved.name + ' search-title', { directory: dir })
   await workflow('set workflow search-title input 1 query', { directory: dir })
   const waits = []
-  const guard = { observation: null, ocr: null, async map() { return { window: '1', title: 'app', items: [] } } }
+  const guard = { observation: null, ocr: null, async map() { guard.observation = { window: '1', title: 'app', items: [inputField('1')] }; return guard.observation } }
   await workflow('run workflow search-title with query=dogs', {
     directory: dir, guard, check: () => {},
     runStep: async (step) => { if (step.action === 'waitFor') waits.push(step.expect); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } },
@@ -3005,12 +3106,12 @@ test('variable binding degrades a longer expectation containing a single-char or
   saveWorkflowDraft(dir, {
     version: 2, name: 'onechar-token', draft: false, goal: 'x',
     steps: [
-      { action: 'type', text: 'a', field: 'query', effect: 'none', expect: { stable: true } },
+      { action: 'type', text: 'a', field: 'query', effect: 'none', selector: INPUT_SELECTOR, expect: { stable: true } },
       { action: 'press', text: 'enter', effect: 'none', expect: { text: '搜索 a', ocr: true } },
     ],
   })
   const waits = []
-  const guard = { observation: null, ocr: null, async map() { return { window: '1', title: 'app', items: [] } } }
+  const guard = { observation: null, ocr: null, async map() { return { window: '1', title: 'app', items: [inputField('1')] } } }
   await workflow('run workflow onechar-token with query=b', {
     directory: dir, guard, check: () => {},
     runStep: async (step) => { if (step.action === 'waitFor') waits.push(step.expect); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } },
@@ -3024,12 +3125,12 @@ test('variable binding does not degrade unrelated text that merely contains a si
   saveWorkflowDraft(dir, {
     version: 2, name: 'onechar-unrelated', draft: false, goal: 'x',
     steps: [
-      { action: 'type', text: 'a', field: 'query', effect: 'none', expect: { stable: true } },
+      { action: 'type', text: 'a', field: 'query', effect: 'none', selector: INPUT_SELECTOR, expect: { stable: true } },
       { action: 'press', text: 'enter', effect: 'none', expect: { text: 'data', ocr: true } },
     ],
   })
   const waits = []
-  const guard = { observation: null, ocr: null, async map() { return { window: '1', title: 'app', items: [] } } }
+  const guard = { observation: null, ocr: null, async map() { return { window: '1', title: 'app', items: [inputField('1')] } } }
   await workflow('run workflow onechar-unrelated with query=b', {
     directory: dir, guard, check: () => {},
     runStep: async (step) => { if (step.action === 'waitFor') waits.push(step.expect); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } },
@@ -3123,6 +3224,62 @@ test('browser_ref sensitive flag is preserved in execution trace and skipped by 
   assert.equal(rec.steps.length, 0, 'sensitive browser targets must never be recorded')
 })
 
+test('browser_text/browserText precedence and browser_ref clearing agree between validation and engine', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  driver.uia = async () => []
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const looked = []
+  const typed = []
+  const browser = {
+    enabled: true,
+    async attachForForeground() { return {} },
+    current() { return { observationId: 'obs1' } },
+    resolveRef(ref) { return { item: { ref, name: '搜索框', role: 'textbox' } } },
+    findRefByText(text) { looked.push(text); return { ref: 'b1_3', name: '搜索框', role: 'textbox' } },
+    async typeRef(ref, text) { typed.push([ref, text]) },
+  }
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false, browser })
+  await engine.runSteps(
+    [{ action: 'type', text: '', browser_text: '搜索框', browserText: '   ', effect: 'none' }],
+    { skipReview: true, verify: false },
+  )
+  assert.deepEqual(looked, ['搜索框'], 'snake_case browser_text wins consistently in validation and execution')
+  assert.deepEqual(typed[0], ['b1_3', ''], 'empty text clears the browser DOM field')
+  await engine.runSteps(
+    [{ action: 'type', text: '', browser_ref: 'b1_3', effect: 'none' }],
+    { skipReview: true, verify: false },
+  )
+  assert.deepEqual(typed[1], ['b1_3', ''], 'browser_ref also allows clearing via empty type text')
+})
+
+test('explicit OCR action clears stale guard.ocr on browser DOM and unavailable early returns', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const oldOcr = {
+    at: performance.now(), window: '100', title: 'Test Window', screenKey: '0,0,1000,1000',
+    lines: [{ name: '旧文字', role: 'ocr-text', x: 100, y: 100, w: 50, h: 20 }],
+  }
+  guard.ocr = oldOcr
+  const browser = {
+    enabled: true,
+    async attachForForeground() { return {} },
+    current() { return { page: { text: 'Page DOM text' } } },
+  }
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false, browser })
+  const out = await engine.perform({ action: 'ocr', effect: 'none' })
+  assert.match(out, /Browser page text/)
+  assert.equal(guard.ocr, null, 'DOM OCR early return must drop previous Windows OCR cache')
+  guard.ocr = oldOcr
+  engine.browser = { enabled: false }
+  const out2 = await engine.perform({ action: 'ocr', effect: 'none' })
+  assert.match(out2, /Screen OCR is not available/)
+  assert.equal(guard.ocr, null, 'unavailable OCR early return must drop previous cache')
+})
+
 test('browser click-by-text preserves sensitive flag in trace and skips recording', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
   const driver = mockDriver()
@@ -3196,14 +3353,14 @@ test('variable binding keeps an earlier stale expectation match after checking l
   saveWorkflowDraft(dir, {
     version: 2, name: 'multi-input', draft: false, goal: 'x',
     steps: [
-      { action: 'type', text: 'a', field: 'one', effect: 'none', windowTitle: 'app', windowId: '1', expect: { stable: true } },
-      { action: 'type', text: 'zz', field: 'two', effect: 'none', windowTitle: 'app', windowId: '1', expect: { stable: true } },
+      { action: 'type', text: 'a', field: 'one', effect: 'none', windowTitle: 'app', windowId: '1', selector: INPUT_SELECTOR, expect: { stable: true } },
+      { action: 'type', text: 'zz', field: 'two', effect: 'none', windowTitle: 'app', windowId: '1', selector: INPUT_SELECTOR, expect: { stable: true } },
       { action: 'press', text: 'enter', effect: 'none', windowTitle: 'app', windowId: '1', expect: { text: '搜索 a', ocr: true } },
     ],
   })
   const waits = []
   const guard = {
-    observation: { window: '1', title: 'app', items: [] }, ocr: null,
+    observation: { window: '1', title: 'app', items: [inputField('1')] }, ocr: null,
     async map() { return guard.observation },
     async refreshOcr() { return { lines: [] } },
   }
@@ -3268,10 +3425,10 @@ test('single-variable named input keeps commas and equals signs in the literal v
   const dir = mkdtempSync(join(tmpdir(), 'wf-single-comma-'))
   saveWorkflowDraft(dir, {
     version: 2, name: 'single-comma', goal: 'x',
-    steps: [{ action: 'type', text: 'cats', field: 'query', effect: 'none', windowTitle: 'app', windowId: '1', expect: { stable: true } }],
+    steps: [{ action: 'type', text: 'cats', field: 'query', effect: 'none', windowTitle: 'app', windowId: '1', selector: INPUT_SELECTOR, expect: { stable: true } }],
   })
   const types = []
-  const guard = { observation: { window: '1', title: 'app', items: [] }, ocr: null, async map() { return guard.observation }, async refreshOcr() { return { lines: [] } } }
+  const guard = { observation: { window: '1', title: 'app', items: [inputField('1')] }, ocr: null, async map() { return guard.observation }, async refreshOcr() { return { lines: [] } } }
   const runStep = async (step) => { if (step.action === 'type') types.push(step.text); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } }
   await workflow('run workflow single-comma with query=hello, b=2', { directory: dir, guard, runStep, check: () => {} })
   assert.equal(types.pop(), 'hello, b=2')
@@ -3301,12 +3458,12 @@ test('multi-variable named input keeps unknown name=value text inside a field va
   saveWorkflowDraft(dir, {
     version: 2, name: 'multi-named-comma', goal: 'x',
     steps: [
-      { action: 'type', text: 'cats', field: 'one', effect: 'none', windowTitle: 'app', windowId: '1', expect: { stable: true } },
-      { action: 'type', text: 'dogs', field: 'two', effect: 'none', windowTitle: 'app', windowId: '1', expect: { stable: true } },
+      { action: 'type', text: 'cats', field: 'one', effect: 'none', windowTitle: 'app', windowId: '1', selector: INPUT_SELECTOR, expect: { stable: true } },
+      { action: 'type', text: 'dogs', field: 'two', effect: 'none', windowTitle: 'app', windowId: '1', selector: INPUT_SELECTOR, expect: { stable: true } },
     ],
   })
   const types = []
-  const guard = { observation: { window: '1', title: 'app', items: [] }, ocr: null, async map() { return guard.observation }, async refreshOcr() { return { lines: [] } } }
+  const guard = { observation: { window: '1', title: 'app', items: [inputField('1')] }, ocr: null, async map() { return guard.observation }, async refreshOcr() { return { lines: [] } } }
   const runStep = async (step) => { if (step.action === 'type') types.push(step.text); return { result: step.action === 'waitFor' ? 'waitFor satisfied' : 'Done' } }
   await workflow('run workflow multi-named-comma with one=hello, note=1, two=world', { directory: dir, guard, runStep, check: () => {} })
   assert.deepEqual(types, ['hello, note=1', 'world'])
@@ -3331,10 +3488,40 @@ test('regionPx rejects non-numeric drag coordinates instead of returning NaN', (
   assert.equal(guard.regionPx({ action: 'drag', x: 'bad', y: 10, w: 20, h: 30 }), null)
 })
 
+test('OCR cache reuse fails closed when the cached title proof is missing or changed', async () => {
+  const driver = {}
+  let calls = 0
+  driver.foreground = async () => ({ hwnd: '100', title: 'New Title' })
+  driver.ocr = async () => { calls++; return { lines: [{ text: 'Fresh', x: 10, y: 10, w: 80, h: 20 }] } }
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.ocr = { window: '100', screenKey: '0,0,1000,1000', at: guard.now(), lines: [{ name: 'Old' }] }
+  const refreshed = await guard.refreshOcr()
+  assert.equal(calls, 1, 'a cache without a title must not be reused after a title change')
+  assert.equal(refreshed.title, 'New Title')
+  const reused = await guard.refreshOcr()
+  assert.equal(reused, refreshed)
+  assert.equal(calls, 1, 'matching window + title + screen + TTL may reuse the fresh cache')
+  guard.ocr.title = ''
+  await guard.refreshOcr()
+  assert.equal(calls, 2, 'an empty cached title must not reuse OCR on a titled window')
+})
+
+test('observation expiry and timestamp checks fail closed when time fields are missing', async () => {
+  const driver = mockDriver()
+  driver.foreground = async () => ({ hwnd: '100', title: 'app' })
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0, now: () => 50000 })
+  const base = { id: 'obs_bad', window: '100', title: 'app', items: [{ id: 1, name: '发送', token: 'e1_1' }] }
+  guard.observation = { ...base, at: 50000 }
+  assert.throws(() => guard.resolveToken('e1_1'), (e) => e.code === 'STALE_OBSERVATION' && /no valid expiry/.test(e.message))
+  assert.throws(() => guard.resolveId(1), (e) => e.code === 'STALE_OBSERVATION' && /no valid expiry/.test(e.message))
+  await assert.rejects(() => guard.verifyObservation({ ...base, expiresAt: 60000 }), (e) => e.code === 'STALE_OBSERVATION' && /timestamp is invalid/.test(e.message))
+  await assert.rejects(() => guard.verifyObservation({ ...base, at: 60000, expiresAt: 70000 }), (e) => e.code === 'STALE_OBSERVATION' && /expired/.test(e.message))
+})
+
 test('findLabel accepts OCR lines when window handle type differs from the observation', () => {
   const guard = new Guard({ driver: mockDriver(), bounds: BOUNDS, review: 'never', settle: 0 })
-  guard.ocr = { window: '100', at: Date.now(), lines: [{ name: '确定', role: 'ocr-text', x: 10, y: 20, w: 40, h: 20 }] }
-  const hit = guard.findLabel('确定', { window: 100, items: [] })
+  guard.ocr = { window: '100', title: 'app', at: Date.now(), lines: [{ name: '确定', role: 'ocr-text', x: 10, y: 20, w: 40, h: 20 }] }
+  const hit = guard.findLabel('确定', { window: 100, title: 'app', items: [] })
   assert.equal(hit?.name, '确定')
 })
 
@@ -3344,7 +3531,7 @@ test('OCR cache reuses and hints entries when window handles differ only by type
   driver.foreground = async () => ({ hwnd: 100, title: 'app' })
   driver.ocr = async () => { ocrCalls += 1; return { lines: [] } }
   const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
-  const cached = { window: '100', screenKey: '0,0,1000,1000', at: Date.now(), lines: [{ name: '确定' }] }
+  const cached = { window: '100', title: 'app', screenKey: '0,0,1000,1000', at: Date.now(), lines: [{ name: '确定' }] }
   guard.ocr = cached
   assert.equal(await guard.refreshOcr(), cached, 'fresh cache for the same hwnd should be reused')
   assert.equal(ocrCalls, 0)
@@ -3358,6 +3545,24 @@ test('OCR cache reuses and hints entries when window handles differ only by type
   const refreshed = await guard.refreshOcr()
   assert.equal(ocrCalls, 1, 'OCR cache must not be reused when both window ids are missing')
   assert.notEqual(refreshed, cached)
+})
+
+test('ocrHint fails closed when the OCR cache has no matching title proof', () => {
+  const guard = new Guard({
+    driver: mockDriver(),
+    bounds: BOUNDS, review: 'never', settle: 0, now: () => 50000,
+  })
+  const lines = [{ name: '确定', role: 'ocr-text', x: 10, y: 20, w: 40, h: 20 }]
+  guard.observation = { window: '100', title: '登录', items: [] }
+  guard.ocr = { window: '100', title: '', at: 49000, lines }
+  assert.equal(guard.ocrHint(), null, 'empty cached title must not match a non-empty live title')
+  delete guard.ocr.title
+  assert.equal(guard.ocrHint(), null, 'missing cached title must not skip title verification')
+  guard.ocr.title = '登录'
+  assert.equal(guard.ocrHint()?.window, '100')
+  guard.observation = { window: '100', title: '', items: [] }
+  guard.ocr.title = ''
+  assert.equal(guard.ocrHint()?.window, '100', 'an untitled window still matches its own empty-title OCR cache')
 })
 
 test('waitFor change ignores a region with non-numeric coordinates', async () => {

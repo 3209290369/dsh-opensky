@@ -2,10 +2,10 @@
 // no window changes. Only reads state and captures screenshots.
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { statSync, rmSync } from 'node:fs'
+import { mkdtempSync, statSync, rmSync } from 'node:fs'
 import { WindowsDriver } from '../driver.js'
 
-const dataDir = join(tmpdir(), 'dsh-opensky-smoke')
+const dataDir = mkdtempSync(join(tmpdir(), 'dsh-opensky-smoke-'))
 const driver = new WindowsDriver({ dataDir })
 const t0 = performance.now()
 try {
@@ -25,12 +25,11 @@ try {
   const rect = { x: Math.round(frame.width / 4), y: Math.round(frame.height / 4), w: 200, h: 200 }
   console.log('patch diff', JSON.stringify(await driver.compare(frame.png, frame2.png, rect)))
   const cur = await driver.cursor()
-  await driver.move(cur.x, cur.y)
-  console.log('cursor round-trip', JSON.stringify(cur), JSON.stringify(await driver.cursor()))
+  if (!Number.isFinite(cur.x) || !Number.isFinite(cur.y)) throw Error('invalid cursor')
   const items = await driver.uia({ maxItems: 8 })
-  console.log('uia items', items.length, JSON.stringify(items.slice(0, 5)))
+  console.log('uia items', items.length)
   const focus = await driver.focus()
-  console.log('focus', JSON.stringify(focus).slice(0, 400))
+  console.log('focus available:', !!focus)
   // Dry-run the input RPC paths (parsed and validated in PowerShell, nothing injected).
   await driver.call('move', { x: cur.x, y: cur.y, dry: true })
   await driver.call('click', { x: cur.x, y: cur.y, right: false, count: 2, dry: true })

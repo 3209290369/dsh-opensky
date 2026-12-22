@@ -39,14 +39,14 @@ test('applyProgress turns thinking / call-start / round events into HUD state', 
   let patch = applyProgress(ui, { type: 'thinking', round: 1, reasoning: '先打开豆包，再输入消息。', text: '' })
   assert.equal(patch.phase, 'thinking')
   assert.equal(patch.round, 1)
-  assert.match(patch.thought, /先打开豆包/)
+  assert.doesNotMatch(JSON.stringify(patch), /先打开豆包/)
   patch = applyProgress(ui, { type: 'call-start', round: 1, steps: ['click', 'type'] })
   assert.equal(patch.phase, 'acting')
-  assert.equal(patch.action, 'click → type')
+  assert.equal(patch.action, '点击 → 输入')
   assert.equal(patch.thought, ui.thought, 'thought is preserved while acting')
   patch = applyProgress(ui, { type: 'round', round: 1, say: '', calls: [{ result: 'Clicked 发送' }] })
   assert.equal(patch.phase, 'thinking')
-  assert.match(patch.action, /Clicked 发送/)
+  assert.match(patch.action, /操作结果/)
   patch = applyProgress(ui, { type: 'round', round: 2, say: '已经发送完成', calls: [] })
   assert.equal(patch.phase, 'done')
   assert.equal(patch.thought, '已经发送完成')
@@ -68,14 +68,14 @@ test('HUD helper writes state, receives an independent stop, and returns a takeo
   assert.match(payload, /takeover-[a-z0-9-]+-state\.json/)
 
   helper.begin('帮我在豆包发一条消息')
-  helper.update({ phase: 'acting', round: 2, thought: '正在输入', action: 'click → type' }, true)
+  helper.update({ phase: 'acting', round: 2, thought: '正在输入', action: '点击 → 输入' }, true)
   const paths = helper.paths
   let saved = JSON.parse(readFileSync(paths.state, 'utf8'))
   assert.equal(saved.active, true)
   assert.equal(saved.goal, '帮我在豆包发一条消息')
   assert.equal(saved.phase, 'acting')
   assert.equal(saved.round, 2)
-  assert.equal(saved.action, 'click → type')
+  assert.equal(saved.action, '点击 → 输入')
   assert.ok(saved.startedAt > 0)
 
   // Simulate the separate PowerShell process writing the stop file on Esc.
@@ -198,6 +198,23 @@ test('helper cleans IPC files when spawn throws or returns no child', async () =
   assert.equal(await empty.start(), false)
   assert.equal(empty.started, false)
   assert.equal(existsSync(empty.paths.state), false)
+})
+
+test('takeover.ps1 HUD double-buffers paints and repaints only when visible state changes', () => {
+  const src = readFileSync(new URL('../scripts/takeover.ps1', import.meta.url), 'utf8')
+  assert.match(src, /function Enable-DoubleBuffered/)
+  assert.match(src, /ControlStyles\]::OptimizedDoubleBuffer/)
+  assert.match(src, /ControlStyles\]::AllPaintingInWmPaint/)
+  assert.match(src, /Enable-DoubleBuffered \$hud/)
+  assert.match(src, /function Get-HudSignature/)
+  const timer = src.slice(src.indexOf('$timer.Add_Tick'))
+  assert.match(timer, /\$sig = Get-HudSignature \$parsed/)
+  assert.match(timer, /if \(\$sig -ne \$script:lastPaintSig\) \{[\s\S]*?\$hud\.Invalidate\(\)/)
+  assert.equal(
+    (timer.match(/\$hud\.Invalidate\(\)/g) || []).length,
+    2,
+    'timer only invalidates for a hotkey stop or a changed displayed state',
+  )
 })
 
 test('takeover.ps1 selftest renders HUD and takeover panel PNGs', { skip: process.platform !== 'win32' }, async () => {

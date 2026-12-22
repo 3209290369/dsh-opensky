@@ -9,7 +9,7 @@
 // ctx.llm.stream.
 import http from 'node:http'
 import https from 'node:https'
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -21,6 +21,13 @@ function agentFor(protocol) {
     agents.set(protocol, protocol === 'https:' ? new https.Agent(opts) : new http.Agent(opts))
   }
   return agents.get(protocol)
+}
+
+// Provider-supplied tool block indexes must be non-negative integers. Negative
+// or fractional values would otherwise pass through `2 + index` in the stream
+// adapters and collide with the live runner's reserved text/reasoning blocks.
+function validToolIndex(value) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
 }
 
 function stripQuotes(raw) {
@@ -108,30 +115,15 @@ export function parseProviderFromPatch(yaml, providerId) {
 }
 
 /** Profile directories to scan, the one this host was launched with first. */
-export function profileDirs(home = homedir()) {
-  const dirs = []
-  // setup.js accepts DSH_PROFILE_DIR for non-default profiles; direct provider
-  // lookup must honor the same override before falling back to discovery.
-  if (process.env.DSH_PROFILE_DIR) {
-    const custom = resolve(process.env.DSH_PROFILE_DIR)
-    if (existsSync(custom)) dirs.push(custom)
-  }
-  // The profile that installed/loaded this plugin is the user's active one;
-  // scan it first so the same provider id in another profile cannot override
-  // the protocol/baseURL/route actually in use.
-  try {
-    const here = dirname(fileURLToPath(import.meta.url))
-    const m = /^(.*[\\/]profiles[\\/][^\\/]+)[\\/]/.exec(here)
-    if (m && existsSync(m[1])) dirs.push(m[1])
-  } catch {}
-  for (const a of process.argv ?? []) {
-    if (typeof a === 'string' && /[\\/]profiles[\\/][^\\/]+$/.test(a) && existsSync(join(a, 'cordis.patch.yml'))) dirs.push(a)
-  }
-  const root = join(home, '.dsh', 'profiles')
-  try {
-    for (const p of readdirSync(root)) dirs.push(join(root, p))
-  } catch {}
-  return [...new Set(dirs)]
+// Never send a screenshot to a same-named provider in another profile.
+// Without an unambiguous local route, createFastClient falls back to DSH.
+export function profileDirs() {
+  if (process.env.DSH_PROFILE_DIR) return [resolve(process.env.DSH_PROFILE_DIR)]
+  const here = dirname(fileURLToPath(import.meta.url))
+  if (/[\\/]vendor[\\/]dsh-opensky$/i.test(here)) return [dirname(dirname(here))]
+  const dirs = (process.argv ?? []).filter(a => typeof a === 'string' &&
+    /[\\/]profiles[\\/][^\\/]+$/.test(a) && existsSync(join(a, 'cordis.patch.yml')))
+  return dirs.length === 1 ? dirs : []
 }
 
 /** Find the `llm-pi-ai` provider route declaration for `providerId`. */
@@ -375,6 +367,18 @@ export class FastOpenAIClient {
       throw err
     }
     try {
+      // Some OpenAI-compatible gateways omit tool_calls[].index on follow-up
+      // deltas (or on the first delta). Track call identities so parallel tool
+      // calls do not all collapse onto index 0 and concatenate their arguments.
+      const toolIndexById = new Map()
+      const usedToolIndices = new Set()
+      let currentToolIndex = null
+      const allocToolIndex = () => {
+        let i = 0
+        while (usedToolIndices.has(i)) i++
+        usedToolIndices.add(i)
+        return i
+      }
       for await (const data of sseData(res, onFirstByte)) {
         if (data === '[DONE]') { yield { type: 'done' }; continue }
         let json
@@ -391,10 +395,31 @@ export class FastOpenAIClient {
           if (typeof delta.content === 'string' && delta.content) yield { type: 'text', text: delta.content }
           if (Array.isArray(delta.tool_calls)) {
             for (const tc of delta.tool_calls) {
+              const callId = tc.id || ''
+              const explicitIndex = validToolIndex(tc.index)
+              let index
+              if (explicitIndex != null) {
+                index = explicitIndex
+                usedToolIndices.add(index)
+                if (callId) toolIndexById.set(callId, index)
+                currentToolIndex = index
+              } else if (callId) {
+                if (toolIndexById.has(callId)) index = toolIndexById.get(callId)
+                else {
+                  index = allocToolIndex()
+                  toolIndexById.set(callId, index)
+                }
+                currentToolIndex = index
+              } else if (currentToolIndex != null) {
+                index = currentToolIndex
+              } else {
+                index = allocToolIndex()
+                currentToolIndex = index
+              }
               yield {
                 type: 'tool',
-                index: typeof tc.index === 'number' ? tc.index : 0,
-                id: tc.id || '',
+                index,
+                id: callId,
                 name: tc.function?.name || '',
                 argumentsDelta: typeof tc.function?.arguments === 'string' ? tc.function.arguments : '',
               }
@@ -427,6 +452,7 @@ export class FastOpenAIClient {
     const toolStarted = new Set()
     try {
       for await (const ev of this.events({ messages, tools, signal, imageData })) {
+        if (sawFinishEvent && ev.type !== 'done') throw Error('Unexpected gateway output after finish_reason')
         if (ev.type === 'reasoning') {
           if (!reasoningStarted) { reasoningStarted = true; onFirstChunk?.(); yield { type: 'block-start', index: 0, blockType: 'reasoning' } }
           yield { type: 'reasoning-delta', index: 0, text: ev.text }
@@ -445,7 +471,9 @@ export class FastOpenAIClient {
           sawFinishEvent = true
           const rawFinish = String(ev.finishReason || '')
           finishRaw = rawFinish
-          finishKind = FINISH_KINDS[rawFinish.toLowerCase()] || rawFinish
+          // Fail closed on non-standard finish reasons: only known normal
+          // completions may lead to executing collected tool calls.
+          finishKind = FINISH_KINDS[rawFinish.toLowerCase()] || 'error'
         } else if (ev.type === 'done') {
           sawDone = true
         }
@@ -584,6 +612,7 @@ const GEMINI_FINISH_KINDS = {
   TOO_MANY_TOOL_CALLS: 'error',
   OTHER: 'error',
 }
+// Unknown finish reasons are fail-closed (mapped to error in stream()).
 
 /**
  * Native Google Gemini API (`api: google-generative-ai` in the DSH profile):
@@ -710,6 +739,7 @@ export class GoogleGenerativeAIClient {
     const toolStarted = new Set()
     try {
       for await (const ev of this.events({ messages, tools, signal, imageData })) {
+        if (sawFinishEvent && ev.type !== 'done') throw Error('Unexpected Gemini output after finishReason')
         if (ev.type === 'reasoning') {
           if (!reasoningStarted) { reasoningStarted = true; onFirstChunk?.(); yield { type: 'block-start', index: 0, blockType: 'reasoning' } }
           yield { type: 'reasoning-delta', index: 0, text: ev.text }
@@ -728,7 +758,7 @@ export class GoogleGenerativeAIClient {
           sawFinishEvent = true
           const raw = String(ev.finishReason || '').toUpperCase()
           finishRaw = raw
-          finishKind = GEMINI_FINISH_KINDS[raw] || 'stop'
+          finishKind = GEMINI_FINISH_KINDS[raw] || 'error'
         } else if (ev.type === 'done') {
           sawDone = true
         }
@@ -913,24 +943,67 @@ export class ResponsesClient {
     let sawTerminal = false
     let finishKind = null
     let finishFailure = null
-    const toolBlocks = new Map() // output_index → { index, id, name, argsLen }
-    const ensureTool = function* (outputIndex, id, name) {
-      let tb = toolBlocks.get(outputIndex)
-      if (!tb) {
-        tb = { index: 2 + (typeof outputIndex === 'number' ? outputIndex : toolBlocks.size), id: id || '', name: name || '', argsLen: 0 }
-        toolBlocks.set(outputIndex, tb)
-        yield { type: 'block-start', index: tb.index, blockType: 'tool-call', id: tb.id || undefined, name: tb.name || undefined }
-      } else {
-        let identityChanged = false
-        if (!tb.id && id) { tb.id = id; identityChanged = true }
-        if (!tb.name && name) { tb.name = name; identityChanged = true }
-        // Some gateways skip response.output_item.added and only reveal the
-        // call_id/name in a later arguments.done / output_item.done event. Emit
-        // a metadata-only delta so the consumer can patch the already-started
-        // tool-call block instead of keeping an empty id/name.
-        if (identityChanged) {
-          yield { type: 'tool-call-delta', index: tb.index, id: tb.id || undefined, name: tb.name || undefined, argumentsDelta: '' }
+    const toolBlocks = new Map() // identity key → { index, id, name, argsLen, closed }
+    const openTools = new Set() // tool blocks not yet closed by output_item.done
+    const usedToolIndices = new Set()
+    let toolCount = 0
+    const allocToolIndex = (outputIndex) => {
+      const output = validToolIndex(outputIndex)
+      let index = output != null ? 2 + output : null
+      if (index == null || usedToolIndices.has(index)) {
+        index = 2 + toolCount
+        while (usedToolIndices.has(index)) index++
+      }
+      usedToolIndices.add(index)
+      toolCount++
+      return index
+    }
+    // Responses events normally carry output_index, but some gateways omit it on
+    // arguments.delta/done or output_item.done. Bind every identity the gateway
+    // gives us (output_index / item.id / call_id) to the same tool block, and
+    // fall back to the currently open tool when an event has no identity at all.
+    // Never key by a bare `undefined`, which would merge parallel tool calls into
+    // one block and concatenate their arguments.
+    const ensureTool = function* ({ outputIndex, itemId = '', callId = '', name = '', fresh = false, finish = false } = {}) {
+      const keys = []
+      const output = validToolIndex(outputIndex)
+      if (output != null) keys.push(`o:${output}`)
+      if (itemId) keys.push(`i:${itemId}`)
+      if (callId) keys.push(`c:${callId}`)
+      let tb = null
+      for (const key of keys) {
+        if (toolBlocks.has(key)) { tb = toolBlocks.get(key); break }
+      }
+      if (!tb && !fresh) {
+        // Only unambiguous late metadata / keyless delta may attach to the
+        // single still-open tool. With several open tools, guessing would mix
+        // parallel calls' arguments; fail closed instead.
+        if (openTools.size > 1) {
+          throw new Error(`Responses stream event is missing tool identity while ${openTools.size} tool calls are open`)
         }
+        if (openTools.size === 1) tb = openTools.values().next().value
+      }
+      if (!tb) {
+        tb = { index: allocToolIndex(outputIndex), id: callId || '', name: name || '', argsLen: 0, closed: false }
+        yield { type: 'block-start', index: tb.index, blockType: 'tool-call', id: tb.id || undefined, name: tb.name || undefined }
+      }
+      for (const key of keys) {
+        if (!toolBlocks.has(key)) toolBlocks.set(key, tb)
+      }
+      if (!tb.closed) openTools.add(tb)
+      let identityChanged = false
+      if (!tb.id && callId) { tb.id = callId; identityChanged = true }
+      if (!tb.name && name) { tb.name = name; identityChanged = true }
+      // Some gateways skip response.output_item.added and only reveal the
+      // call_id/name in a later arguments.done / output_item.done event. Emit
+      // a metadata-only delta so the consumer can patch the already-started
+      // tool-call block instead of keeping an empty id/name.
+      if (identityChanged) {
+        yield { type: 'tool-call-delta', index: tb.index, id: tb.id || undefined, name: tb.name || undefined, argumentsDelta: '' }
+      }
+      if (finish) {
+        tb.closed = true
+        openTools.delete(tb)
       }
       return tb
     }
@@ -940,6 +1013,10 @@ export class ResponsesClient {
         let ev
         try { ev = JSON.parse(data) } catch { continue }
         const type = ev.type
+          if (sawTerminal && (type === 'response.completed' || type === 'response.incomplete' ||
+            type?.startsWith('response.output_') || type?.startsWith('response.function_call_arguments.'))) {
+            throw Error('Unexpected Responses output after terminal event')
+          }
           if (type === 'error' || type === 'response.failed') {
             const msg = ev.message || ev.error?.message || ev.response?.error?.message || 'response failed'
             throw new Error(msg)
@@ -947,17 +1024,17 @@ export class ResponsesClient {
           if (type === 'response.output_item.added' && ev.item?.type === 'function_call') {
             onFirstChunk?.()
             anyEmitted = true
-            yield* ensureTool(ev.output_index, ev.item.call_id, ev.item.name)
+            yield* ensureTool({ outputIndex: ev.output_index, itemId: ev.item.id, callId: ev.item.call_id, name: ev.item.name, fresh: true })
           } else if (type === 'response.function_call_arguments.delta') {
             onFirstChunk?.()
             anyEmitted = true
-            const tb = yield* ensureTool(ev.output_index, '', ev.name)
+            const tb = yield* ensureTool({ outputIndex: ev.output_index, itemId: ev.item_id, callId: ev.call_id, name: ev.name })
             const delta = typeof ev.delta === 'string' ? ev.delta : ''
             if (delta) { tb.argsLen += delta.length; yield { type: 'tool-call-delta', index: tb.index, id: tb.id || undefined, name: tb.name || undefined, argumentsDelta: delta } }
           } else if (type === 'response.function_call_arguments.done') {
             // ev.item_id is the output item id, not the call_id used by
             // function_call_output; never use it as the tool call id.
-            const tb = yield* ensureTool(ev.output_index, '', ev.name)
+            const tb = yield* ensureTool({ outputIndex: ev.output_index, itemId: ev.item_id, callId: ev.call_id, name: ev.name })
             const full = typeof ev.arguments === 'string' ? ev.arguments : ''
             if (full.length > tb.argsLen) {
               anyEmitted = true
@@ -966,7 +1043,7 @@ export class ResponsesClient {
               yield { type: 'tool-call-delta', index: tb.index, id: tb.id || undefined, name: tb.name || undefined, argumentsDelta: delta }
             }
           } else if (type === 'response.output_item.done' && ev.item?.type === 'function_call') {
-            const tb = yield* ensureTool(ev.output_index, ev.item.call_id, ev.item.name)
+            const tb = yield* ensureTool({ outputIndex: ev.output_index, itemId: ev.item.id, callId: ev.item.call_id, name: ev.item.name, finish: true })
             const full = typeof ev.item.arguments === 'string' ? ev.item.arguments : ''
             if (full.length > tb.argsLen) {
               anyEmitted = true
@@ -1037,10 +1114,13 @@ export class ResponsesClient {
  * @param {object} opts.options   stream options (messages, tools, signal, imageData, …)
  * @param {{client:object, provider:string, model:string, reasoningEffort?:string}} opts.primary
  * @param {{client:object, provider:string, model:string, reasoningEffort?:string}|null} [opts.alternate]
+ * @param {Array<{client:object, provider:string, model:string, reasoningEffort?:string}>} [opts.alternates]
+ *        Ordered hedge routes; if one fails before emitting, the next is tried.
  * @param {number} [opts.hedgeMs=6000]  0 disables hedging
  * @param {(info:object)=>void} [opts.onHedge]
+ * @param {(info:object)=>void} [opts.onHedgeError]
  */
-export async function* hedgedStream({ options, primary, alternate = null, hedgeMs = 6000, onHedge, onHedgeError }) {
+export async function* hedgedStream({ options, primary, alternate = null, alternates = null, hedgeMs = 6000, onHedge, onHedgeError }) {
   const source = options.signal
   const NEVER = new Promise(() => {})
   const makeSignal = () => {
@@ -1068,7 +1148,7 @@ export async function* hedgedStream({ options, primary, alternate = null, hedgeM
     const o = { ...options, provider: cand.provider, model: cand.model, signal: ac.signal }
     if (cand.reasoningEffort !== undefined) o.reasoningEffort = cand.reasoningEffort
     const it = cand.client.stream(o)[Symbol.asyncIterator]()
-    const entry = { ac, cleanup, it, kind, name: `${cand.provider}/${cand.model}`, closed: false }
+    const entry = { ac, cleanup, it, kind, name: `${cand.provider}/${cand.model}`, provider: cand.provider, model: cand.model, closed: false }
     opened.push(entry)
     return entry
   }
@@ -1087,6 +1167,9 @@ export async function* hedgedStream({ options, primary, alternate = null, hedgeM
     try { entry.ac.abort() } catch {}
     try { entry.cleanup?.() } catch {}
     try { const r = entry.it.return?.(); r?.catch?.(() => {}) } catch {}
+  }
+  const throwIfAborted = () => {
+    if (source?.aborted) throw source.reason ?? new Error('aborted')
   }
   let first = null
   let second = null
@@ -1111,10 +1194,27 @@ export async function* hedgedStream({ options, primary, alternate = null, hedgeM
         yield raced.r.value
         pending = advance(first)
       } else {
-        if (source?.aborted) throw source.reason ?? new Error('aborted')
-        // Stalled: start the hedge (alternate route, or a fresh retry of primary).
-        second = open(alternate || primary, alternate ? 'alternate' : 'retry')
-        try { onHedge?.({ afterMs: hedgeMs, primary: first.name, hedge: second.name, kind: second.kind }) } catch {}
+        throwIfAborted()
+        // Stalled: start a hedge from the configured alternates, or a fresh
+        // retry of primary when there are none. If an alternate fails before
+        // emitting, try the next alternate instead of abandoning fallback.
+        const candidates = Array.isArray(alternates) && alternates.length
+          ? alternates.filter(Boolean)
+          : alternate ? [alternate] : []
+        let nextAlt = 0
+        const openNext = () => {
+          let cand = primary
+          let kind = 'retry'
+          if (nextAlt < candidates.length) {
+            cand = candidates[nextAlt]
+            kind = 'alternate'
+            nextAlt++
+          }
+          second = open(cand, kind)
+          try { onHedge?.({ afterMs: hedgeMs, primary: first.name, hedge: second.name, kind: second.kind }) } catch {}
+          return second
+        }
+        openNext()
         let firstPending = pending
         let secondPending = advance(second)
         let firstAlive = true
@@ -1122,18 +1222,30 @@ export async function* hedgedStream({ options, primary, alternate = null, hedgeM
         let winner = null
         let lastError = null
         while (!winner) {
+          throwIfAborted()
           const race = await Promise.race([firstPending, secondPending])
+          throwIfAborted()
           const isFirst = race.entry === first
           if (race.value == null) {
+            close(race.entry)
             if (race.error) lastError = race.error
-            if (race.error && !isFirst && second.kind === 'alternate') {
+            if (isFirst) { firstAlive = false; firstPending = NEVER } else { secondAlive = false; secondPending = NEVER }
+            if (!isFirst && race.error && second.kind === 'alternate') {
               // The hedge route itself failed before emitting anything (bad key,
               // unsupported model, quota…): let the caller stop using it.
-              try { onHedgeError?.({ name: second.name, error: race.error?.message || String(race.error) }) } catch {}
+              try { onHedgeError?.({ name: second.name, provider: second.provider, model: second.model, error: race.error?.message || String(race.error) }) } catch {}
             }
-            if (isFirst) { firstAlive = false; firstPending = NEVER } else { secondAlive = false; secondPending = NEVER }
+            if (!isFirst && !secondAlive && nextAlt < candidates.length) {
+              // Primary may still be pending: keep the race alive with the next
+              // configured fallback instead of waiting only on the stalled primary.
+              throwIfAborted()
+              openNext()
+              secondPending = advance(second)
+              secondAlive = true
+              continue
+            }
             if (!firstAlive && !secondAlive) {
-              // If both legs died without yielding, surface the error instead of
+              // If every leg died without yielding, surface the error instead of
               // returning silently as if the model had produced an empty reply.
               if (lastError) throw lastError
               return

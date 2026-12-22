@@ -1,0 +1,142 @@
+// A round has one decision boundary: finish reading, then validate, then dispatch.
+// This module never has access to the desktop driver.
+import { validate } from './commands.js'
+
+const contentEvents = new Set(['block-start', 'block-end', 'text-delta', 'reasoning-delta', 'tool-call-delta'])
+
+export async function readReply(stream, { signal, onPreview }) {
+  const blocks = new Map()
+  const start = performance.now()
+  let firstMs = null, lastPreview = -Infinity, ended = false, finish
+  const ordered = () => [...blocks.values()].sort((a, b) => a.index - b.index)
+  const join = (type, sep = '') => ordered().filter(b => b.type === type)
+    .map(b => sep ? b.text.trim() : b.text).filter(Boolean).join(sep)
+
+  for await (const event of stream) {
+    signal.throwIfAborted()
+    firstMs ??= Math.round(performance.now() - start)
+    if (!event || (!contentEvents.has(event.type) && event.type !== 'finish')) continue
+    if (ended) throw Error('Unexpected model output after the finish event.')
+    if (event.type === 'finish') {
+      ended = true
+      finish = event.reason
+      continue
+    }
+    const final = event.type === 'block-end'
+    const data = final ? event.block : event
+    if (!data) continue
+    const type = final ? data.type : event.type === 'block-start' ? event.blockType : event.type.slice(0, -6)
+    const index = event.index ?? 0
+    const block = blocks.get(index) ?? { index, id: '', name: '', text: '', args: '' }
+    if (block.type && type && block.type !== type) throw Error(`Conflicting block types at index ${index}.`)
+    block.type ??= type
+    blocks.set(index, block)
+    if (data.id) block.id = data.id
+    if (data.name) block.name = data.name
+    if (type === 'tool-call') {
+      if (final && typeof data.arguments === 'string') block.args = data.arguments
+      else block.args += data.argumentsDelta ?? ''
+    } else if (type === 'text' || type === 'reasoning') {
+      block.text = final ? data.text ?? block.text : block.text + (data.text ?? '')
+      if (performance.now() - lastPreview >= 180 && block.text) {
+        lastPreview = performance.now()
+        onPreview?.(join('reasoning'), join('text'))
+      }
+    }
+  }
+
+  signal.throwIfAborted()
+  const kind = finish?.kind
+  if (kind === 'aborted') return { kind }
+  if (kind === 'error') {
+    const failure = finish.failure
+    throw Error(failure?.message || (typeof failure === 'string' && failure) || 'the model stream failed')
+  }
+  if (kind === 'max-tokens') throw Error('The model reply was cut off (max-tokens). No calls were dispatched.')
+  if (!kind) throw Error('The model stream ended without a finish reason.')
+  if (!['completed', 'stop', 'tool-calls'].includes(kind)) throw Error(`The model stream ended with an unknown finish reason: ${kind}`)
+  const calls = ordered().filter(b => b.type === 'tool-call')
+  const text = join('text', '\n')
+  if (!calls.length && kind === 'tool-calls') throw Error('The model indicated tool calls but supplied none.')
+  if (!calls.length && !text) throw Error('The model returned no answer or desktop action.')
+  return { kind, calls, text, reasoning: join('reasoning'), firstMs }
+}
+
+export function parseArgs(raw) {
+  try {
+    const value = JSON.parse(raw)
+    return Array.isArray(value?.steps) ? value : null
+  } catch { return null }
+}
+
+export function planRound(calls, round, checkMonitor) {
+  const ids = new Set()
+  const plan = calls.map(call => {
+    const id = call.id || `call_${round}_${call.index}`
+    if (ids.has(id)) throw Error(`Duplicate tool call ID: ${id}`)
+    ids.add(id)
+    try {
+      if (call.name !== 'desktop') throw Error(`unknown tool "${call.name || '?'}" (only desktop is available)`)
+      const input = parseArgs(call.args)
+      if (!input) throw Error('the desktop call arguments are not valid JSON')
+      checkMonitor(input.monitor)
+      const steps = input.steps.map(step => ({ ...step }))
+      validate(steps)
+      return { ...call, id, steps }
+    } catch (err) {
+      return { ...call, id, error: err.message || 'invalid desktop actions' }
+    }
+  })
+  const invalid = plan.find(call => call.error)
+  if (!invalid) return { calls: plan }
+  // Never expose executable steps for a partially validated turn.
+  return {
+    error: invalid.error,
+    calls: plan.map(({ steps, ...call }) => ({
+      ...call, error: call.error || `skipped because another call failed validation (${invalid.id})`,
+    })),
+  }
+}
+
+export function stopAfter(out) {
+  const { reflection, stale, interrupted } = out.res
+  if (reflection?.pause) return 'pause'
+  if (out.snapError || stale || interrupted || reflection?.batchStopped || reflection?.stop) return 'replan'
+  return null
+}
+
+// Each tool call receives exactly one outcome. Preserve completed calls when
+// a later action fails: retrying the entire turn could duplicate a submission.
+export async function dispatchRound(plan, session, execute, recover) {
+  const results = []
+  let stop = null
+  let failure = null
+  for (const block of plan.calls) {
+    if (block.error) {
+      results.push({ block, error: block.error })
+      continue
+    }
+    if (stop) {
+      results.push({ block, skipped: 'Skipped: a previous call stopped this turn. Check the latest screen before replanning.' })
+      continue
+    }
+    try {
+      session.check()
+      const out = await execute(block)
+      results.push({ block, out })
+      stop = stopAfter(out)
+    } catch (err) {
+      const message = err?.message || String(err)
+      if (!session.signal.aborted && /^(?:No control named|Expected one matching control|Unknown control id|Numbered observation|StaleObservation)/.test(message)) {
+        const out = await recover(message)
+        results.push({ block, out })
+        stop = 'replan'
+      } else {
+        failure = message
+        stop = 'failed'
+        results.push({ block, skipped: `Interrupted: ${message}. Some actions may have executed; verify before retrying.` })
+      }
+    }
+  }
+  return { results, stop, failure }
+}

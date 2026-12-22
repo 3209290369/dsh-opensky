@@ -1,24 +1,30 @@
 // Ported from Opensky 0.9.2 app/commands.js (MIT), adapted for Windows / DSH.
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { shortcut } from './shortcuts.js'
+import { shortcut, CURSOR_TARGET, markCursorTarget } from './shortcuts.js'
 import { effects } from './cost.js'
 
 export const folders = ['desktop', 'downloads', 'documents', 'pictures', 'videos']
 export const windowsApps = ['edge', 'word', 'excel', 'vscode', 'whatsapp', 'teams', 'doubao']
 export const programs = {
   doubao: ['豆包', 'Doubao.exe'],
-  calendar: ['Calendar', 'outlookcal:'],
-  mail: ['Mail', 'mailto:'],
+  calendar: ['Calendar', 'outlookcal:', 'olk.exe', 'HxOutlook.exe', 'OUTLOOK.EXE', 'Calendar.exe'],
+  mail: ['Mail', 'mailto:', 'olk.exe', 'HxOutlook.exe', 'OUTLOOK.EXE'],
   calculator: ['Calculator', 'calc.exe'],
   notes: ['Notes', 'notepad.exe'],
   files: ['Finder', 'explorer.exe'],
-  browser: ['Safari', 'https://www.google.com'],
-  settings: ['System Settings', 'ms-settings:'],
-  music: ['Music', 'spotify:'],
-  camera: ['Photo Booth', 'microsoft.windows.camera:'],
+  browser: ['Safari', 'https://www.google.com', 'chrome.exe', 'msedge.exe', 'firefox.exe', 'chromium.exe', 'brave.exe', 'opera.exe', 'vivaldi.exe', 'arc.exe'],
+  settings: ['System Settings', 'ms-settings:', 'SystemSettings.exe'],
+  music: ['Music', 'spotify:', 'Microsoft.Media.Player.exe', 'wmplayer.exe'],
+  camera: ['Photo Booth', 'microsoft.windows.camera:', 'WindowsCamera.exe'],
   spotify: ['Spotify', 'spotify:'],
   chrome: ['Google Chrome', 'chrome.exe'],
+  edge: ['Microsoft Edge', 'msedge.exe'],
+  word: ['Microsoft Word', 'WINWORD.EXE'],
+  excel: ['Microsoft Excel', 'EXCEL.EXE'],
+  vscode: ['Visual Studio Code', 'Code.exe'],
+  whatsapp: ['WhatsApp', 'WhatsApp.exe'],
+  teams: ['Microsoft Teams', 'ms-teams.exe', 'Teams.exe'],
   slack: ['Slack', 'slack:'],
   textedit: ['TextEdit', 'notepad.exe'],
   notepad: ['TextEdit', 'notepad.exe'],
@@ -32,6 +38,11 @@ const aliases = {
   'vs code': 'vscode', finder: 'files', 'file explorer': 'files',
   'system settings': 'settings', 'system preferences': 'settings',
   'photo booth': 'camera', 'apple music': 'music',
+  // Common localized names so policy allow/deny/read-only rules match the
+  // executable instead of depending on the (untrusted) window title.
+  '记事本': 'notepad', '计算器': 'calculator', '资源管理器': 'files',
+  '文件资源管理器': 'files', '设置': 'settings', '浏览器': 'browser',
+  '谷歌浏览器': 'chrome', '微软浏览器': 'edge', '相机': 'camera', '音乐': 'music',
 }
 // "Chrome", "Google Chrome.app" and "Safari" mean listed programs.
 export function appName(text) {
@@ -140,7 +151,10 @@ export function local(input, language, platform = process.platform) {
     const press = normalizeShortcut(chord[1])
     if (chordOnly.test(press)) return { action: 'press', text: press }
   }
-  if (text === 'click') return { action: 'click' }
+  // Plain local "click" deliberately targets whatever is under the user's
+  // current pointer; mark it internally so model-supplied targetless clicks can
+  // still be rejected by validate().
+  if (text === 'click') return markCursorTarget({ action: 'click' })
   const record = /^record (\d+)(?: seconds?)?$/.exec(text)
   if (record) return { action: 'record', seconds: +record[1] }
   return quickCommand(input, language)
@@ -367,11 +381,20 @@ export function validate(steps, { allowInternalItem = false } = {}) {
     const s = steps[i]
     const at = `step ${i + 1}${s?.action ? ` (${s.action})` : ''}`
     if (!s || !actions.includes(s.action)) throw Error(`Unsupported action at step ${i + 1}: "${s?.action}"`)
+    if (s.item !== undefined && !allowInternalItem)
+      throw Error(`Invalid item at ${at}: internal control data is not accepted from tool input`)
     const { action: a, x, y, w, h } = s
     if (typeof s.text === 'number') s.text = String(s.text)
     if (s.text !== undefined && (typeof s.text !== 'string' || s.text.length > 5000))
       throw Error(`Invalid text at ${at}: "text" must be a string`)
-    if (['open', 'type', 'press', 'label'].includes(a) && (typeof s.text !== 'string' || !s.text.trim()))
+    // `type` with browser_text targets a DOM field; empty text means "clear
+    // the field" (the CDP typeRef path selects all and presses Backspace).
+    const browserFieldType = a === 'type' && (
+      typeof s.browser_text === 'string' || typeof s.browserText === 'string' ||
+      typeof s.browser_ref === 'string' || typeof s.browserRef === 'string'
+    )
+    if (['open', 'type', 'press', 'label'].includes(a)
+      && (typeof s.text !== 'string' || (!browserFieldType && !s.text.trim())))
       throw Error(`Invalid text at ${at}: this action needs a non-empty "text" string`)
     if (a === 'setValue' && typeof s.text !== 'string')
       throw Error(`Invalid text at ${at}: setValue needs a "text" string (empty clears the field)`)
@@ -421,14 +444,18 @@ export function validate(steps, { allowInternalItem = false } = {}) {
         throw Error(`Invalid element token at ${at}: expected a non-empty token from the latest Named controls list`)
       s.token = s.token.trim()
     }
-    if (s.browser_ref !== undefined) {
+    const rawBref = s.browser_ref !== undefined ? s.browser_ref : s.browserRef
+    if (rawBref !== undefined) {
       if (!['click', 'double_click', 'right_click', 'type'].includes(a))
         throw Error(`Invalid browser_ref at ${at}: "browser_ref" is only valid for click, double_click, right_click or type`)
-      if (typeof s.browser_ref !== 'string' || !/^b[A-Za-z0-9_]{1,39}$/.test(s.browser_ref.trim()))
+      if (typeof rawBref !== 'string' || !/^b[A-Za-z0-9_]{1,39}$/.test(rawBref.trim()))
         throw Error(`Invalid browser_ref at ${at}: expected a ref like b1_3 from the latest Browser DOM list`)
       if (s.id !== undefined || s.token !== undefined)
         throw Error(`Invalid browser_ref at ${at}: use either "browser_ref" or "id"/"token", not both`)
-      s.browser_ref = s.browser_ref.trim()
+      if (s.browser_text !== undefined || s.browserText !== undefined)
+        throw Error(`Invalid browser_ref at ${at}: use either "browser_ref" or "browser_text", not both`)
+      s.browser_ref = rawBref.trim()
+      if (s.browserRef !== undefined) s.browserRef = s.browser_ref
     }
     if (s.browser_text !== undefined || s.browserText !== undefined) {
       const bt = s.browser_text !== undefined ? s.browser_text : s.browserText
@@ -436,6 +463,15 @@ export function validate(steps, { allowInternalItem = false } = {}) {
         throw Error(`Invalid browser_text at ${at}: "browser_text" is only valid for type`)
       if (typeof bt !== 'string' || !bt.trim() || bt.trim().length > 120)
         throw Error(`Invalid browser_text at ${at}: expected a non-empty field label from the latest Browser DOM list`)
+    }
+    if (['click', 'double_click', 'right_click'].includes(a) && s[CURSOR_TARGET] !== true) {
+      const hasPoint = x != null || y != null
+      const hasText = typeof s.text === 'string' && s.text.trim().length > 0
+      const hasId = s.id !== undefined
+      const hasToken = s.token !== undefined
+      const hasRef = s.browser_ref !== undefined
+      if (!hasPoint && !hasText && !hasId && !hasToken && !hasRef)
+        throw Error(`Invalid ${a} at ${at}: provide x,y or text or id or token or browser_ref`)
     }
     if (s.window !== undefined) {
       if (a === 'open') throw Error(`Invalid window at ${at}: "open" launches a new window, so it cannot target an existing one`)
@@ -466,6 +502,16 @@ export function validate(steps, { allowInternalItem = false } = {}) {
         throw Error(`Invalid expect.title at ${at}`)
       if (!hasText && !hasTitle && !hasChange && !hasStable)
         throw Error(`Invalid expect at ${at}: provide at least one of text, title, change:true, stable:true`)
+      if (hasChange) {
+        const region = [x, y, w, h]
+        const supplied = region.filter((v) => v !== undefined && v !== null).length
+        if (supplied > 0) {
+          if (supplied !== 4 || !region.every((n) => typeof n === 'number' && Number.isFinite(n)))
+            throw Error(`Invalid waitFor region at ${at}: provide numeric x, y, w and h together`)
+          if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > 1000 || y + h > 1000)
+            throw Error(`Invalid waitFor region at ${at}: x,y,w,h must be a positive region inside the 0–1000 grid`)
+        }
+      }
       const timeoutMs = s.timeoutMs ?? exp.timeoutMs
       if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs < 50 || timeoutMs > 20000))
         throw Error('waitFor timeoutMs must be 50–20000 ms')

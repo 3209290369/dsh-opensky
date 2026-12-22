@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline'
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { StringDecoder } from 'node:string_decoder'
 import { setTimeout as delay } from 'node:timers/promises'
 import { folders, programs, windowsApps, normalizeShortcut } from './commands.js'
 
@@ -20,6 +21,7 @@ const VK = {
   ';': 0xba, "'": 0xde, '`': 0xc0, '\\': 0xdc,
 }
 const MODIFIERS = { primary: 0x11, ctrl: 0x11, shift: 0x10, alt: 0x12, meta: 0x5b }
+const BORROW_CLEANUP_GRACE_MS = 500
 for (let i = 0; i < 26; i++) VK[String.fromCharCode(97 + i)] = 0x41 + i
 for (let i = 0; i < 10; i++) VK[String(i)] = 0x30 + i
 for (let i = 1; i <= 24; i++) VK['f' + i] = 0x6f + i // F1 = 0x70
@@ -140,7 +142,20 @@ export class WindowsDriver {
     this.cancelled = false
     this.cancelReason = null
     this.suppressBorrow = false
+    this.borrowed = false
+    this.borrowPending = false
+    this.inlineBorrowPending = 0
+    this.cancelPendingActive = false
+    this.pendingCancelReason = null
+    this.borrowAbortTimer = null
+    this.borrowCleanupGraceMs = BORROW_CLEANUP_GRACE_MS
     this.shortcutScan = null
+  }
+
+  clearBorrowAbortTimer() {
+    if (!this.borrowAbortTimer) return
+    clearTimeout(this.borrowAbortTimer)
+    this.borrowAbortTimer = null
   }
 
   // Kill and settle a one-shot background shortcut scan (if any).
@@ -157,6 +172,12 @@ export class WindowsDriver {
     this.cancelled = false
     this.cancelReason = null
     this.suppressBorrow = false
+    this.borrowed = false
+    this.borrowPending = false
+    this.inlineBorrowPending = 0
+    this.cancelPendingActive = false
+    this.pendingCancelReason = null
+    this.clearBorrowAbortTimer()
     this.stderr = ''
     this.infoCache = null
     mkdirSync(this.framesDir, { recursive: true })
@@ -179,8 +200,10 @@ export class WindowsDriver {
       if (this.child !== child) return
       this.abortHost(`desktop helper stdin error: ${err?.message || err}`)
     })
+    const stderrDecoder = new StringDecoder('utf8')
     child.stderr.on('data', (chunk) => {
-      this.stderr = (this.stderr + chunk.toString()).slice(-4000)
+      const text = typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk)
+      this.stderr = (this.stderr + text).slice(-4000)
     })
     const rl = createInterface({ input: child.stdout })
     rl.on('line', (line) => {
@@ -215,7 +238,7 @@ export class WindowsDriver {
       }
     })
     try {
-      await this.call('info')
+      await this.info({ fresh: true })
     } catch (e) {
       // Startup handshake failed (RPC error, timeout or spawn error): never
       // leave the spawned PowerShell host running orphaned behind this crash.
@@ -228,6 +251,12 @@ export class WindowsDriver {
 
   stop() {
     this.cancelShortcutScan()
+    this.clearBorrowAbortTimer()
+    this.cancelPendingActive = false
+    this.pendingCancelReason = null
+    this.borrowed = false
+    this.borrowPending = false
+    this.inlineBorrowPending = 0
     const child = this.child
     this.child = null
     // A restarted helper must re-read monitor layout/DPI: never serve the
@@ -259,6 +288,9 @@ export class WindowsDriver {
   // queued RPC. The next ensureDriver() sees driver.cancelled and cold-starts.
   abortHost(reason = 'desktop helper aborted') {
     const msg = String(reason || 'desktop helper aborted')
+    this.clearBorrowAbortTimer()
+    this.cancelPendingActive = false
+    this.pendingCancelReason = null
     this.cancelled = true
     this.cancelReason = msg
     const waiters = [...this.pending.values()]
@@ -278,29 +310,63 @@ export class WindowsDriver {
     this.cancelShortcutScan()
     const err = Error(msg)
     const waiters = [...this.pending.values()]
+    const isBorrowCleanup = (w) => w.borrowCleanup === true || w.action === 'borrow_end' || w.action === 'borrow_release' || w.action === 'borrow_reset'
+    const onlyBorrowCleanup = waiters.length > 0 && waiters.every(isBorrowCleanup)
+    if (onlyBorrowCleanup) {
+      // Cleanup is already running: let borrow_end / borrow_release finish so
+      // the host can restore the user's foreground window and cursor. Keep the
+      // waiter pending and allow only borrowCleanup RPCs during the grace
+      // window; a stuck cleanup is still killed when the timer fires.
+      this.cancelPendingActive = true
+      this.suppressBorrow = false
+      this.pendingCancelReason = msg
+      this.clearBorrowAbortTimer()
+      const timer = setTimeout(() => {
+        this.borrowAbortTimer = null
+        if (!this.cancelPendingActive) return
+        this.abortHost(msg)
+      }, Math.max(0, Number(this.borrowCleanupGraceMs) || 0))
+      timer.unref?.()
+      this.borrowAbortTimer = timer
+      return
+    }
     this.pending.clear()
     // The PowerShell host is single-threaded: cancelling while any RPC is in
     // flight may leave it stuck on that request (InvokePattern, UIA, ...).
     // Mark it for restart so the next call gets a fresh helper instead of
-    // hanging until the next RPC timeout. Only suppress borrow cleanup when a
-    // host RPC was actually cancelled; with no in-flight call the host is still
-    // healthy and the active withBorrow() finally block must be allowed to
-    // release the pointer/foreground it borrowed.
+    // hanging until the next RPC timeout. When a borrow is active, keep the
+    // helper alive for a short grace window so withBorrow()'s finally block
+    // can send borrow_end and restore the foreground/cursor first; only
+    // borrow cleanup RPCs are allowed during that window, and a helper that
+    // stays stuck is still killed when the grace timer fires.
     if (waiters.length) {
-      this.suppressBorrow = true
-      // The helper is single-threaded: if it was stuck inside the cancelled
-      // RPC it would otherwise stay alive as an orphaned PowerShell process
-      // until the next cold start or plugin dispose. Kill it immediately so
-      // the next call starts clean and no process is left holding UIA/COM state.
-      this.abortHost(msg)
+      if ((this.borrowed || this.borrowPending || this.inlineBorrowPending > 0) && !onlyBorrowCleanup) {
+        this.cancelPendingActive = true
+        this.suppressBorrow = false
+        this.pendingCancelReason = msg
+        this.clearBorrowAbortTimer()
+        const timer = setTimeout(() => {
+          this.borrowAbortTimer = null
+          if (!this.cancelPendingActive) return
+          this.abortHost(msg)
+        }, Math.max(0, Number(this.borrowCleanupGraceMs) || 0))
+        timer.unref?.()
+        this.borrowAbortTimer = timer
+      } else {
+        this.suppressBorrow = true
+        this.abortHost(msg)
+      }
     }
     for (const waiter of waiters) {
       try { waiter.reject(err) } catch {}
     }
   }
 
-  call(action, args = {}, timeoutMs = 30000) {
+  call(action, args = {}, timeoutMs = 30000, { borrowCleanup = false } = {}) {
     if (this.cancelled) return Promise.reject(Error(this.cancelReason || 'Cancelled'))
+    if (this.cancelPendingActive && !borrowCleanup) {
+      return Promise.reject(Error(this.pendingCancelReason || 'Cancelled'))
+    }
     if (!this.child) return Promise.reject(Error('desktop helper is not running'))
     const id = this.nextId++
     const payload = JSON.stringify({ id, action, ...args })
@@ -315,6 +381,7 @@ export class WindowsDriver {
       }, timeoutMs)
       this.pending.set(id, {
         action,
+        borrowCleanup,
         startedAt: Date.now(),
         resolve: (value) => { clearTimeout(timer); resolve(value) },
         reject: (error) => { clearTimeout(timer); reject(error) },
@@ -352,6 +419,16 @@ export class WindowsDriver {
 
   async foreground() {
     return this.call('foreground')
+  }
+
+  // Top-level root window handle under a screen coordinate, ignoring
+  // click-through overlays/cloaked/minimized windows. Used before OS pointer
+  // actions to verify the actual target window instead of trusting a window
+  // rectangle.
+  async windowAt(x, y) {
+    const nx = Number(x), ny = Number(y)
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) throw Error('windowAt requires finite screen coordinates')
+    return this.call('windowat', { x: Math.round(nx), y: Math.round(ny) })
   }
 
   // One-shot lightweight state for batch reflection: optional in-memory mark,
@@ -420,6 +497,7 @@ export class WindowsDriver {
       let outBuf = ''
       let timer = null
       let child = null
+      const decoder = new StringDecoder('utf8')
       const finish = (value) => {
         if (settled) return
         settled = true
@@ -445,12 +523,14 @@ export class WindowsDriver {
       }, Math.max(5000, scanMs + 3500))
       timer.unref?.()
       child.stdout?.on?.('data', (chunk) => {
-        outBuf = (outBuf + chunk.toString()).slice(-200000)
+        const text = typeof chunk === 'string' ? chunk : decoder.write(chunk)
+        outBuf = (outBuf + text).slice(-200000)
       })
       child.stderr?.on?.('data', () => {})
       child.stdin?.on?.('error', () => {})
       child.on?.('error', () => finish(null))
       child.on?.('close', () => {
+        outBuf += decoder.end()
         const lines = outBuf.split(/\r?\n/).map((x) => x.trim()).filter(Boolean).reverse()
         let out = null
         for (const line of lines) {
@@ -490,6 +570,7 @@ export class WindowsDriver {
   // framework raised the target window during Invoke (never moves the cursor).
   async invoke(iid, { borrow = false, targetHwnd = null } = {}) {
     if (!iid) return false
+    if (borrow) this.inlineBorrowPending += 1
     try {
       return (await this.call('invoke', {
         iid: String(iid),
@@ -497,6 +578,13 @@ export class WindowsDriver {
         ...(targetHwnd ? { targetHwnd: String(targetHwnd) } : {}),
       }, 8000)) === true
     } catch (e) {
+      // A cancelled helper-side borrow finishes RestoreAfterBackground itself,
+      // but may still be sleeping inside the RPC. During the grace window send
+      // borrow_end to wait for that cleanup and then restart the helper; if the
+      // helper is stuck, the grace timer still kills it.
+      if (borrow && this.cancelPendingActive) {
+        try { await this.borrowEnd() } catch {}
+      }
       const msg = String(e?.message || '')
       // Timeout means the app may still be processing the invoke: do NOT let
       // the caller fall back to a mouse click (that could double-activate).
@@ -506,6 +594,8 @@ export class WindowsDriver {
       // ambiguous and must propagate so the engine never clicks twice.
       if (/that control handle is stale|no InvokePattern|no longer exists|not available|element.*gone/i.test(msg)) return false
       throw e
+    } finally {
+      if (borrow) this.inlineBorrowPending = Math.max(0, this.inlineBorrowPending - 1)
     }
   }
 
@@ -515,6 +605,7 @@ export class WindowsDriver {
   // timeout (the app may still apply it).
   async setValue(iid, text, { borrow = false, targetHwnd = null } = {}) {
     if (!iid) return false
+    if (borrow) this.inlineBorrowPending += 1
     try {
       return (await this.call('setvalue', {
         iid: String(iid),
@@ -523,6 +614,9 @@ export class WindowsDriver {
         ...(targetHwnd ? { targetHwnd: String(targetHwnd) } : {}),
       }, 8000)) === true
     } catch (e) {
+      if (borrow && this.cancelPendingActive) {
+        try { await this.borrowEnd() } catch {}
+      }
       const msg = String(e?.message || '')
       if (/timed out/i.test(msg)) return null
       if (/password|sensitive/i.test(msg)) throw Error(msg)
@@ -531,6 +625,8 @@ export class WindowsDriver {
       // ambiguous after a possible SetValue and must not invite a retype.
       if (/that control handle is stale|no ValuePattern|no longer exists|not available|element.*gone/i.test(msg)) return false
       throw e
+    } finally {
+      if (borrow) this.inlineBorrowPending = Math.max(0, this.inlineBorrowPending - 1)
     }
   }
 
@@ -539,24 +635,63 @@ export class WindowsDriver {
   // dialog or new window opened and needs to stay in front).
   async borrowBegin(targetHwnd = null) {
     this.suppressBorrow = false
-    return this.call('borrow_begin', targetHwnd ? { targetHwnd: String(targetHwnd) } : {}, 8000)
+    this.borrowPending = true
+    try {
+      const res = await this.call('borrow_begin', targetHwnd ? { targetHwnd: String(targetHwnd) } : {}, 8000)
+      this.borrowed = res?.ok !== false
+      return res
+    } finally {
+      this.borrowPending = false
+    }
   }
 
   async borrowEnd() {
     if (this.cancelled || this.suppressBorrow) return null
     try {
-      return await this.call('borrow_end', {}, 8000)
+      const res = await this.call('borrow_end', {}, 8000, { borrowCleanup: true })
+      this.borrowed = false
+      return res
     } catch {
       return null
+    } finally {
+      if (this.cancelPendingActive) {
+        const reason = this.pendingCancelReason || 'Cancelled'
+        this.abortHost(reason)
+      }
     }
   }
 
   async borrowRelease() {
     if (this.cancelled || this.suppressBorrow) return null
     try {
-      return await this.call('borrow_release', {}, 8000)
+      const res = await this.call('borrow_release', {}, 8000, { borrowCleanup: true })
+      this.borrowed = false
+      return res
     } catch {
       return null
+    } finally {
+      if (this.cancelPendingActive) {
+        const reason = this.pendingCancelReason || 'Cancelled'
+        this.abortHost(reason)
+      }
+    }
+  }
+
+  // Drop cached borrow state after cancellation / user takeover without
+  // restoring an old foreground window or cursor (the user is in control now).
+  async borrowReset() {
+    if (this.cancelled || this.suppressBorrow) return null
+    try {
+      const res = await this.call('borrow_reset', {}, 5000, { borrowCleanup: true })
+      this.borrowed = false
+      return res
+    } catch {
+      return null
+    } finally {
+      if (this.cancelPendingActive) {
+        const reason = this.pendingCancelReason || 'Cancelled'
+        this.abortHost(reason)
+      }
     }
   }
 
@@ -595,7 +730,16 @@ export class WindowsDriver {
   }
 
   async press(chord, { repeat = 1, hold = 0 } = {}) {
-    await this.call('press', { vks: virtualKeys(chord), repeat, hold })
+    const vks = virtualKeys(chord)
+    const reps = Math.max(1, Math.trunc(Number(repeat) || 1))
+    const holdMs = Math.max(0, Number(hold) || 0)
+    // Host KeyChordEx is synchronous: per repeat it sleeps 8 ms per key down,
+    // holdMs, 8 ms per key up, plus 50 ms between repeats. Keep the RPC timeout
+    // above the worst valid repeat=20 / hold=2000 combination so a valid chord
+    // is never killed while a key is still held down.
+    const expectedMs = reps * (vks.length * 16 + holdMs) + Math.max(0, reps - 1) * 50
+    const timeoutMs = Math.max(30000, Math.ceil(expectedMs) + 5000)
+    await this.call('press', { vks, repeat: reps, hold: holdMs }, timeoutMs)
   }
 
   // Press at one point, glide with the primary button held, release at the other.
@@ -609,6 +753,12 @@ export class WindowsDriver {
   // { cursor: {x,y}, idle } — idle is ms since the last user mouse/keyboard input.
   async activity() {
     return this.call('activity')
+  }
+
+  async settleSample(monitor) {
+    const sample = await this.call('settleSample', { monitor })
+    if (typeof sample !== 'string' || !sample) throw Error('Missing settle sample')
+    return sample
   }
 
   async activate(hwnd) {
@@ -641,10 +791,14 @@ export class WindowsDriver {
   // desktop) or a 1-based monitor index; null keeps the host default (primary).
   // numbers:true asks the host to scan UIA and draw numbered Set-of-Mark badges
   // for the first ≤30 actionable controls, returning the items alongside the JPEG.
-  async snap({ maxEdge = 1024, quality = 68, numbers = false, crop = null, prevItems = null, reuse = null, monitor = null } = {}) {
+  async snap({ maxEdge = 1024, quality = 68, numbers = false, crop = null, rect = null, prevItems = null, reuse = null, monitor = null } = {}) {
     const payload = { maxEdge, quality }
     if (numbers) payload.numbers = true
     if (crop) payload.crop = crop
+    if (rect && typeof rect === 'object') {
+      payload.rect = [rect.x ?? rect.left ?? 0, rect.y ?? rect.top ?? 0, rect.width ?? rect.w ?? 0, rect.height ?? rect.h ?? 0]
+        .map((n) => Math.round(Number(n) || 0))
+    }
     if (monitor != null && String(monitor).trim() !== '') payload.monitor = String(monitor).trim()
     if (Array.isArray(prevItems) && prevItems.length) {
       payload.prevItems = prevItems.slice(0, 60).map((it) => ({

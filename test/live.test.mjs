@@ -60,7 +60,7 @@ function fakeDriver({ takeOverAfter } = {}) {
   return d
 }
 
-test('first complete desktop call runs while the response is still streaming', async () => {
+test('the response stream is read to the end before any desktop call is executed', async () => {
   const timeline = []
   const calls = []
   const llm = {
@@ -79,7 +79,7 @@ test('first complete desktop call runs while the response is still streaming', a
         yield { type: 'block-start', index: 0, blockType: 'tool-call' }
         yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"click",' }
         yield { type: 'tool-call-delta', index: 0, id: 'c1', argumentsDelta: '"x":100,"y":200,"effect":"none"}]}' }
-        // Deliberately keep the stream open; the action must already be running.
+        // Keep the stream open for a moment: the complete call must wait.
         await new Promise((r) => setTimeout(r, 30))
         timeline.push(['still-streaming'])
         yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'c1', name: 'desktop', arguments: '{"steps":[{"action":"click","x":100,"y":200,"effect":"none"}]}' } }
@@ -96,11 +96,13 @@ test('first complete desktop call runs while the response is still streaming', a
   assert.equal(out.rounds, 2)
   const runAt = timeline.findIndex((e) => e[0] === 'run')
   const stillAt = timeline.findIndex((e) => e[0] === 'still-streaming')
+  const endAt = timeline.findIndex((e) => e[0] === 'stream-end')
   assert.ok(runAt >= 0, 'action ran')
-  assert.ok(stillAt === -1 || runAt < stillAt, 'action started before the stream produced its next chunk')
+  assert.ok(stillAt > 0 && endAt > stillAt, 'the whole stream was consumed')
+  assert.ok(runAt > endAt, 'no action starts before the response stream has ended')
   assert.equal(engine.runs.length, 1)
   assert.equal(engine.runs[0][0].x, 100)
-  assert.equal(calls[0].signal.aborted, true, 'the rest of the stream is aborted once the early action is running')
+  assert.equal(calls[0].signal.aborted, false, 'the model stream is never aborted to start an action')
 
   // Round 2 request carries the full conversation: system, user(image), assistant(tool-call), tool(result + fresh image)
   assert.equal(calls.length, 2)
@@ -118,6 +120,124 @@ test('first complete desktop call runs while the response is still streaming', a
   assert.equal(calls[1].model, 'deepseek-v4')
   assert.equal(calls[1].reasoningEffort, 'high')
   assert.equal(out.lastImage.attachmentId, 'att-2')
+})
+
+test('parallel desktop calls in one reply are all executed in order', async () => {
+  const timeline = []
+  const calls = []
+  const llm = {
+    stream(options) {
+      calls.push(options)
+      return (async function* () {
+        if (calls.length > 1) {
+          yield { type: 'text-delta', index: 0, text: '完成两个动作' }
+          yield { type: 'finish', reason: { kind: 'completed' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"click","x":10,"y":20,"effect":"none"}]}' }
+        await new Promise((r) => setTimeout(r, 10))
+        yield { type: 'block-start', index: 1, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 1, id: 'c2', name: 'desktop', argumentsDelta: '{"steps":[{"action":"click","x":30,"y":40,"effect":"none"}]}' }
+        yield { type: 'block-end', index: 1, block: { type: 'tool-call', id: 'c2', name: 'desktop', arguments: '{"steps":[{"action":"click","x":30,"y":40,"effect":"none"}]}' } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      })()
+    },
+  }
+  const engine = fakeEngine(timeline)
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver: fakeDriver() })
+  const out = await runner.run('点两下', {})
+  assert.equal(out.reason, 'done')
+  assert.equal(out.rounds, 2)
+  assert.deepEqual(engine.runs.map((steps) => steps[0].x), [10, 30])
+  const msgs = calls[1].messages
+  const assistant = msgs.find((m) => m.role === 'assistant')
+  assert.deepEqual(assistant.content.filter((b) => b.type === 'tool-call').map((b) => b.id), ['c1', 'c2'])
+  assert.deepEqual(msgs.filter((m) => m.role === 'tool').map((m) => m.toolCallId), ['c1', 'c2'])
+})
+
+test('a stream failure after a complete tool call arrived executes nothing', async () => {
+  let actionRan = false
+  const engine = {
+    exclusive: (fn) => fn(),
+    async runSteps() {
+      actionRan = true
+      return { result: 'Clicked', notes: [], marks: [] }
+    },
+  }
+  const llm = {
+    stream() {
+      return (async function* () {
+        yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"click","x":10,"y":20,"effect":"none"}]}' }
+        await new Promise((r) => setTimeout(r, 5))
+        throw new Error('gateway connection dropped')
+      })()
+    },
+  }
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver: fakeDriver() })
+  const out = await runner.run('点一下', {})
+  assert.equal(out.reason, 'error')
+  assert.match(out.error, /gateway connection dropped/)
+  assert.equal(actionRan, false, 'a complete tool call must not run when the stream later fails')
+})
+
+test('missing or unknown finish reasons fail closed and execute nothing', async () => {
+  for (const [label, finish, pattern] of [
+    ['missing', null, /without a finish reason/],
+    ['unknown', { kind: 'future-reason' }, /unknown finish reason: future-reason/],
+  ]) {
+    let actionRan = false
+    const engine = {
+      exclusive: (fn) => fn(),
+      async runSteps() {
+        actionRan = true
+        return { result: 'Clicked', notes: [], marks: [] }
+      },
+    }
+    const llm = {
+      stream() {
+        return (async function* () {
+          yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"click","x":10,"y":20,"effect":"none"}]}' }
+          if (finish) yield { type: 'finish', reason: finish }
+        })()
+      },
+    }
+    const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver: fakeDriver() })
+    const out = await runner.run('点一下', {})
+    assert.equal(out.reason, 'error', label)
+    assert.match(out.error, pattern, label)
+    assert.equal(actionRan, false, `${label}: a complete tool call must not run without a known finish reason`)
+  }
+})
+
+test('max-tokens replies without a tool call fail closed instead of finishing normally', async () => {
+  let actionRan = false
+  const engine = {
+    exclusive: (fn) => fn(),
+    async runSteps() {
+      actionRan = true
+      return { result: 'Clicked', notes: [], marks: [] }
+    },
+  }
+  for (const [label, withText] of [['truncated text', true], ['empty reply', false]]) {
+    const llm = {
+      stream() {
+        return (async function* () {
+          if (withText) {
+            yield { type: 'block-start', index: 0, blockType: 'text' }
+            yield { type: 'text-delta', index: 0, text: '正在处理这段被截断的回复' }
+            yield { type: 'block-end', index: 0, block: { type: 'text', text: '正在处理这段被截断的回复' } }
+          }
+          yield { type: 'finish', reason: { kind: 'max-tokens' } }
+        })()
+      },
+    }
+    const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver: fakeDriver() })
+    const out = await runner.run('x', {})
+    assert.equal(out.reason, 'error', label)
+    assert.match(out.error, /cut off \(max-tokens\)/, label)
+    assert.equal(actionRan, false, label)
+  }
 })
 
 test('invalid tool call is never executed; persistent invalid rounds stop the session', async () => {
@@ -181,6 +301,37 @@ test('invalid shortcut is reported back as a tool error and the model can recove
   const ok = calls[2].messages.find((m) => m.role === 'tool' && m.isError === false)
   assert.equal(ok.toolCallId, 'c1')
   assert.equal(ok.content[1].type, 'image')
+})
+
+test('unknown tool call keeps its original name in assistant history', async () => {
+  const timeline = []
+  const calls = []
+  const llm = {
+    stream(options) {
+      calls.push(options)
+      const n = calls.length
+      return (async function* () {
+        if (n === 1) {
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'calendar', argumentsDelta: '{"title":"standup"}' }
+          yield { type: 'finish', reason: { kind: 'completed' } }
+          return
+        }
+        yield { type: 'text-delta', index: 0, text: 'ok' }
+        yield { type: 'finish', reason: { kind: 'completed' } }
+      })()
+    },
+  }
+  const engine = fakeEngine(timeline)
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver: fakeDriver() })
+  const out = await runner.run('x', {})
+  assert.equal(out.reason, 'done')
+  assert.equal(engine.runs.length, 0)
+  const msgs = calls[1].messages
+  const assistant = msgs.find((m) => m.role === 'assistant')
+  assert.equal(assistant.content[0].name, 'calendar', 'the assistant turn must preserve the unknown tool name that was actually called')
+  const toolErr = msgs.find((m) => m.role === 'tool')
+  assert.match(toolErr.content[0].text, /unknown tool "calendar"/)
 })
 
 test('round limit stops continuous auto-continue', async () => {
@@ -348,7 +499,7 @@ test('paused runs always carry the pause reason in notes', async () => {
   assert.ok(out.notes.some((n) => /Paused · You took control/.test(n)), 'pause reason must be surfaced to the caller')
 })
 
-test('live.log records each round (model output, raw args, results)', async () => {
+test('live.log records progress without retaining the goal, reasoning or raw arguments', async () => {
   const { mkdtempSync, readFileSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
@@ -367,12 +518,15 @@ test('live.log records each round (model output, raw args, results)', async () =
   }
   const engine = { exclusive: (fn) => fn(), async runSteps() { return { result: 'Clicked', notes: [], marks: [] } } }
   const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver: fakeDriver(), logFile: file })
-  const out = await runner.run('x', { maxRounds: 1 })
+  const out = await runner.run('a private task', { maxRounds: 1 })
   assert.equal(out.reason, 'max-rounds')
   const lines = readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
   const model = lines.find((l) => l.type === 'round-model')
-  assert.ok(model && model.reasoning === 'thinking about it' && model.calls[0].args.includes('"click"'))
-  assert.ok(lines.some((l) => l.type === 'round-actions' && l.results[0].result === 'Clicked'))
+  assert.equal(model.reasoningLen, 'thinking about it'.length)
+  assert.doesNotMatch(JSON.stringify(lines), /thinking about it|a private task|"args"|Clicked/)
+  const receipt = lines.find(l => l.type === 'round-actions')
+  assert.deepEqual(receipt.actions, [['click']])
+  assert.equal(receipt.results[0].status, 'returned')
   assert.ok(lines.some((l) => l.type === 'run-end' && l.reason === 'max-rounds'))
 })
 
@@ -521,7 +675,7 @@ test('numbered Set-of-Mark snapshot feeds the same ids into the prompt and contr
     observation: null,
     adoptSnapshot(raw, foreground) {
       const out = raw.map((it) => ({ ...it, x: Math.round(it.x + it.w / 2), y: Math.round(it.y + it.h / 2), w: it.w, h: it.h }))
-      this.observation = { items: out, app: foreground || fg, window: (foreground || fg).hwnd, title: (foreground || fg).title }
+      this.observation = { id: `obs_mock_${snapOpts.length}`, items: out, app: foreground || fg, window: (foreground || fg).hwnd, title: (foreground || fg).title }
       return this.observation
     },
   }
@@ -612,6 +766,48 @@ test('StaleObservation thrown by engine is recoverable and returned to the model
   assert.match(toolMsg.content[0].text, /may already have executed/)
   assert.doesNotMatch(toolMsg.content[0].text, /Nothing was executed for this call/)
   assert.equal(toolMsg.content.filter((b) => b.type === 'image').length, 1, 'a stale observation must attach a fresh screenshot for the retry round')
+})
+
+test('StaleObservation recovery clears currentObsId when the fresh observation is missing or fails', async () => {
+  for (const [label, secondSnap] of [
+    ['missing obsId', async () => ({ ref: { attachmentId: 'att-fresh' }, obsId: null, controls: '', fg: null, monitor: null, capture: null })],
+    ['snapshot error', async () => { throw Error('snapshot failed') }],
+  ]) {
+    const seenObsIds = []
+    let runner
+    const llm = {
+      stream() {
+        seenObsIds.push(runner.currentObsId)
+        const n = seenObsIds.length
+        return (async function* () {
+          if (n === 1) {
+            yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"click","x":100,"y":200,"effect":"none"}]}' }
+            yield { type: 'finish', reason: { kind: 'tool-calls' } }
+            return
+          }
+          yield { type: 'text-delta', index: 0, text: '已重新观察' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    }
+    const engine = {
+      exclusive: (fn) => fn(),
+      async runSteps() { throw Error('StaleObservation: observation expired (9000 ms > 8000 ms TTL). Re-observe the screen.') },
+    }
+    runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver: fakeDriver() })
+    let snaps = 0
+    runner.annotatedSnap = async () => {
+      snaps++
+      if (snaps === 1) {
+        return { ref: { attachmentId: 'att-old' }, obsId: 'obs_old', controls: '', fg: null, monitor: null, capture: null }
+      }
+      return secondSnap()
+    }
+    const out = await runner.run('x', {})
+    assert.equal(out.reason, 'done', label)
+    assert.equal(out.say, '已重新观察', label)
+    assert.deepEqual(seenObsIds, ['obs_old', null], `${label}: the stale observation id must not be reused on the retry round`)
+  }
 })
 
 test('live enables lightweight batch reflection by default and resets it per run', async () => {
@@ -1066,7 +1262,7 @@ test('layered memory keeps recent working rounds, folds older rounds into a dete
   assert.match(toolText5, /Clicked \(400,200\)/)
   assert.match(toolText5, /RESULT-R4/)
   assert.doesNotMatch(toolText5, /RESULT-R1/, 'round 1 tool result was dropped from verbatim history')
-  assert.equal(tools5.reduce((n, t) => n + t.content.filter((b) => b.type === 'image').length, 0), 3, 'working window keeps one screenshot per recent round')
+  assert.equal(tools5.reduce((n, t) => n + t.content.filter((b) => b.type === 'image').length, 0), 2, 'keep two images while retaining all three rounds of text')
 
   // Round 6 (call 6): round 2 is now older too -> failures are folded in.
   const init6 = h.calls[5].messages[1].content[0].text
@@ -1292,4 +1488,393 @@ test('mixed mutating + trailing read-only call still waits for the UI to settle'
   const out = await call.promise
   assert.equal(out.res.result, 'Done')
   assert.equal(seenSkip, false, 'a trailing read-only action must not skip settling after a click')
+})
+
+test('live.settleMs and screenshot options are sanitized for any config', async () => {
+  let snaps = 0
+  const runner = new LiveRunner({
+    llm: {}, route: ROUTE, attachments: fakeAttachments(), engine: {},
+    driver: { async snap() { snaps++; return { jpeg: Buffer.from('a') } } },
+    liveSettleMs: 0,
+  })
+  const t0 = performance.now()
+  await runner.waitScreenSettled()
+  assert.ok(performance.now() - t0 < 80, 'settleMs=0 returns immediately')
+  assert.equal(snaps, 0, 'no settle snapshots are taken when settling is disabled')
+  const clamped = new LiveRunner({
+    llm: {}, route: ROUTE, attachments: fakeAttachments(), engine: {}, driver: {},
+    snapMaxEdge: 'bogus', snapQuality: 999, liveSettleMs: -5,
+  })
+  assert.equal(clamped.snapMaxEdge, 900, 'invalid snapMaxEdge falls back to the default')
+  assert.equal(clamped.snapQuality, 95, 'snapQuality is clamped to its supported range')
+  assert.equal(clamped.liveSettleMs, 0, 'negative settleMs is clamped to 0')
+})
+
+test('already-aborted live run does not touch the driver or capture a first screen', async () => {
+  let touches = 0
+  const driver = {
+    async foreground() { touches++; return { hwnd: '1', title: 'x', process: 'x.exe' } },
+    async snap() { touches++; return { jpeg: Buffer.from('never') } },
+    async activity() { touches++; return { idle: 999999 } },
+  }
+  const guard = { resetReflection() {}, clearSurface() {} }
+  const engine = {
+    guard,
+    exclusive: (fn) => fn(),
+    async runSteps() { touches++; return { result: 'never', notes: [], marks: [] } },
+  }
+  const llm = { stream() { touches++; throw Error('model must not be called') } }
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver })
+  const ctrl = new AbortController()
+  ctrl.abort(Error('cancelled'))
+  const out = await runner.run('x', { signal: ctrl.signal })
+  assert.equal(out.reason, 'cancelled')
+  assert.equal(out.rounds, 0)
+  assert.equal(touches, 0, 'no foreground/snapshot/activity/model call may happen before the abort check')
+  assert.match(out.notes[0], /Cancelled by user/)
+})
+
+test('post-action snapshot failure fails closed instead of reusing the old observation', async () => {
+  const fg = { hwnd: '100', title: 'Mock', process: 'mock.exe', pid: 1, rect: [0, 0, 1000, 1000], dpi: 96 }
+  let failSnap = false
+  const rawItems = [{ id: 4, name: '姓名', role: 'edit', x: 100, y: 200, w: 120, h: 40, invoke: false, iid: null }]
+  const guard = {
+    bounds: { x: 0, y: 0, width: 1000, height: 1000 },
+    observation: null,
+    resetReflection() {},
+    adoptSnapshot(raw, foreground) {
+      this.observation = {
+        id: 'obs_stale_1',
+        items: raw.map((it, i) => ({
+          ...it,
+          x: Math.round(it.x + it.w / 2),
+          y: Math.round(it.y + it.h / 2),
+          token: `e1_${i + 1}`,
+          obsId: 'obs_stale_1',
+        })),
+        app: foreground || fg,
+        window: (foreground || fg).hwnd,
+        title: (foreground || fg).title,
+      }
+      return this.observation
+    },
+    // Simulates the pre-fix path: controlsHint()/refreshItems() could hand
+    // back the previous observation when the tree looked unchanged.
+    async refreshItems() { return this.observation },
+  }
+  const driver = {
+    async snap() {
+      if (failSnap) throw Error('screen capture failed')
+      return {
+        jpeg: Buffer.from('frame'),
+        items: rawItems,
+        foreground: fg,
+        screen: { left: 0, top: 0, width: 1000, height: 1000 },
+        scaledWidth: 1000,
+        scaledHeight: 1000,
+      }
+    },
+    async foreground() { return fg },
+    async activity() { return { idle: 999999 } },
+  }
+  const seen = []
+  const calls = []
+  const llm = {
+    stream(options) {
+      calls.push(options)
+      const n = calls.length
+      return (async function* () {
+        if (n === 1) {
+          yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"type","text":"abc","effect":"none"}]}' }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        const toolMsg = options.messages.find((m) => m.role === 'tool')
+        seen.push({
+          obsId: runner.currentObsId,
+          guardObs: guard.observation,
+          toolText: toolMsg?.content?.[0]?.text || '',
+          imageCount: toolMsg?.content?.filter((b) => b.type === 'image').length || 0,
+        })
+        yield { type: 'text-delta', index: 0, text: '已停止' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const engine = {
+    guard,
+    exclusive: (fn) => fn(),
+    async runSteps() {
+      failSnap = true
+      return { result: 'Typed abc', notes: [], marks: [], mutated: true }
+    },
+  }
+  let runner
+  runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver, som: true })
+  const out = await runner.run('输入', {})
+  assert.equal(out.reason, 'done')
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].obsId, null, 'currentObsId must be cleared after a failed snapshot')
+  assert.equal(seen[0].guardObs, null, 'guard.observation must be cleared after a failed snapshot')
+  assert.equal(seen[0].imageCount, 0, 'no stale image may be attached')
+  assert.match(seen[0].toolText, /fresh screenshot could not be taken/)
+  assert.doesNotMatch(seen[0].toolText, /obs_stale_1/)
+  assert.doesNotMatch(seen[0].toolText, /e1_1/)
+})
+
+test('fresh live snapshots drop cached OCR unless the call just ran OCR', async () => {
+  const fg = { hwnd: '100', title: 'Mock', process: 'mock.exe', pid: 1, rect: [0, 0, 1000, 1000], dpi: 96 }
+  const driver = {
+    async snap() {
+      return {
+        jpeg: Buffer.from('frame'),
+        items: [],
+        foreground: fg,
+        screen: { left: 0, top: 0, width: 1000, height: 1000 },
+        scaledWidth: 1000,
+        scaledHeight: 1000,
+      }
+    },
+    async foreground() { return fg },
+  }
+  const oldOcr = {
+    at: performance.now(), window: '100', title: 'Mock', screenKey: '0,0,1000,1000',
+    lines: [{ name: '旧文字', x: 10, y: 10, w: 80, h: 20 }],
+  }
+  const guard = {
+    ocr: oldOcr, observation: null, bounds: null,
+    resetReflection() {}, setSurface() {}, attachSnapshot() {},
+    adoptSnapshot(raw, foreground) {
+      this.observation = { id: 'obs_ocr', items: [], app: foreground, window: foreground.hwnd, title: foreground.title }
+      return this.observation
+    },
+    ocrHint() { return this.ocr },
+  }
+  const runner = new LiveRunner({
+    llm: {}, route: ROUTE, attachments: fakeAttachments(), driver, som: true,
+    engine: { guard, exclusive: (fn) => fn() },
+  })
+  const fresh = await runner.annotatedSnap()
+  assert.equal(guard.ocr, null, 'a fresh non-OCR snapshot must drop cached OCR')
+  assert.doesNotMatch(fresh.controls, /旧文字/)
+  guard.ocr = oldOcr
+  const kept = await runner.annotatedSnap({ keepOcr: true })
+  assert.notEqual(guard.ocr, null, 'an explicit OCR action keeps its just-captured result')
+  assert.match(kept.controls, /旧文字/)
+})
+
+test('live startCall keeps OCR only when the last OCR step refreshed it without later settle', async () => {
+  const fg = { hwnd: '100', title: 'Mock', process: 'mock.exe', pid: 1, rect: [0, 0, 1000, 1000], dpi: 96 }
+  const oldOcr = {
+    at: performance.now(), window: '100', title: 'Mock', screenKey: '0,0,1000,1000',
+    lines: [{ name: '旧文字', role: 'ocr-text', x: 10, y: 10, w: 80, h: 20 }],
+  }
+  const freshOcr = {
+    at: performance.now(), window: '100', title: 'Mock', screenKey: '0,0,1000,1000',
+    lines: [{ name: '新文字', role: 'ocr-text', x: 20, y: 20, w: 80, h: 20 }],
+  }
+  const makeRunner = (runSteps) => {
+    let obsSeq = 0
+    const guard = {
+      ocr: oldOcr, observation: null, bounds: null, focusBefore: null,
+      resetReflection() {}, setSurface() {}, clearSurface() {}, attachSnapshot() {},
+      adoptSnapshot(raw, foreground) {
+        this.observation = { id: `obs_ocr_${++obsSeq}`, items: [], app: foreground, window: foreground.hwnd, title: foreground.title }
+        return this.observation
+      },
+      ocrHint() { return this.ocr },
+    }
+    const driver = {
+      async snap() {
+        return {
+          jpeg: Buffer.from('frame'), items: [], foreground: fg,
+          screen: { left: 0, top: 0, width: 1000, height: 1000 }, scaledWidth: 1000, scaledHeight: 1000,
+        }
+      },
+      async foreground() { return fg },
+      async activity() { return { idle: 999999 } },
+    }
+    const engine = {
+      guard,
+      exclusive: (fn) => fn(),
+      async runSteps() { return runSteps(guard) },
+    }
+    const runner = new LiveRunner({
+      llm: {}, route: ROUTE, attachments: fakeAttachments(), driver, engine, som: true, liveSettleMs: 0,
+    })
+    runner.waitScreenSettled = async () => {}
+    runner.takeBaseline = async () => {}
+    runner.scheduleShortcutScan = () => {}
+    return runner
+  }
+  const signal = () => new AbortController().signal
+
+  const refreshed = makeRunner((guard) => {
+    guard.ocr = { ...freshOcr, at: performance.now() }
+    return { result: 'OCR screen text', notes: [], marks: [] }
+  })
+  const okOut = await refreshed.startCall({ args: '{}' }, [{ action: 'ocr', effect: 'none' }], signal()).promise
+  assert.match(okOut.controls, /新文字/, 'fresh trailing OCR stays available to the next click-by-text')
+
+  const earlyReturn = makeRunner(() => ({ result: 'Browser page text', notes: [], marks: [] }))
+  const earlyOut = await earlyReturn.startCall({ args: '{}' }, [{ action: 'ocr', effect: 'none' }], signal()).promise
+  assert.equal(earlyReturn.engine.guard.ocr, null, 'OCR early return drops the old cache')
+  assert.doesNotMatch(earlyOut.controls, /旧文字/)
+
+  const trailingWait = makeRunner((guard) => {
+    guard.ocr = { ...freshOcr, at: performance.now() }
+    return { result: 'OCR screen text', notes: [], marks: [] }
+  })
+  const waitOut = await trailingWait.startCall(
+    { args: '{}' },
+    [{ action: 'ocr', effect: 'none' }, { action: 'wait', seconds: 0.25, effect: 'none' }],
+    signal(),
+  ).promise
+  assert.equal(trailingWait.engine.guard.ocr, null, 'OCR followed by wait is not guaranteed to match the new frame')
+  assert.doesNotMatch(waitOut.controls, /新文字/)
+
+  const settledAfterOcr = makeRunner((guard) => {
+    guard.ocr = { ...freshOcr, at: performance.now() }
+    return { result: 'OCR screen text', notes: [], marks: [], mutated: true }
+  })
+  const settledOut = await settledAfterOcr.startCall(
+    { args: '{}' },
+    [{ action: 'click', x: 10, y: 10, effect: 'none' }, { action: 'ocr', effect: 'none' }],
+    signal(),
+  ).promise
+  assert.equal(settledAfterOcr.engine.guard.ocr, null, 'OCR captured before a post-mutation settle wait is dropped')
+  assert.doesNotMatch(settledOut.controls, /新文字/)
+})
+
+test('cancelled live run does not recover a StaleObservation with another snapshot', async () => {
+  const fg = { hwnd: '200', title: 'Mock', process: 'mock.exe', pid: 1, rect: [0, 0, 1000, 1000], dpi: 96 }
+  let snaps = 0
+  let modelCalls = 0
+  const stop = new AbortController()
+  const guard = {
+    ocr: null, observation: null, bounds: null,
+    resetReflection() {}, setSurface() {}, attachSnapshot() {},
+    adoptSnapshot(raw, foreground) {
+      this.observation = { id: 'obs_abort', items: [], app: foreground, window: foreground.hwnd, title: foreground.title }
+      return this.observation
+    },
+  }
+  const driver = {
+    async snap() {
+      snaps++
+      return {
+        jpeg: Buffer.from('frame'),
+        items: [],
+        foreground: fg,
+        screen: { left: 0, top: 0, width: 1000, height: 1000 },
+        scaledWidth: 1000,
+        scaledHeight: 1000,
+      }
+    },
+    async foreground() { return fg },
+    async activity() { return { idle: 999999 } },
+    async cursor() { return null },
+  }
+  const llm = {
+    async *stream() {
+      modelCalls++
+      yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"click","x":100,"y":100,"effect":"none"}]}' }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    },
+  }
+  const engine = {
+    guard,
+    exclusive: (fn) => fn(),
+    async runSteps() {
+      stop.abort(Error('stop requested'))
+      throw Error('StaleObservation: the observation is stale.')
+    },
+  }
+  const runner = new LiveRunner({
+    llm, route: ROUTE, attachments: fakeAttachments(), engine, driver, som: true, liveSettleMs: 0,
+  })
+  const out = await runner.run('x', { externalStop: stop.signal })
+  assert.notEqual(out.reason, 'done')
+  assert.equal(modelCalls, 1, 'cancelled run must not ask the model for another round')
+  assert.equal(snaps, 1, 'cancelled run must not capture a recovery screenshot after StaleObservation')
+})
+
+test('internal live pause (external stop) cancels an in-flight desktop RPC', async () => {
+  const fg = { hwnd: '200', title: 'Mock', process: 'mock.exe', pid: 1, rect: [0, 0, 1000, 1000], dpi: 96 }
+  const rawItems = [{ id: 5, name: 'Go', role: 'button', x: 10, y: 10, w: 80, h: 30, invoke: true, iid: null }]
+  const guard = {
+    bounds: { x: 0, y: 0, width: 1000, height: 1000 },
+    observation: null,
+    resetReflection() {},
+    adoptSnapshot(raw, foreground) {
+      this.observation = {
+        id: 'obs_1',
+        items: raw.map((it, i) => ({
+          ...it,
+          x: Math.round(it.x + it.w / 2),
+          y: Math.round(it.y + it.h / 2),
+          token: `e1_${i + 1}`,
+          obsId: 'obs_1',
+        })),
+        app: foreground || fg,
+        window: (foreground || fg).hwnd,
+        title: (foreground || fg).title,
+      }
+      return this.observation
+    },
+    async refreshItems() { return this.observation },
+  }
+  let cancelReason = null
+  let rejectSteps
+  let stepsStarted
+  const started = new Promise((resolve) => { stepsStarted = resolve })
+  const driver = {
+    cancelPending(reason) {
+      cancelReason = reason
+      rejectSteps?.(new Error('desktop action cancelled'))
+    },
+    async snap() {
+      return {
+        jpeg: Buffer.from('frame'),
+        items: rawItems,
+        foreground: fg,
+        screen: { left: 0, top: 0, width: 1000, height: 1000 },
+        scaledWidth: 1000,
+        scaledHeight: 1000,
+      }
+    },
+    async foreground() { return fg },
+    async activity() { return { idle: 999999 } },
+    async cursor() { return null },
+  }
+  let call = 0
+  const llm = {
+    async *stream() {
+      call++
+      if (call === 1) {
+        yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"type","text":"abc","effect":"none"}]}' }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        return
+      }
+      yield { type: 'text-delta', index: 0, text: '已暂停' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  const engine = {
+    guard,
+    exclusive: (fn) => fn(),
+    runSteps() {
+      stepsStarted()
+      return new Promise((_resolve, reject) => { rejectSteps = reject })
+    },
+  }
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver, som: true })
+  const stop = new AbortController()
+  const runPromise = runner.run('x', { externalStop: stop.signal })
+  await started
+  stop.abort(new Error('stopped by user'))
+  const out = await runPromise
+  assert.equal(out.reason, 'stopped by user')
+  assert.equal(String(cancelReason), 'stopped by user', 'live.signal abort must forward the pause reason to cancelPending')
+  assert.equal(call, 1, 'no next model round may start after the internal pause')
 })

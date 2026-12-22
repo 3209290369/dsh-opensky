@@ -14,6 +14,7 @@ Add-Type -AssemblyName UIAutomationTypes
 
 $cs = @'
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -67,6 +68,11 @@ public static class OSK {
   [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref int lpdwSize);
   [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr hObject);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint cmd);
+  [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int index);
+  [DllImport("user32.dll")] static extern bool GetLayeredWindowAttributes(IntPtr hwnd, out uint key, out byte alpha, out uint flags);
+  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int value, int size);
   delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
   // Per-monitor DPI aware (v2) so coordinates and UIA rects stay in physical
@@ -114,6 +120,181 @@ public static class OSK {
     return best;
   }
 
+  public static bool IsCloakedWindow(IntPtr hwnd) {
+    try {
+      int cloaked = 0;
+      if (DwmGetWindowAttribute(hwnd, 14, out cloaked, 4) == 0) return cloaked != 0;
+    } catch {}
+    return false;
+  }
+  // WS_EX_TRANSPARENT windows (our click-through overlay/HUD, annotation
+  // layers, etc.) do not receive pointer input and must not occlude other
+  // windows or be returned as hit-test targets.
+  public static bool IsClickThrough(IntPtr hwnd) {
+    try {
+      int ex = GetWindowLong(hwnd, -20);
+      return (ex & 0x20) != 0;
+    } catch { return false; }
+  }
+  static bool IsLayeredWindow(IntPtr hwnd) {
+    try { return (GetWindowLong(hwnd, -20) & 0x80000) != 0; } catch { return false; }
+  }
+  // Layered windows that may be visually transparent (color key, alpha 0 or
+  // UpdateLayeredWindow per-pixel alpha) cannot be trusted as opaque targets
+  // from their rectangle alone in the EnumWindows fallback. Opaque layered
+  // windows (LWA_ALPHA with alpha > 0) stay eligible.
+  static bool IsFallbackTransparent(IntPtr hwnd) {
+    try {
+      if (!IsLayeredWindow(hwnd)) return false;
+      uint key; byte alpha; uint flags;
+      if (!GetLayeredWindowAttributes(hwnd, out key, out alpha, out flags)) return true;
+      const uint LWA_COLORKEY = 1, LWA_ALPHA = 2;
+      if ((flags & LWA_COLORKEY) != 0) return true;
+      if ((flags & LWA_ALPHA) != 0 && alpha == 0) return true;
+      return false;
+    } catch { return false; }
+  }
+  static bool RectEmpty(RECT r) { return r.Right <= r.Left || r.Bottom <= r.Top; }
+  static RECT IntersectRects(RECT a, RECT b) {
+    RECT o;
+    o.Left = Math.Max(a.Left, b.Left);
+    o.Top = Math.Max(a.Top, b.Top);
+    o.Right = Math.Min(a.Right, b.Right);
+    o.Bottom = Math.Min(a.Bottom, b.Bottom);
+    return o;
+  }
+  static long RectArea(RECT r) { return RectEmpty(r) ? 0 : (long)(r.Right - r.Left) * (long)(r.Bottom - r.Top); }
+  static void SubtractRect(List<RECT> pieces, RECT cut) {
+    if (RectEmpty(cut)) return;
+    var next = new List<RECT>();
+    for (int i = 0; i < pieces.Count; i++) {
+      RECT r = pieces[i];
+      RECT ov = IntersectRects(r, cut);
+      if (RectEmpty(ov)) { next.Add(r); continue; }
+      RECT top; top.Left = r.Left; top.Top = r.Top; top.Right = r.Right; top.Bottom = ov.Top;
+      if (!RectEmpty(top)) next.Add(top);
+      RECT bottom; bottom.Left = r.Left; bottom.Top = ov.Bottom; bottom.Right = r.Right; bottom.Bottom = r.Bottom;
+      if (!RectEmpty(bottom)) next.Add(bottom);
+      RECT left; left.Left = r.Left; left.Top = ov.Top; left.Right = ov.Left; left.Bottom = ov.Bottom;
+      if (!RectEmpty(left)) next.Add(left);
+      RECT right; right.Left = ov.Right; right.Top = ov.Top; right.Right = r.Right; right.Bottom = ov.Bottom;
+      if (!RectEmpty(right)) next.Add(right);
+    }
+    pieces.Clear();
+    pieces.AddRange(next);
+  }
+
+  // Top-level root window under (x,y). WindowFromPoint may still return a
+  // click-through overlay on some Windows builds, so fall back to a Z-order
+  // EnumWindows scan that skips transparent/cloaked/iconic windows.
+  public static long WindowAt(int x, int y) {
+    try {
+      POINT p;
+      p.X = x;
+      p.Y = y;
+      IntPtr hit = WindowFromPoint(p);
+      if (hit != IntPtr.Zero) {
+        IntPtr root = GetAncestor(hit, 2);
+        if (root == IntPtr.Zero) root = hit;
+        if (IsWindowVisible(root) && !IsIconic(root) && !IsCloakedWindow(root) && !IsClickThrough(root)) {
+          return root.ToInt64();
+        }
+      }
+    } catch {}
+    long found = 0;
+    try {
+      EnumWindows((hw, l) => {
+        if (found != 0) return false;
+        if (!IsWindowVisible(hw) || IsIconic(hw) || IsCloakedWindow(hw) || IsClickThrough(hw) || IsFallbackTransparent(hw)) return true;
+        RECT r;
+        if (!GetWindowRect(hw, out r)) return true;
+        if (x < r.Left || x >= r.Right || y < r.Top || y >= r.Bottom) return true;
+        var sb = new StringBuilder(128);
+        GetClassNameW(hw, sb, sb.Capacity);
+        string cls = sb.ToString();
+        if (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") { found = hw.ToInt64(); return false; }
+        found = hw.ToInt64();
+        return false;
+      }, IntPtr.Zero);
+    } catch { return 0; }
+    return found;
+  }
+
+  // True when (px,py) currently hit-tests to the given top-level window (a
+  // child control resolves to its root). This filters UIA controls hidden by
+  // occlusion, DWM cloaking, or another window on the same monitor.
+  public static bool PointVisibleFromWindow(long hwnd, int px, int py) {
+    if (hwnd == 0) return true;
+    try {
+      return WindowAt(px, py) == hwnd;
+    } catch { return false; }
+  }
+
+  // Top-level visible windows other than the foreground window that intersect
+  // the given capture rectangle and have a non-occluded visible area. Used
+  // when a snapshot explicitly targets a monitor/virtual desktop so UIA
+  // numbering is not limited to the foreground window's own controls.
+  public static long[] WindowsInRect(int x, int y, int w, int h) {
+    var hwnds = new List<long>();
+    var rects = new List<RECT>();
+    IntPtr fg = GetForegroundWindow();
+    RECT cap;
+    cap.Left = x; cap.Top = y; cap.Right = x + w; cap.Bottom = y + h;
+    try {
+      EnumWindows((hw, l) => {
+        if (!IsWindowVisible(hw) || IsIconic(hw) || IsCloakedWindow(hw) || IsClickThrough(hw)) return true;
+        RECT r;
+        if (!GetWindowRect(hw, out r)) return true;
+        if (RectEmpty(r)) return true;
+        RECT ov = IntersectRects(r, cap);
+        if (RectEmpty(ov)) return true;
+        var sb = new StringBuilder(128);
+        GetClassNameW(hw, sb, sb.Capacity);
+        string cls = sb.ToString();
+        if (cls == "Progman" || cls == "WorkerW") return true;
+        hwnds.Add(hw.ToInt64());
+        rects.Add(r);
+        return true;
+      }, IntPtr.Zero);
+    } catch {}
+    var outH = new List<long>();
+    var outA = new List<long>();
+    for (int i = 0; i < hwnds.Count; i++) {
+      long hwnd = hwnds[i];
+      if (hwnd == fg.ToInt64()) continue;
+      var sb = new StringBuilder(128);
+      GetClassNameW(new IntPtr(hwnd), sb, sb.Capacity);
+      string cls = sb.ToString();
+      if (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") continue;
+      // Z-order precedence: EnumWindows returns top-level windows top-to-bottom,
+      // so subtract every earlier window's clip from this window's visible area.
+      var pieces = new List<RECT>();
+      pieces.Add(IntersectRects(rects[i], cap));
+      for (int j = 0; j < i && pieces.Count > 0; j++) {
+        SubtractRect(pieces, IntersectRects(rects[j], cap));
+      }
+      long area = 0;
+      for (int k = 0; k < pieces.Count; k++) area += RectArea(pieces[k]);
+      if (area >= 64) { outH.Add(hwnd); outA.Add(area); }
+    }
+    for (int i = 0; i < outH.Count; i++) {
+      for (int j = i + 1; j < outH.Count; j++) {
+        if (outA[j] > outA[i]) {
+          long th = outH[i]; outH[i] = outH[j]; outH[j] = th;
+          long ta = outA[i]; outA[i] = outA[j]; outA[j] = ta;
+        }
+      }
+    }
+    // Bound the number of extra UIA scans per snapshot to the largest visible
+    // helper windows; this keeps multi-monitor/all captures from scaling with
+    // every tiny always-on-top window on the desktop.
+    if (outH.Count > 8) {
+      outH.RemoveRange(8, outH.Count - 8);
+      outA.RemoveRange(8, outA.Count - 8);
+    }
+    return outH.ToArray();
+  }
+
   // Milliseconds since the last mouse/keyboard input in this desktop session (ours included).
   public static uint IdleMs() {
     LASTINPUTINFO lii = new LASTINPUTINFO();
@@ -138,10 +319,22 @@ public static class OSK {
   public static void KeyChordEx(int[] vks, int repeat, int holdMs) {
     if (repeat < 1) repeat = 1;
     for (int r = 0; r < repeat; r++) {
-      int n = 0;
-      for (int i = 0; i < vks.Length; i++) { KeyEvent((ushort)vks[i], true); n++; System.Threading.Thread.Sleep(8); }
-      if (holdMs > 0) System.Threading.Thread.Sleep(holdMs);
-      for (int i = n - 1; i >= 0; i--) { KeyEvent((ushort)vks[i], false); System.Threading.Thread.Sleep(8); }
+      int down = 0;
+      try {
+        while (down < vks.Length) {
+          KeyEvent((ushort)vks[down], true);
+          down++;
+          System.Threading.Thread.Sleep(8);
+        }
+        if (holdMs > 0) System.Threading.Thread.Sleep(holdMs);
+      } finally {
+        // Always send key-up for anything already pressed (including when an
+        // exception interrupts the hold/loop) so modifiers cannot stay stuck.
+        for (int i = down - 1; i >= 0; i--) {
+          try { KeyEvent((ushort)vks[i], false); } catch {}
+          System.Threading.Thread.Sleep(8);
+        }
+      }
       if (r + 1 < repeat) System.Threading.Thread.Sleep(50);
     }
   }
@@ -307,6 +500,11 @@ public static class OSK {
     return new Rectangle(x1, y1, Math.Max(1, x2 - x1), Math.Max(1, y2 - y1));
   }
 
+  public static int[] ClampRect(int x, int y, int w, int h) {
+    var r = ClampToVirtual(x, y, w, h);
+    return new int[] { r.X, r.Y, r.Width, r.Height };
+  }
+
   static Bitmap CapturePrimary(out Rectangle r) {
     var b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
     r = new Rectangle(b.X, b.Y, b.Width, b.Height);
@@ -458,7 +656,7 @@ public static class OSK {
   // cursor before physical input, then restore them if the action did not
   // open a menu, dialog, or new window.
   static IntPtr bUserFg = IntPtr.Zero, bTargetFg = IntPtr.Zero, bInvokeFg = IntPtr.Zero;
-  static bool bActive = false, bHaveOrigCursor = false, bHaveInvokeFg = false;
+  static bool bActive = false, bHaveOrigCursor = false, bHaveInvokeFg = false, bHoldRestore = false;
   static int bOrigX = 0, bOrigY = 0, bLastX = 0, bLastY = 0;
 
   static bool SameProcess(IntPtr a, IntPtr b) {
@@ -539,7 +737,15 @@ public static class OSK {
     }
     nowFg = GetForegroundWindow();
     bool ok = bTargetFg == IntPtr.Zero || nowFg == bTargetFg || SameProcess(nowFg, bTargetFg);
-    if (!ok) bActive = false;
+    if (!ok) {
+      // Failed activation must not leave a cached user foreground/cursor for
+      // the next borrow or for borrow_release to restore to the wrong window.
+      bActive = false;
+      bUserFg = IntPtr.Zero;
+      bTargetFg = IntPtr.Zero;
+      bHaveOrigCursor = false;
+      bHoldRestore = false;
+    }
     return ok;
   }
 
@@ -556,8 +762,26 @@ public static class OSK {
     bool popup = HasOpenPopup(bTargetFg) || HasOpenPopup(fg);
     bool newWindow = fg != IntPtr.Zero && fg != bTargetFg && fg != bUserFg && !popup;
     int flags = 0;
-    if (popup || newWindow) { flags |= 4; return flags; }
-    if (bUserFg != IntPtr.Zero) {
+    if (popup || newWindow) {
+      // Keep this menu/dialog/new window in front and remember it: later
+      // steps in the same tool call are operating in the new foreground and
+      // must not be snapped back to the user's original window after each one.
+      bHoldRestore = true;
+      flags |= 4;
+      return flags;
+    }
+    if (bHoldRestore) {
+      if (bUserFg != IntPtr.Zero && fg == bUserFg) {
+        // The agent/user returned to the original foreground window.
+        flags |= 1;
+        bUserFg = IntPtr.Zero;
+        bHoldRestore = false;
+      } else {
+        // Still working in a window kept foreground by an earlier step;
+        // restore the user's original window only at BorrowRelease (end of call).
+        flags |= 4;
+      }
+    } else if (bUserFg != IntPtr.Zero) {
       if (fg == bUserFg) { flags |= 1; bUserFg = IntPtr.Zero; }
       else if (fg == bTargetFg || fg == IntPtr.Zero) {
         if (ForceForeground(bUserFg.ToInt64())) { flags |= 1; bUserFg = IntPtr.Zero; }
@@ -596,7 +820,21 @@ public static class OSK {
       bHaveOrigCursor = false;
     }
     bTargetFg = IntPtr.Zero;
+    bHoldRestore = false;
     return flags;
+  }
+
+  // Cancellation / user takeover cleanup: forget any held foreground/cursor
+  // state WITHOUT restoring it (restoring would steal focus from the user who
+  // just took control). Next BorrowBegin starts from a clean slate.
+  public static void BorrowReset() {
+    bActive = false;
+    bUserFg = IntPtr.Zero;
+    bTargetFg = IntPtr.Zero;
+    bHaveOrigCursor = false;
+    bHoldRestore = false;
+    bLastX = 0;
+    bLastY = 0;
   }
 
   // Background InvokePattern / ValuePattern helpers: restore the user's
@@ -796,6 +1034,28 @@ public static class OSK {
       using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(r.X, r.Y, 0, 0, new Size(r.Width, r.Height), CopyPixelOperation.SourceCopy);
       return bmp;
     } catch { bmp.Dispose(); throw; }
+  }
+
+  // Timing hint only: never used for image reuse or authorization. Sample
+  // the display locally, avoiding full-size 24-bit conversion and JPEG / IPC.
+  public static string SettleSample(int x, int y, int w, int h) {
+    var rect = ClampToVirtual(x, y, w, h);
+    using (var bmp = new Bitmap(rect.Width, rect.Height, PixelFormat.Format32bppRgb)) {
+      using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(rect.Location, Point.Empty, rect.Size);
+      var bits = bmp.LockBits(new Rectangle(Point.Empty, rect.Size), ImageLockMode.ReadOnly, bmp.PixelFormat);
+      try {
+        int dx = Math.Max(1, rect.Width / 400), dy = Math.Max(1, rect.Height / 300);
+        int[] row = new int[rect.Width];
+        ulong v = 1469598103934665603UL;
+        for (int j = 0; j < rect.Height; j += dy) {
+          Marshal.Copy(IntPtr.Add(bits.Scan0, j * bits.Stride), row, 0, row.Length);
+          for (int i = j % dx; i < row.Length; i += dx) {
+            v ^= (uint)(row[i] & 0x00ffffff); v *= 1099511628211UL;
+          }
+        }
+        return rect.ToString() + ":" + v.ToString("x16");
+      } finally { bmp.UnlockBits(bits); }
+    }
   }
 
   public static void SnapStart(int x, int y, int w, int h) {
@@ -1084,7 +1344,7 @@ function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd) {
               }
               if ($displayName.Length -gt 96) { $displayName = $displayName.Substring(0, 96) }
             } elseif ($displayName.Length -gt 96) {
-              $displayName = ''
+              $displayName = $displayName.Substring(0, 96)
             }
           }
           if ($displayName.Length -gt 0) {
@@ -1369,11 +1629,59 @@ function Uia-MenuShortcuts([int]$maxNodes, [int]$maxItems, [int]$maxMs, [long]$h
 # Build the numbered Set-of-Mark list for a live snapshot: named, reasonable-size
 # controls inside the captured area, de-duplicated by label + coarse position,
 # preferring InvokePattern-capable controls.
-function Get-NumberedItems([int]$maxItems, $cap = $null, [long]$hwnd = 0) {
+function Get-NumberedItems([int]$maxItems, $cap = $null, [long]$hwnd = 0, [long[]]$extraHwnds = @()) {
   # Bind the UIA scan to the same foreground window that produced the capture
   # rect; resolving the foreground again here could mix another window's items
   # into this screenshot if focus changes between measurement and scan.
-  $raw = Uia-Items 300 64 $hwnd
+  $raw = New-Object System.Collections.ArrayList
+  foreach ($h in @($hwnd) + @($extraHwnds)) {
+    $lh = [long]$h
+    if ($lh -eq 0 -and $raw.Count -gt 0) { continue }
+    foreach ($it in (Uia-Items 300 64 $lh)) {
+      if ($lh -ne 0) {
+        # Skip controls whose centre is covered by another window or clipped
+        # away from that window's non-occluded region.
+        $cx = [int](([double]$it.x) + ([double]$it.w) / 2)
+        $cy = [int](([double]$it.y) + ([double]$it.h) / 2)
+        $isVisible = $true
+        try { $isVisible = [OSK]::PointVisibleFromWindow($lh, $cx, $cy) } catch { $isVisible = $false }
+        if (-not $isVisible) { continue }
+      }
+      try { $it | Add-Member -NotePropertyName targetWindow -NotePropertyValue ([long]$lh) -Force } catch {}
+      [void]$raw.Add($it)
+    }
+  }
+  # When extra windows are scanned, interleave their raw rows with the
+  # foreground window's rows before applying the global maxItems cap so a
+  # foreground app with many controls cannot starve controls visible on
+  # another monitor.
+  if (@($extraHwnds).Count -gt 0 -and $raw.Count -gt 0) {
+    $owners = New-Object System.Collections.ArrayList
+    foreach ($h in @($hwnd) + @($extraHwnds)) {
+      $oh = [long]$h
+      if (-not $owners.Contains($oh)) { [void]$owners.Add($oh) }
+    }
+    $groups = @{}
+    foreach ($ow in $owners) { $groups["$ow"] = New-Object System.Collections.ArrayList }
+    foreach ($it in $raw) {
+      $ow = if ($null -ne $it.targetWindow) { [long]$it.targetWindow } else { [long]$hwnd }
+      $gk = "$ow"
+      if ($groups.ContainsKey($gk)) { [void]$groups[$gk].Add($it) } else { [void]$groups[[string]([long]$hwnd)].Add($it) }
+    }
+    $inter = New-Object System.Collections.ArrayList
+    $ix = 0
+    while ($true) {
+      $any = $false
+      foreach ($ow in $owners) {
+        $arr = $groups["$ow"]
+        if ($ix -lt $arr.Count) { [void]$inter.Add($arr[$ix]); $any = $true }
+      }
+      if (-not $any) { break }
+      $ix++
+    }
+    if ($inter.Count -gt 0) { $raw = $inter }
+  }
+
   $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
   $bx = [int]$b.X; $by = [int]$b.Y; $bw = [int]$b.Width; $bh = [int]$b.Height
   if ($null -ne $cap) { $bx = [int]$cap.x; $by = [int]$cap.y; $bw = [int]$cap.w; $bh = [int]$cap.h }
@@ -1406,7 +1714,8 @@ function Get-NumberedItems([int]$maxItems, $cap = $null, [long]$hwnd = 0) {
       x = [int]$it.x; y = [int]$it.y; w = [int]$it.w; h = [int]$it.h;
       invoke = [bool]$it.invoke; settable = [bool]$it.settable; sensitive = [bool]$it.sensitive; isPassword = [bool]$it.isPassword;
       automationId = [string]$it.automationId;
-      iid = $it.iid; source = 'uia'
+      iid = $it.iid; source = 'uia';
+      window = if ($null -ne $it.targetWindow) { [long]$it.targetWindow } else { [long]$hwnd }
     })
   }
   return $out
@@ -1436,7 +1745,9 @@ function Get-MonitorList {
 
 # Resolve a monitor spec: auto/foreground (default) = monitor holding the
 # foreground window; primary; all/virtual/desktop = whole virtual desktop;
-# 1..N or \\.\DISPLAYn = one monitor. Unknown values fall back to primary.
+# 1..N or \\.\DISPLAYn = one monitor. Explicit unknown values are rejected;
+# only auto/foreground falls back to primary if the foreground monitor cannot
+# be determined.
 function Resolve-MonitorSpec($spec, $fg) {
   $mons = @(Get-MonitorList)
   $raw = ''
@@ -1466,6 +1777,11 @@ function Resolve-MonitorSpec($spec, $fg) {
         }
       }
     }
+  }
+  if (-not $isAuto -and $null -eq $picked) {
+    $cnt = @($mons).Count
+    $word = if ($cnt -eq 1) { 'monitor' } else { 'monitors' }
+    throw "Invalid monitor '$raw': this PC has $cnt $word; use 1-$cnt, 'primary', 'all' or 'auto'."
   }
   if ($null -eq $picked -and $isAuto -and $null -ne $fg -and $null -ne $fg.rect -and @($fg.rect).Count -ge 4) {
     try {
@@ -1968,6 +2284,11 @@ function Handle-Request($req) {
       return $info
     }
     'cursor' { $c = [OSK]::Cursor(); return [pscustomobject]@{ x = $c[0]; y = $c[1] } }
+    'windowat' {
+      $wx = [int]$req.x; $wy = [int]$req.y
+      $wh = [long][OSK]::WindowAt($wx, $wy)
+      return [pscustomobject]@{ hwnd = "$wh"; x = $wx; y = $wy }
+    }
     'move' { if ($req.dry) { return $true }; [OSK]::MoveTo([int]$req.x, [int]$req.y); return $true }
     'click' {
       $right = [bool]$req.right; if ($null -eq $req.right) { $right = $false }
@@ -2079,7 +2400,11 @@ function Handle-Request($req) {
     }
     'diffmark' {
       $rx = 0; $ry = 0; $rw = 0; $rh = 0
-      if ($null -ne $req.rect) { $rx = [int]$req.rect[0]; $ry = [int]$req.rect[1]; $rw = [int]$req.rect[2]; $rh = [int]$req.rect[3] }
+      if ($null -ne $req.rect) {
+        $rx = [int]$req.rect[0]; $ry = [int]$req.rect[1]; $rw = [int]$req.rect[2]; $rh = [int]$req.rect[3]
+        # An explicit empty/invalid rect is not a request for the whole mark.
+        if ($rw -le 0 -or $rh -le 0) { return [pscustomobject]@{ mismatch = $false; changed = 0; total = 1 } }
+      }
       $r = [OSK]::DiffMarkRegion($rx, $ry, $rw, $rh)
       if ($r -eq 'nomark') { return [pscustomobject]@{ nomark = $true } }
       if ($r -eq 'size-mismatch') { return [pscustomobject]@{ mismatch = $true; changed = 1; total = 1 } }
@@ -2094,6 +2419,12 @@ function Handle-Request($req) {
       $s = [OSK]::ZoomJpeg($rx, $ry, $rw, $rh, $zMax, $zQ)
       $p = $s.Split(',', 3)
       return [pscustomobject]@{ jpeg = $p[2]; width = [int]$p[0]; height = [int]$p[1]; bytes = $p[2].Length }
+    }
+    'settleSample' {
+      $fg = Get-ForegroundInfo
+      $mon = Resolve-MonitorSpec $req.monitor $fg
+      $sample = [OSK]::SettleSample($mon.left, $mon.top, $mon.width, $mon.height)
+      return ([string]$fg.hwnd + ':' + $sample)
     }
     'snap' {
       $maxEdge = 1024; if ($req.maxEdge) { $maxEdge = [int]$req.maxEdge }
@@ -2113,6 +2444,7 @@ function Handle-Request($req) {
         # explicitly asks for a monitor (primary/all/1..N), show that whole
         # region instead of silently cropping it to the foreground window.
         $explicitMon = $false
+        $mraw = ''
         if ($null -ne $req.monitor) {
           $mraw = ([string]$req.monitor).Trim().ToLowerInvariant()
           if ($mraw -ne '' -and $mraw -ne 'auto' -and $mraw -ne 'foreground' -and $mraw -ne 'fg') { $explicitMon = $true }
@@ -2126,7 +2458,27 @@ function Handle-Request($req) {
         $reuse = $req.reuse
         # Always rescan UIA so focus/name/enabled changes are not missed by the
         # screenshot reuse check; reuse now only skips JPEG rendering/attachment.
-        $items = @(Get-NumberedItems 30 $cap ([long]$fgSnap.hwnd))
+        # Explicit monitor/all captures also scan visible windows intersecting
+        # the capture rect, so controls on another monitor are numbered too.
+        # "primary"/"main" skips the extra UIA pass only when the foreground
+        # window already lives on that same primary monitor; if the foreground
+        # window is on a secondary display the primary capture still needs
+        # controls from the windows visible there.
+        $skipPrimaryExtras = $false
+        if ($explicitMon -and ($mraw -eq 'primary' -or $mraw -eq 'main')) {
+          try {
+            $fgMon = Resolve-MonitorSpec 'fg' $fgSnap
+            if ([int]$fgMon.index -eq [int]$mon.index) { $skipPrimaryExtras = $true }
+          } catch {}
+        }
+        $extraHwnds = @()
+        if ($explicitMon -and -not $skipPrimaryExtras) {
+          try {
+            $extraHwnds = @([OSK]::WindowsInRect([int]$cap.x, [int]$cap.y, [int]$cap.w, [int]$cap.h) |
+              Where-Object { $_ -and ([long]$_) -ne [long]$fgSnap.hwnd })
+          } catch { $extraHwnds = @() }
+        }
+        $items = @(Get-NumberedItems 30 $cap ([long]$fgSnap.hwnd) $extraHwnds)
         $items = @(Assign-StableIds $items $prevList)
         $vis = ''
         try { $vis = [OSK]::SnapPendingHash() } catch {}
@@ -2183,10 +2535,19 @@ function Handle-Request($req) {
           foreground = $fgSnap
         }
       }
-      $bytes = [OSK]::SnapJpegRect([int]$mon.left, [int]$mon.top, [int]$mon.width, [int]$mon.height, $maxEdge, $quality)
+      if (@($req.rect).Count -ge 4) {
+        $cr = [OSK]::ClampRect([int]$req.rect[0], [int]$req.rect[1], [int]$req.rect[2], [int]$req.rect[3])
+        $cx = [int]$cr[0]; $cy = [int]$cr[1]
+        $cw = [Math]::Max(1, [int]$cr[2]); $ch = [Math]::Max(1, [int]$cr[3])
+        $bytes = [OSK]::SnapJpegRect($cx, $cy, $cw, $ch, $maxEdge, $quality)
+        $cap = [pscustomobject]@{ x = $cx; y = $cy; w = $cw; h = $ch; mode = 'rect' }
+        $nw = $cw; $nh = $ch
+      } else {
+        $bytes = [OSK]::SnapJpegRect([int]$mon.left, [int]$mon.top, [int]$mon.width, [int]$mon.height, $maxEdge, $quality)
+        $cap = [pscustomobject]@{ x = [int]$mon.left; y = [int]$mon.top; w = [int]$mon.width; h = [int]$mon.height; mode = 'full' }
+        $nw = [int]$mon.width; $nh = [int]$mon.height
+      }
       $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-      $cap = [pscustomobject]@{ x = [int]$mon.left; y = [int]$mon.top; w = [int]$mon.width; h = [int]$mon.height; mode = 'full' }
-      $nw = [int]$mon.width; $nh = [int]$mon.height
       if ([Math]::Max($nw, $nh) -gt $maxEdge) {
         $sc = [double]$maxEdge / [Math]::Max($nw, $nh)
         $nw = [Math]::Max(2, [int][Math]::Round($nw * $sc))
@@ -2240,7 +2601,14 @@ function Handle-Request($req) {
       $target = [long]0; if ($req.targetHwnd) { $target = [long]$req.targetHwnd }
       if ($borrow) { [OSK]::RememberInvokeForeground() }
       try {
-        $pat = $entry.el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+        $pat = $null
+        try {
+          $pat = $entry.el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+        } catch [System.InvalidOperationException] {
+          # .NET throws localizable "element does not support the requested
+          # pattern" text; normalize it so engine fallback never depends on OS locale.
+          throw 'Control has no InvokePattern.'
+        }
         if ($null -eq $pat) { throw 'Control has no InvokePattern.' }
         $pat.Invoke()
         # Invoke already succeeded: a failed foreground restore must never turn
@@ -2303,6 +2671,10 @@ function Handle-Request($req) {
         restoredForeground = (($flags -band 1) -ne 0);
         restoredCursor = (($flags -band 2) -ne 0)
       }
+    }
+    'borrow_reset' {
+      [OSK]::BorrowReset()
+      return [pscustomobject]@{ reset = $true }
     }
     'ocr' {
       $maxEdge = 1024; if ($req.maxEdge) { $maxEdge = [int]$req.maxEdge }

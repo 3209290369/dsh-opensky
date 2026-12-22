@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { local, maxSteps, validate, withoutCommandPrefix } from './commands.js'
+import { CURSOR_TARGET, markCursorTarget } from './shortcuts.js'
 import { isSensitiveControl } from './policy.js'
 
 const request = (text) => withoutCommandPrefix(String(text).trim())
@@ -124,7 +125,12 @@ function parseInputs(fields, argument, single) {
 function bind({ steps, fields }, argument, single) {
   const inputs = parseInputs(fields, argument, single)
   // Parse commands first. Values can only fill their designated text field.
-  return steps.map(({ field, ...step }) => {
+  return steps.map((raw) => {
+    const { field, ...step } = raw
+    // The cursor-target marker is a non-enumerable Symbol, so object spread
+    // drops it. Re-apply it to the rebound step so saved local "click" /
+    // "double-click" / "right-click" workflow lines still pass validation.
+    if (raw[CURSOR_TARGET] === true) markCursorTarget(step)
     if (field) step.text = inputs[field]
     if (
       ['click', 'wait for', 'expect'].includes(step.action) &&
@@ -323,9 +329,11 @@ function obsItems(obs) {
 
 function findRecordItem(step, item, beforeObs, afterObs) {
   if (item && item.name && !sensitiveItem(item)) return item
-  if (step.browserRef || step.browser_ref) {
-    const name = step.browserName || item?.name || ''
-    if (name) return { name, role: step.browserRole || item?.role || 'element', source: 'cdp' }
+  const btext = step.browserText !== undefined ? step.browserText : step.browser_text
+  if (step.browserRef || step.browser_ref || btext) {
+    const isRef = !!(step.browserRef || step.browser_ref)
+    const name = step.browserName || item?.name || (isRef ? '' : btext) || ''
+    if (name) return { name: String(name), role: step.browserRole || item?.role || 'textbox', source: 'cdp' }
   }
   const pools = [obsItems(beforeObs), obsItems(afterObs)]
   const token = step.token
@@ -383,11 +391,28 @@ function selectorFromItem(item, step) {
   if (aid) sel.automationId = aid.slice(0, 96)
   const src = String(item.source || '').trim()
   if (src && src !== 'uia') sel.source = src.slice(0, 16)
-  if (step.browserRef || step.browser_ref) {
+  const btext = step.browserText !== undefined ? step.browserText : step.browser_text
+  if (step.browserRef || step.browser_ref || btext) {
     sel.source = 'cdp'
-    if (step.browserName) sel.name = String(step.browserName).replace(/\s+/g, ' ').trim().slice(0, 96)
+    const fallbackName = (step.browserRef || step.browser_ref) ? '' : btext
+    const chosen = step.browserName || item.name || fallbackName
+    if (chosen) sel.name = String(chosen).replace(/\s+/g, ' ').trim().slice(0, 96)
     if (step.browserRole) sel.role = String(step.browserRole).trim().toLowerCase().slice(0, 24)
   }
+  return sel
+}
+
+function selectorFromFocusField(field) {
+  if (!field || typeof field !== 'object' || focusFieldSensitive({ focus: { field } })) return null
+  const sec = { name: field.name, role: field.role, automationId: field.automationId || field.automation_id || '' }
+  if (isSensitiveControl(sec)) return null
+  const name = String(field.name ?? '').replace(/\s+/g, ' ').trim().slice(0, 96)
+  if (!name) return null
+  const sel = { name }
+  const role = String(field.role ?? '').trim().toLowerCase()
+  if (role) sel.role = role.slice(0, 24)
+  const aid = String(field.automationId || field.automation_id || '').trim()
+  if (aid) sel.automationId = aid.slice(0, 96)
   return sel
 }
 
@@ -477,13 +502,18 @@ export class WorkflowRecorder {
       // control cannot be resolved against the observations.
       if (sensitiveItem(rawItem)) { markSkipped(); continue }
       // Typing goes to whatever control currently has focus, so skip it when
-      // either snapshot shows a sensitive focused field. setValue targets an
-      // explicit control item instead (checked above/below), so sensitive focus
-      // elsewhere must not drop a valid setValue on a normal field.
-      if (action === 'type' && (focusFieldSensitive(beforeObs) || focusFieldSensitive(afterObs))) { markSkipped(); continue }
+      // either snapshot or this step's own focus probe shows a sensitive field.
+      // setValue targets an explicit control item instead (checked above/below),
+      // so sensitive focus elsewhere must not drop a valid setValue on a normal
+      // field.
+      if (action === 'type' && (focusFieldSensitive(beforeObs) || focusFieldSensitive(afterObs) || focusFieldSensitive({ focus: { field: entry?.focus } }))) { markSkipped(); continue }
       const item = findRecordItem({ ...step, action }, rawItem, beforeObs, afterObs)
       if (sensitiveItem(item)) { markSkipped(); continue }
-      const selector = selectorFromItem(item, { ...step, action })
+      let selector = selectorFromItem(item, { ...step, action })
+      // A UIA type step may target the currently focused edit control without a
+      // clicked item. Persist that focused field's selector so replay can verify
+      // (or restore) focus instead of typing into whatever happens to be focused.
+      if (!selector && action === 'type' && entry?.focus) selector = selectorFromFocusField(entry.focus)
       const rec = { action, effect: step.effect || 'none' }
       const beforeTitle = String(beforeObs?.title ?? '').replace(/\s+/g, ' ').trim()
       const afterTitle = String(afterObs?.title ?? '').replace(/\s+/g, ' ').trim()
@@ -1022,6 +1052,36 @@ async function replayRich(record, steps, { guard, runStep, signal, check, direct
         // whatever happens to have focus.
         actionStep.browserText = step.selector.name
         if (step.selector.role) actionStep.browserRole = step.selector.role
+      } else if (step.action === 'type' && step.selector?.name) {
+        // UIA type steps carry the focused control's selector when it was
+        // recorded. Re-resolve it before typing: if the field vanished or is
+        // sensitive, stop; if focus drifted, click the recorded control first
+        // so keystrokes cannot land in a different field of the same window.
+        const target = await findRichItem(guard, step.selector, { allowOcr: false })
+        if (!target) {
+          logDeviation(i, step, 'StepFailed', 'recorded type target not found by UIA')
+          throw Error(`Step ${i + 1}: control "${step.selector.name}" not found for type; refusing to type into an unverified field.`)
+        }
+        if (target.sensitive || target.isPassword || isSensitiveControl(target)) {
+          logDeviation(i, step, 'StepFailed', 'recorded type target is a sensitive field')
+          const err = Error(`Step ${i + 1}: refusing to type into sensitive field "${step.selector.name}".`)
+          err.code = 'SENSITIVE_FIELD_REFUSED'
+          throw err
+        }
+        await verifyResolvedTargetWindow(step, target)
+        if (target.focused !== true) {
+          logDeviation(i, step, 'TypeTargetRefocused', `type target "${step.selector.name}" was not focused; clicking it first`)
+          await exec({ action: 'click', x: target.x, y: target.y, effect: 'none', item: target, text: target.name })
+        }
+      } else if (step.action === 'type') {
+        // Keep schema validation errors first (e.g. overlong text) before the
+        // fail-closed selector check.
+        validate([actionStep], { allowInternalItem: true })
+        // Legacy/hand-written type steps without a selector cannot prove which
+        // field has focus; typing would send keystrokes to whatever app or
+        // field currently owns focus. Fail closed and require re-recording.
+        logDeviation(i, step, 'StepFailed', 'type step has no recorded selector')
+        throw Error(`Step ${i + 1}: refusing to type into an unverified field because this type step has no recorded selector. Re-record the workflow so the field selector is saved.`)
       }
       if (step.action === 'press') {
         if (Number(step.repeat) > 1) actionStep.repeat = Math.min(20, Math.round(Number(step.repeat)))

@@ -6,16 +6,188 @@ import { mkdtempSync, writeFileSync, existsSync, unlinkSync, readFileSync, utime
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { LiveRunner, compactStepLabel } from '../live.js'
+import { LiveRunner, compactStepLabel, normalizeMonitorArg } from '../live.js'
 import { WindowsDriver } from '../driver.js'
 import { BrowserCDP } from '../browser-cdp.js'
 import { Guard } from '../guard.js'
-import { isSensitiveControl, safeControlName } from '../policy.js'
+import { isSensitiveControl, safeControlName, evaluatePolicy } from '../policy.js'
 import { Engine } from '../engine.js'
 import { WorkflowRecorder, workflow, saveWorkflowDraft, acquireWorkflowLock } from '../workflows.js'
-import { validate } from '../commands.js'
+import { validate, local } from '../commands.js'
 import { sseData, ResponsesClient } from '../fast-client.js'
-import { stepLabel } from '../index.js'
+import { stepLabel, resolveLiveRoute } from '../index.js'
+
+test('waitFor change region validation rejects degenerate regions and zero-area regions never diff the whole screen', async () => {
+  assert.doesNotThrow(() => validate([{ action: 'waitFor', expect: { change: true }, x: 10, y: 20, w: 300, h: 200, effect: 'none' }]))
+  assert.throws(() => validate([{ action: 'waitFor', expect: { change: true }, x: 10, y: 20, w: 0, h: 200, effect: 'none' }]), /waitFor region/)
+  assert.throws(() => validate([{ action: 'waitFor', expect: { change: true }, x: 10, y: 20, w: 300, h: 0, effect: 'none' }]), /waitFor region/)
+  assert.throws(() => validate([{ action: 'waitFor', expect: { change: true }, x: 10, y: 20, w: -5, h: 200, effect: 'none' }]), /waitFor region/)
+  assert.throws(() => validate([{ action: 'waitFor', expect: { change: true }, x: 900, y: 20, w: 300, h: 200, effect: 'none' }]), /waitFor region/)
+  assert.throws(() => validate([{ action: 'waitFor', expect: { change: true }, x: 10, w: 300, h: 200, effect: 'none' }]), /waitFor region/)
+
+  let diffCalls = 0
+  const engine = Object.create(Engine.prototype)
+  engine.guard = {
+    view: () => ({ x: 0, y: 0, width: 1000, height: 1000 }),
+    regionPx: () => ({ x: 1000, y: 0, w: 0, h: 100 }),
+  }
+  engine.driver = {
+    async markScreen() { return { left: 0, top: 0, width: 1000, height: 1000 } },
+    async diffMark() { diffCalls++; return { mismatch: false, changed: 500, total: 1000 } },
+  }
+  const out = await engine.waitFor(
+    { action: 'waitFor', expect: { change: true }, x: 1000, y: 0, w: 100, h: 100, timeoutMs: 140, intervalMs: 40 },
+    () => {},
+  )
+  assert.equal(diffCalls, 0, 'a clamped-to-zero region must not fall back to whole-screen diffMark')
+  assert.equal(out.ok, false, 'a zero-area region wait must fail closed instead of succeeding on unrelated changes')
+  assert.match(out.message, /timed out/)
+})
+
+test('BrowserCDP.typeActive refuses when a focus handler redirects focus to a password or another field', async () => {
+  const passwordEl = {
+    tagName: 'INPUT', type: 'password', isConnected: true, isContentEditable: false, value: '',
+    getAttribute() { return null }, getRootNode() { return null },
+  }
+  let redirectTo = passwordEl
+  const otherEl = {
+    tagName: 'INPUT', type: 'text', isConnected: true, isContentEditable: false, value: '',
+    getAttribute(n) { return n === 'name' ? 'other-search' : null }, getRootNode() { return null },
+  }
+  const doc = {
+    activeElement: null, body: {}, documentElement: {}, title: 'Test',
+    getElementById() { return null },
+  }
+  const el = {
+    tagName: 'INPUT', type: 'text', isConnected: true, isContentEditable: false, value: '', disabled: false, readOnly: false,
+    getAttribute() { return null }, getRootNode() { return null },
+    focus() { doc.activeElement = redirectTo }, select() {},
+  }
+  doc.activeElement = el
+  const run = (expr) => new Function(
+    'document', 'getComputedStyle', 'innerWidth', 'innerHeight', 'devicePixelRatio', 'scrollX', 'scrollY', 'location',
+    `return ${expr}`,
+  )(doc, () => ({ display: 'block', visibility: 'visible', opacity: '1' }), 1000, 800, 1, 0, 0, { href: 'https://example.com/' })
+  const browser = Object.create(BrowserCDP.prototype)
+  browser.rawEvaluate = async (expr) => run(expr)
+  const dispatched = []
+  browser.cdp = async (method, params) => { dispatched.push({ method, params }) }
+
+  await assert.rejects(
+    () => browser.typeActive('hunter2'),
+    (e) => e?.code === 'SENSITIVE_FIELD_REFUSED',
+    'focus redirected to a password field must be refused as sensitive',
+  )
+  assert.deepEqual(dispatched, [], 'no Input.insertText may be dispatched into the redirected password field')
+
+  redirectTo = otherEl
+  doc.activeElement = el
+  await assert.rejects(
+    () => browser.typeActive('hello'),
+    /Refused: focus moved/,
+    'focus redirected to another field must fail closed instead of falling back to OS typing',
+  )
+  assert.deepEqual(dispatched, [], 'no Input.insertText may be dispatched into a different field')
+})
+
+test('validate rejects type calls that specify both browser_ref and browser_text', () => {
+  assert.throws(
+    () => validate([{ action: 'type', browser_ref: 'b1_3', browser_text: '搜索框', text: 'hi', effect: 'none' }]),
+    /browser_ref.*browser_text.*not both/,
+  )
+  assert.throws(
+    () => validate([{ action: 'type', browserRef: 'b1_3', browserText: '搜索框', text: 'hi', effect: 'none' }]),
+    /browser_ref.*browser_text.*not both/,
+  )
+  assert.doesNotThrow(() => validate([{ action: 'type', browser_ref: 'b1_3', text: 'hi', effect: 'none' }]))
+  assert.doesNotThrow(() => validate([{ action: 'type', browser_text: '搜索框', text: 'hi', effect: 'none' }]))
+})
+
+test('win-host diffmark treats an explicit zero-size rect as no change instead of the whole mark', () => {
+  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const block = src.slice(src.indexOf("'diffmark' {"), src.indexOf("'zoom' {"))
+  assert.match(block, /An explicit empty\/invalid rect is not a request for the whole mark/)
+  assert.match(block, /if \(\$rw -le 0 -or \$rh -le 0\) \{ return \[pscustomobject\]@\{ mismatch = \$false; changed = 0; total = 1 \} \}/)
+})
+
+test('browser attach does not reuse a cached same-title tab after it becomes hidden', async () => {
+  const browser = new BrowserCDP({
+    disabled: false, now: () => 100000,
+    openSocket: async () => { throw Error('should not reuse the hidden tab socket') },
+    log: () => {},
+  })
+  browser.conn = { closed: false }
+  const attached = {
+    hwnd: '100', fgTitle: 'Google Chrome', at: 100000,
+    id: 'old-tab', pageTitle: 'Google Chrome', title: 'Google Chrome',
+    url: 'https://example.test/', wsUrl: 'ws://old',
+  }
+  browser.attached = attached
+  let listCalls = 0
+  browser.rawEvaluate = async () => ({ vis: 'hidden', title: 'Google Chrome', href: 'https://example.test/' })
+  browser.listPages = async () => { listCalls++; return [] }
+  const got = await browser.attachForForeground({ hwnd: 100, title: 'Google Chrome' })
+  assert.equal(got, null)
+  assert.equal(listCalls, 1, 'the stale cached tab must be dropped and target matching rerun')
+  assert.equal(browser.attached, null)
+})
+
+test('waitFor success stops a later pointer step in the same batch from reusing pre-wait coordinates', async () => {
+  let clicks = 0
+  const guard = {
+    review: 'never',
+    observation: { id: 'obs_1', window: '100', title: 'App', items: [] },
+    async verifyObservation() { return { ok: true, fg: { hwnd: '100', title: 'App' } } },
+    async assertAllowed() { return { allowed: true, ask: false, fg: { hwnd: '100', title: 'App' } } },
+    async ownInput() {},
+    noteLastInput() {},
+    findLabel() { return null },
+  }
+  const engine = new Engine({
+    driver: { async foreground() { return { hwnd: '100', title: 'App' } } },
+    guard,
+    dataDir: mkdtempSync(join(tmpdir(), 'eng-waitfor-batch-')),
+    overlay: () => {},
+  })
+  engine.waitFor = async () => ({ ok: true, ms: 1, message: 'waitFor satisfied after 1ms (change)' })
+  engine.perform = async () => { clicks++; return 'Clicked' }
+  const out = await engine.runSteps(
+    [
+      { action: 'waitFor', expect: { change: true }, effect: 'none' },
+      { action: 'click', x: 500, y: 500, effect: 'none' },
+    ],
+    { skipReview: true, verify: false, requireObservation: true, observationId: 'obs_1' },
+  )
+  assert.equal(clicks, 0, 'a coordinate click after waitFor must not run against the pre-wait screenshot')
+  assert.equal(out.stale, true)
+  assert.match(out.notes.join('\n'), /interface already changed earlier in this batch/)
+})
+
+test('observation verification fails closed when the observation itself lacks pid/process/rect/dpi', async () => {
+  const fg = { hwnd: '100', title: 'App', process: 'app.exe', pid: 7, rect: [0, 0, 1000, 800], dpi: 96 }
+  const guard = new Guard({
+    driver: { async foreground() { return { ...fg } } },
+    bounds: { x: 0, y: 0, width: 1000, height: 800 },
+    review: 'never', settle: 0,
+    now: () => 2000,
+  })
+  const base = {
+    id: 'obs_1', window: '100', title: 'App', process: 'app.exe', pid: 7,
+    rect: [0, 0, 1000, 800], dpi: 96, at: 1000, expiresAt: 5000, items: [],
+  }
+  guard.observation = base
+  await assert.doesNotReject(() => guard.verifyObservation(base))
+
+  for (const [field, bad] of [['pid', null], ['process', ''], ['rect', null], ['dpi', null]]) {
+    const obs = { ...base, [field]: bad }
+    guard.observation = obs
+    await assert.rejects(
+      () => guard.verifyObservation(obs),
+      (e) => e?.code === 'STALE_OBSERVATION',
+      `missing ${field || 'field'} on the observation must fail closed`,
+    )
+  }
+})
 
 const ROUTE = { provider: 'deepseek', model: 'deepseek-v4', reasoningEffort: 'high' }
 
@@ -451,6 +623,123 @@ test('cancelPending with no in-flight RPC keeps the host alive for borrow cleanu
   assert.equal(d.pending.size, 0)
 })
 
+test('cancelPending keeps the helper alive briefly so an active borrow can be restored', async () => {
+  const child = eventChild()
+  child.stdin.on('data', (chunk) => {
+    for (const line of chunk.toString().split('\n')) {
+      if (!line.trim()) continue
+      let req
+      try { req = JSON.parse(line) } catch { continue }
+      const reply = (result) => child.stdout.write(JSON.stringify({ id: req.id, ok: true, result }) + '\n')
+      if (req.action === 'info') reply({ screen: { left: 0, top: 0, width: 100, height: 100 } })
+      else if (req.action === 'borrow_end') setTimeout(() => reply({ flags: 1, restoredForeground: true }), 10)
+    }
+  })
+  const d = new WindowsDriver({
+    dataDir: mkdtempSync(join(tmpdir(), 'opensky-drv-')),
+    spawnImpl: () => child,
+  })
+  await d.start()
+  d.borrowed = true
+  const pending = d.call('invoke', {}, 5000)
+  assert.equal(d.pending.size, 1)
+  d.cancelPending('Paused')
+  await assert.rejects(pending, /Paused/)
+  assert.equal(d.cancelled, false, 'helper stays available for borrow cleanup during the grace window')
+  assert.equal(d.child, child)
+  assert.equal(child.killed, 0)
+  await assert.rejects(() => d.call('click', { x: 1, y: 1 }, 100), /Paused/, 'non-cleanup RPCs stay blocked during cancellation')
+  const cleaned = await d.borrowEnd()
+  assert.equal(cleaned.flags, 1)
+  assert.equal(d.borrowed, false)
+  assert.equal(d.cancelled, true, 'helper is restarted after borrow cleanup')
+  assert.equal(child.killed, 1)
+})
+
+test('cancelPending still kills a helper that cannot complete borrow cleanup in time', async () => {
+  const d = new WindowsDriver({ dataDir: mkdtempSync(join(tmpdir(), 'opensky-drv-')) })
+  const child = fakeChild()
+  d.child = child
+  d.borrowed = true
+  d.borrowCleanupGraceMs = 20
+  const pending = d.call('invoke', {}, 5000)
+  d.cancelPending('Paused')
+  await assert.rejects(pending, /Paused/)
+  assert.equal(d.cancelled, false)
+  assert.equal(child.state.killed, 0)
+  await delay(50)
+  assert.equal(d.cancelled, true)
+  assert.equal(d.child, null)
+  assert.equal(child.state.killed, 1)
+})
+
+async function inlineBorrowFixture(action) {
+  const child = eventChild()
+  const actions = []
+  child.stdin.on('data', (chunk) => {
+    for (const line of chunk.toString().split('\n')) {
+      if (!line.trim()) continue
+      let req
+      try { req = JSON.parse(line) } catch { continue }
+      actions.push(req.action)
+      const reply = (result) => child.stdout.write(JSON.stringify({ id: req.id, ok: true, result }) + '\n')
+      if (req.action === 'info') reply({ screen: { left: 0, top: 0, width: 100, height: 100 } })
+      else if (req.action === 'borrow_end') setTimeout(() => reply({ flags: 1, restoredForeground: true }), 10)
+      // The inline borrow RPC (invoke/setvalue) intentionally never replies:
+      // cancellation arrives while PowerShell is still restoring the window.
+    }
+  })
+  const d = new WindowsDriver({
+    dataDir: mkdtempSync(join(tmpdir(), 'opensky-drv-')),
+    spawnImpl: () => child,
+  })
+  await d.start()
+  return { d, child, actions }
+}
+
+test('cancelPending lets an inline invoke borrow finish borrow_end before restarting helper', async () => {
+  const { d, child, actions } = await inlineBorrowFixture('invoke')
+  const pending = d.invoke('iid-1', { borrow: true, targetHwnd: '7' })
+  assert.equal(d.inlineBorrowPending, 1)
+  d.cancelPending('Paused')
+  await assert.rejects(pending, /Paused/)
+  assert.deepEqual(actions.slice(-2), ['invoke', 'borrow_end'])
+  assert.equal(d.inlineBorrowPending, 0)
+  assert.equal(d.pending.size, 0)
+  assert.equal(d.cancelled, true)
+  assert.equal(d.child, null)
+  assert.equal(child.killed, 1)
+})
+
+test('cancelPending lets an inline setValue borrow finish borrow_end before restarting helper', async () => {
+  const { d, child, actions } = await inlineBorrowFixture('setvalue')
+  const pending = d.setValue('iid-2', 'hello', { borrow: true, targetHwnd: '7' })
+  assert.equal(d.inlineBorrowPending, 1)
+  d.cancelPending('Paused')
+  await assert.rejects(pending, /Paused/)
+  assert.deepEqual(actions.slice(-2), ['setvalue', 'borrow_end'])
+  assert.equal(d.inlineBorrowPending, 0)
+  assert.equal(d.pending.size, 0)
+  assert.equal(d.cancelled, true)
+  assert.equal(d.child, null)
+  assert.equal(child.killed, 1)
+})
+
+test('cancelling borrowBegin still attempts borrowEnd so a raced activation is released', async () => {
+  const ctrl = new AbortController()
+  let ended = 0
+  const driver = {
+    async borrowBegin() {
+      ctrl.abort(Error('stop'))
+      throw Error('Paused')
+    },
+    async borrowEnd() { ended++; return { flags: 1 } },
+  }
+  const engine = new Engine({ driver, guard: {}, dataDir: mkdtempSync(join(tmpdir(), 'eng-borrow-abort-')), mode: 'borrow', signal: ctrl.signal })
+  await assert.rejects(() => engine.withBorrow(null, async () => {}), /Paused/)
+  assert.equal(ended, 1, 'borrowEnd must run when cancellation interrupts borrowBegin')
+})
+
 test('WindowsDriver invoke/setValue only downgrade definite no-op errors to false', async () => {
   const d = new WindowsDriver({ dataDir: mkdtempSync(join(tmpdir(), 'opensky-drv-')) })
   d.call = async () => { throw Error('That control handle is stale.') }
@@ -465,6 +754,36 @@ test('WindowsDriver invoke/setValue only downgrade definite no-op errors to fals
   await assert.rejects(() => d.setValue('7', 'x'), /helper closed/)
   d.call = async () => { throw Error('Paused · You took control') }
   await assert.rejects(() => d.invoke('7'), /Paused/)
+})
+
+test('validate enforces the same browser_ref rules for camelCase browserRef', () => {
+  assert.throws(() => validate([{ action: 'press', text: 'a', browserRef: 'b1_1', effect: 'none' }]), /browser_ref/)
+  assert.throws(() => validate([{ action: 'click', browserRef: 'bad ref!', effect: 'none' }]), /browser_ref/)
+  assert.throws(() => validate([{ action: 'click', browserRef: 'b1_1', id: 1, effect: 'none' }]), /browser_ref/)
+  assert.throws(() => validate([{ action: 'type', text: '', browserRef: '', effect: 'none' }]), /browser_ref/)
+  assert.throws(() => validate([{ action: 'click', browserRef: { ref: 'b1_1' }, effect: 'none' }]), /browser_ref/)
+  const step = { action: 'click', browserRef: ' b1_1 ', effect: 'none' }
+  validate([step])
+  assert.equal(step.browser_ref, 'b1_1')
+  assert.equal(step.browserRef, 'b1_1', 'camelCase alias is trimmed to the canonical ref too')
+})
+
+test('win-host snap reports the virtual-screen clamped rect used for capture', () => {
+  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  assert.match(src, /public static int\[\] ClampRect\(int x, int y, int w, int h\)/)
+  assert.match(src, /\$cr = \[OSK\]::ClampRect\(\[int\]\$req\.rect\[0\], \[int\]\$req\.rect\[1\], \[int\]\$req\.rect\[2\], \[int\]\$req\.rect\[3\]\)/)
+  assert.match(src, /\$cx = \[int\]\$cr\[0\]; \$cy = \[int\]\$cr\[1\]/)
+  assert.match(src, /\$bytes = \[OSK\]::SnapJpegRect\(\$cx, \$cy, \$cw, \$ch, \$maxEdge, \$quality\)/)
+})
+
+test('WindowsDriver snap forwards an explicit region rect to the host', async () => {
+  const d = new WindowsDriver({ dataDir: mkdtempSync(join(tmpdir(), 'opensky-drv-')) })
+  let seen = null
+  d.call = async (action, args) => { seen = { action, args }; return { jpeg: '' } }
+  await d.snap({ maxEdge: 360, quality: 25, rect: { x: 10, y: 20, width: 300, height: 400 } })
+  assert.equal(seen.action, 'snap')
+  assert.deepEqual(seen.args.rect, [10, 20, 300, 400])
+  assert.equal(seen.args.maxEdge, 360)
 })
 
 test('WorkflowRecorder skips typing when focus is a sensitive field', () => {
@@ -518,16 +837,23 @@ test('workflow replay accepts named "with key=value" inputs for multiple variabl
     greet: {
       version: 2, name: 'greet', draft: false, goal: 'fill two fields',
       steps: [
-        { action: 'type', text: 'old-one', field: 'first' },
-        { action: 'type', text: 'old-two', field: 'second' },
+        { action: 'type', text: 'old-one', field: 'first', selector: { name: '输入框', role: 'edit' } },
+        { action: 'type', text: 'old-two', field: 'second', selector: { name: '输入框', role: 'edit' } },
       ],
       fields: ['first', 'second'],
     },
   }), 'utf8')
   const typed = []
+  const guard = {
+    observation: null,
+    async map() {
+      guard.observation = { window: '1', title: '', items: [{ name: '输入框', role: 'edit', x: 100, y: 100, w: 100, h: 20, focused: true, target: { window: '1' } }] }
+      return guard.observation
+    },
+  }
   const out = await workflow('run workflow greet with first=张三, second=hello, world', {
     directory: dir,
-    guard: {},
+    guard,
     runStep: async (step) => { if (step.action === 'type') typed.push(step.text); return { result: 'ok', notes: [] } },
   })
   assert.deepEqual(typed, ['张三', 'hello, world'])
@@ -621,24 +947,25 @@ test('openProgram falls back to Explorer known-folder namespace when Desktop is 
   }
 })
 
-test('early live action promise rejection after pause is handled (no unhandledRejection)', async () => {
+test('pausing during the model stream executes no action and leaves no unhandled rejection', async () => {
   const ac = new AbortController()
-  let rejectRun
+  let actionRan = false
   const engine = {
     exclusive: (fn) => fn(),
     runSteps() {
-      return new Promise((_, reject) => {
-        rejectRun = reject
-        queueMicrotask(() => ac.abort(new Error('cancelled by user')))
-      })
+      actionRan = true
+      return Promise.reject(Error('the desktop action must not start before the stream ends'))
     },
   }
   const llm = {
-    stream() {
+    stream({ signal } = {}) {
       return (async function* () {
         yield { type: 'block-start', index: 0, blockType: 'tool-call' }
         yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"click","x":100,"y":200,"effect":"none"}]}' }
-        await new Promise((r) => setTimeout(r, 60))
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(resolve, 60)
+          signal?.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')) }, { once: true })
+        })
         yield { type: 'finish', reason: { kind: 'completed' } }
       })()
     },
@@ -651,9 +978,11 @@ test('early live action promise rejection after pause is handled (no unhandledRe
       llm, route: ROUTE, attachments: fakeAttachments(), engine,
       driver: { async snap() { return { jpeg: Buffer.from('jpg') } }, async activity() { return { idle: 99999 } } },
     })
+    const timer = setTimeout(() => ac.abort(new Error('cancelled by user')), 10)
     const out = await runner.run('点一下', { signal: ac.signal })
+    clearTimeout(timer)
     assert.equal(out.reason, 'cancelled')
-    rejectRun?.(Error('late desktop RPC failure'))
+    assert.equal(actionRan, false, 'a complete tool call in the aborted stream must not execute')
     await delay(30)
     assert.deepEqual(unhandled, [])
   } finally {
@@ -674,6 +1003,7 @@ test('browser attach reuses the connection when hwnd types differ but values mat
     openSocket: async () => { throw Error('should not reconnect') },
   })
   browser.conn = { closed: false }
+  browser.rawEvaluate = async () => ({ vis: 'visible', title: 'Google Chrome', href: 'https://example.test/' })
   const attached = {
     hwnd: '100', fgTitle: 'Google Chrome', at: 100000,
     id: 'target-1', pageTitle: 'Google Chrome', title: 'Google Chrome',
@@ -746,6 +1076,7 @@ test('rich replay resolves a recorded CDP type target by browserText', async () 
     directory: dir, guard, check: () => {},
     runStep: async (step) => {
       if (step.action === 'waitFor') return { result: 'waitFor satisfied' }
+      validate([step])
       calls.push(step)
       return { result: 'Typed' }
     },
@@ -1004,6 +1335,32 @@ test('browserOnly recorded click fails closed when the attached page no longer h
   assert.equal(osCalls, 0, 'a recorded DOM click must not fall back to a same-named UIA/OCR control')
 })
 
+test('browserOnly recorded click fails closed when CDP lookup throws', async () => {
+  let osCalls = 0
+  const fg = { hwnd: '7', title: 'Page - Chrome', process: 'chrome.exe', exe: 'chrome.exe' }
+  const guard = {
+    observation: null, review: 'never',
+    async assertAllowed() { osCalls++; throw Error('OS fallback must not run') },
+    async before() { osCalls++; throw Error('OS fallback must not run') },
+  }
+  const browser = {
+    enabled: true,
+    async attachForForeground() { return { title: 'Page - Chrome' } },
+    current() { return null },
+    async observe() { throw Error('CDP connection lost') },
+    findRefByText() { return null },
+  }
+  const engine = new Engine({
+    driver: { async foreground() { return fg } },
+    guard, browser, overlay: () => {}, mode: 'local',
+  })
+  await assert.rejects(
+    () => engine.runSteps([{ action: 'click', text: '登录', browserOnly: true, effect: 'none' }], { skipReview: true, verify: false }),
+    /Browser element "登录" could not be checked through CDP: CDP connection lost/,
+  )
+  assert.equal(osCalls, 0, 'a CDP error on a recorded DOM click must not fall back to UIA/OCR')
+})
+
 test('waitFor state=disappear fails closed when the UIA scan throws', async () => {
   const engine = Object.create(Engine.prototype)
   engine.guard = {
@@ -1091,6 +1448,7 @@ test('rich replay setValue on a CDP field types through browserText once without
     directory: dir, guard, check: () => {},
     runStep: async (step) => {
       if (step.action === 'waitFor') return { result: 'waitFor satisfied' }
+      validate([step])
       calls.push(step)
       return { result: 'Typed' }
     },
@@ -1223,7 +1581,7 @@ test('Engine.type chunks do not split UTF-16 surrogate pairs at the 40-unit boun
   const driver = {
     async type(t) { chunks.push(t) },
     async foreground() { return { hwnd: '1', title: 'app' } },
-    async focus() { return { field: { name: 'Editor', role: 'edit', rect: [0, 0, 100, 20] } } },
+    async focus() { return { hwnd: '1', field: { name: 'Editor', role: 'edit', rect: [0, 0, 100, 20] } } },
     async activity() { return { cursor: { x: 1, y: 1 } } },
   }
   const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 1000, height: 1000 }, review: 'never', settle: 0 })
@@ -1261,6 +1619,22 @@ test('OS type still works when the focus probe succeeds with no focused field', 
   const engine = new Engine({ driver, guard, dataDir: mkdtempSync(join(tmpdir(), 'eng-type-nofield-')), overlay: () => {} })
   await engine.perform({ action: 'type', text: 'hello' }, () => {}, {})
   assert.equal(typed.join(''), 'hello')
+})
+
+test('OS press fails closed when the focused-field probe fails instead of pressing blind', async () => {
+  const pressed = []
+  const driver = {
+    async press(...args) { pressed.push(args) },
+    async foreground() { return { hwnd: '1', title: 'Login' } },
+    async focus() { throw Error('focus probe timed out') },
+  }
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 1000, height: 1000 }, review: 'never', settle: 0 })
+  const engine = new Engine({ driver, guard, dataDir: mkdtempSync(join(tmpdir(), 'eng-press-focus-')), overlay: () => {} })
+  await assert.rejects(
+    () => engine.perform({ action: 'press', text: 'a', effect: 'none' }, () => {}, {}),
+    (e) => e?.code === 'SENSITIVE_FIELD_REFUSED' && /Could not verify the focused field before pressing/.test(e.message),
+  )
+  assert.deepEqual(pressed, [], 'nothing may be pressed when the sensitive-field guard cannot verify focus')
 })
 
 test('coordinate click with descriptive text stays a coordinate click instead of failing label lookup', async () => {
@@ -1578,9 +1952,37 @@ test('ambiguous CDP scroll failure does not fall back to the OS wheel and scroll
   assert.equal(scrolled, 0, 'OS wheel fallback must not repeat a scroll after an ambiguous CDP dispatch')
 })
 
+test('CDP scroll without a readable starting offset falls back to one native wheel', async () => {
+  let scrolled = 0
+  let anchor = null
+  const driver = {
+    foreground: async () => ({ hwnd: '7', title: 'Chrome', exe: 'chrome.exe' }),
+    scroll: async (_dy, at) => { scrolled++; anchor = at },
+  }
+  const guard = {
+    review: 'never', observation: null, focusBefore: null, ocr: null, lastFrame: null, slow: false,
+    ownInput: async () => {}, stays: async () => {},
+    toStep: (x, y) => ({ x, y }), toPx: (x, y) => ({ x, y }),
+    sanitizeFocus: (x) => x,
+  }
+  const browser = {
+    enabled: true,
+    attachForForeground: async () => ({ ok: true }),
+    scrollBy: async () => null,
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'eng-scroll-null-'))
+  const engine = new Engine({ driver, guard, browser, dataDir: dir })
+  const out = await engine.runSteps([{ action: 'scroll', dy: 600, effect: 'none' }], { skipReview: true, verify: false })
+  assert.match(out.result, /Scrolled down 600/)
+  assert.doesNotMatch(out.result, /Browser DOM scrolled/)
+  assert.equal(scrolled, 1, 'native wheel runs once when CDP did not dispatch')
+  assert.deepEqual(anchor, { x: 500, y: 500 }, 'local-mode native wheel must anchor at the target centre instead of the user pointer')
+})
+
 test('BrowserCDP.scrollBy marks failed wheel dispatch as ambiguousInput', async () => {
   const browser = new BrowserCDP({})
-  browser.rawEvaluate = async () => ({ width: 1000, height: 800 })
+  browser._viewport = async () => ({ width: 1000, height: 800 })
+  browser._scrollOffset = async () => 0
   browser.cdp = async () => { throw Error('CDP WebSocket timeout') }
   await assert.rejects(() => browser.scrollBy(500), (e) => e?.ambiguousInput === true)
 })
@@ -1784,9 +2186,34 @@ test('guard signature distinguishes browser refs, browser text and window bindin
 
 test('win-host scan and snapshot reuse bind the measured foreground hwnd and JPEG options', () => {
   const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
-  assert.match(src, /function Get-NumberedItems\(\[int\]\$maxItems, \$cap = \$null, \[long\]\$hwnd = 0\)/)
-  assert.match(src, /\$raw = Uia-Items 300 64 \$hwnd/)
-  assert.match(src, /\$items = @\(Get-NumberedItems 30 \$cap \(\[long\]\$fgSnap\.hwnd\)\)/)
+  assert.match(src, /function Get-NumberedItems\(\[int\]\$maxItems, \$cap = \$null, \[long\]\$hwnd = 0, \[long\[\]\]\$extraHwnds = @\(\)\)/)
+  assert.match(src, /foreach \(\$it in \(Uia-Items 300 64 \$lh\)\)/)
+  assert.match(src, /if \(\$explicitMon -and \(\$mraw -eq 'primary' -or \$mraw -eq 'main'\)\) \{\s*try \{\s*\$fgMon = Resolve-MonitorSpec 'fg' \$fgSnap\s*if \(\[int\]\$fgMon\.index -eq \[int\]\$mon\.index\) \{ \$skipPrimaryExtras = \$true \}/)
+  assert.match(src, /if \(\$explicitMon -and -not \$skipPrimaryExtras\) \{\s*try \{\s*\$extraHwnds = @\(\[OSK\]::WindowsInRect/)
+  assert.match(src, /public static bool PointVisibleFromWindow\(long hwnd, int px, int py\)/)
+  assert.match(src, /public static bool IsCloakedWindow\(IntPtr hwnd\)/)
+  assert.match(src, /public static bool IsClickThrough\(IntPtr hwnd\)/)
+  assert.match(src, /GetWindowLong\(hwnd, -20\)/)
+  assert.match(src, /GetLayeredWindowAttributes\(IntPtr hwnd, out uint key, out byte alpha, out uint flags\)/)
+  assert.match(src, /static bool IsFallbackTransparent\(IntPtr hwnd\)/)
+  assert.match(src, /IsCloakedWindow\(hw\) \|\| IsClickThrough\(hw\) \|\| IsFallbackTransparent\(hw\)/)
+  assert.match(src, /public static long WindowAt\(int x, int y\)/)
+  assert.match(src, /public static bool PointVisibleFromWindow\(long hwnd, int px, int py\) \{\s*if \(hwnd == 0\) return true;\s*try \{\s*return WindowAt\(px, py\) == hwnd;/)
+  assert.match(src, /\$isVisible = \[OSK\]::PointVisibleFromWindow\(\$lh, \$cx, \$cy\)/)
+  assert.match(src, /IsClickThrough\(hw\)/)
+  assert.match(src, /DwmGetWindowAttribute\(hwnd, 14, out cloaked, 4\)/)
+  assert.match(src, /if \(outH\.Count > 8\) \{/)
+  assert.doesNotMatch(src, /found\.Count > 4/, 'visible helper windows are no longer capped at four')
+  assert.match(src, /'windowat' \{/)
+  assert.match(src, /window = if \(\$null -ne \$it\.targetWindow\) \{ \[long\]\$it\.targetWindow \} else \{ \[long\]\$hwnd \}/)
+  assert.match(src, /targetWindow -NotePropertyValue \(\[long\]\$lh\)/)
+  assert.match(src, /\$groups = @\{\}/)
+  assert.match(src, /\$inter = New-Object System\.Collections\.ArrayList/)
+  assert.match(src, /if \(\$inter\.Count -gt 0\) \{ \$raw = \$inter \}/)
+  assert.match(src, /if \(-not \$isAuto -and \$null -eq \$picked\) \{\s*\$cnt = @\(\$mons\)\.Count/)
+  assert.match(src, /throw "Invalid monitor '\$raw': this PC has \$cnt \$word/)
+  assert.match(src, /\$items = @\(Get-NumberedItems 30 \$cap \(\[long\]\$fgSnap\.hwnd\) \$extraHwnds\)/)
+  assert.match(src, /public static long\[\] WindowsInRect\(int x, int y, int w, int h\)/)
   assert.match(src, /\[string\]\$reuse\.maxEdge -eq "\$maxEdge"/)
   assert.match(src, /\[string\]\$reuse\.quality -eq "\$quality"/)
   assert.match(src, /function Get-FocusedFieldInfo\(\[long\]\$HwndHint = 0\)/)
@@ -1887,4 +2314,1021 @@ test('win-host invoke keeps success even if restoring the background window fail
   assert.match(block, /\$pat\.Invoke\(\)/)
   assert.match(block, /if \(\$borrow\) \{ try \{ Start-Sleep -Milliseconds 60; \[OSK\]::RestoreAfterBackground\(\$target\) \} catch \{\} \}/)
   assert.doesNotMatch(block, /\$pat\.Invoke\(\)\s*\r?\n\s*if \(\$borrow\) \{ Start-Sleep -Milliseconds 60; \[OSK\]::RestoreAfterBackground\(\$target\) \}/)
+})
+
+test('validate rejects targetless click-family steps from model batches', () => {
+  for (const action of ['click', 'double_click', 'right_click']) {
+    assert.throws(
+      () => validate([{ action, effect: 'none' }]),
+      /provide x,y or text or id or token or browser_ref/,
+      `${action} without any target must not pass whole-batch validation`,
+    )
+  }
+  assert.doesNotThrow(() => validate([{ action: 'click', x: 10, y: 20, effect: 'none' }]))
+  assert.doesNotThrow(() => validate([{ action: 'click', text: '发送', effect: 'none' }]))
+  assert.doesNotThrow(() => validate([{ action: 'click', id: 1, effect: 'none' }]))
+  assert.doesNotThrow(() => validate([{ action: 'click', token: 'e1_1', effect: 'none' }]))
+  assert.doesNotThrow(() => validate([{ action: 'click', browser_ref: 'b1_1', effect: 'none' }]))
+})
+
+test('local cursor click commands keep their internal marker through validation only', () => {
+  for (const [text, action] of [['click', 'click'], ['double-click', 'double_click'], ['right-click', 'right_click']]) {
+    const step = local(text)
+    assert.deepEqual(step, { action }, `${text} keeps the public step shape`)
+    assert.doesNotThrow(() => validate([step]), `${text} local command must remain usable`)
+    assert.throws(() => validate([{ ...step }]), /provide x,y/, 'spreading the step must drop the internal marker')
+    assert.throws(() => validate([JSON.parse(JSON.stringify(step))]), /provide x,y/, 'model JSON must not carry the marker')
+  }
+})
+
+test('driver shortcut scan decodes UTF-8 split across stdout chunks', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'drv-shortcut-utf8-'))
+  const child = new EventEmitter()
+  child.stdout = new PassThrough()
+  child.stderr = new PassThrough()
+  child.stdin = new PassThrough()
+  child.kill = () => {}
+  const payload = Buffer.from(JSON.stringify({
+    shortcuts: [{ keys: 'Ctrl+S', use: '保存并关闭', role: 'menuitem' }],
+    scanned: 4, expanded: 1, truncated: false, stale: false, ms: 25,
+  }) + '\n', 'utf8')
+  const cut = payload.indexOf(Buffer.from('保', 'utf8')) + 1
+  const driver = new WindowsDriver({
+    dataDir: dir,
+    spawnImpl: () => {
+      setTimeout(() => child.stdout.write(payload.subarray(0, cut)), 5)
+      setTimeout(() => {
+        child.stdout.write(payload.subarray(cut))
+        setTimeout(() => child.emit('close', 0), 5)
+      }, 10)
+      return child
+    },
+  })
+  const out = await driver.shortcuts({ hwnd: '77', maxMs: 800 })
+  assert.equal(out.shortcuts[0].use, '保存并关闭', 'multibyte UTF-8 split across chunks must not be garbled')
+  assert.equal(out.shortcuts[0].keys, 'Ctrl+S')
+})
+
+test('classic workflow replay preserves the internal cursor-click marker through binding', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wf-cursor-click-'))
+  await workflow('save workflow cursor-clicks ["click","double-click","right-click"]', { directory: dir })
+  const actions = []
+  const out = await workflow('run workflow cursor-clicks', {
+    directory: dir,
+    guard: {},
+    check: () => {},
+    runStep: async (step) => {
+      validate([step])
+      actions.push(step.action)
+      return { result: 'Done' }
+    },
+  })
+  assert.equal(out, 'Workflow complete')
+  assert.deepEqual(actions, ['click', 'double_click', 'right_click'])
+})
+
+test('strict mode blocks stale move and region actions before reusing old coordinates', async () => {
+  const makeEngine = (calls, { staleAfterFirstVerify = false, waitForSuccess = true } = {}) => {
+    let verifyCount = 0
+    const guard = {
+      review: 'never',
+      observation: { id: 'obs_1', window: '100', title: 'App', items: [] },
+      async verifyObservation() {
+        verifyCount += 1
+        if (staleAfterFirstVerify && verifyCount >= 2)
+          throw Object.assign(Error('StaleObservation: observation expired'), { code: 'STALE_OBSERVATION' })
+        return { ok: true, fg: { hwnd: '100', title: 'App' } }
+      },
+      async assertAllowed() { return { allowed: true, ask: false, fg: { hwnd: '100', title: 'App' } } },
+      async ownInput() {},
+      noteLastInput() {},
+      findLabel() { return null },
+    }
+    const engine = new Engine({
+      driver: { async foreground() { return { hwnd: '100', title: 'App' } } },
+      guard,
+      dataDir: mkdtempSync(join(tmpdir(), 'eng-stale-spatial-')),
+      overlay: () => {},
+    })
+    if (waitForSuccess)
+      engine.waitFor = async () => ({ ok: true, ms: 1, message: 'waitFor satisfied after 1ms (change)' })
+    engine.perform = async (step) => { calls.push(step.action); return 'Done' }
+    engine.zoomRegion = async () => { calls.push('zoom'); return 'Zoomed' }
+    engine.zoomToRegion = async () => { calls.push('zoomTo'); return 'Zoomed' }
+    return engine
+  }
+  const opts = { skipReview: true, verify: false, requireObservation: true, observationId: 'obs_1' }
+  const waitStep = { action: 'waitFor', expect: { change: true }, effect: 'none' }
+
+  const moveBlocked = []
+  const moveEngine = makeEngine(moveBlocked)
+  assert.equal(moveEngine.isSpatialPointer({ action: 'move', x: 10, y: 20 }), true)
+  const outMove = await moveEngine.runSteps(
+    [waitStep, { action: 'move', x: 500, y: 500, effect: 'none' }],
+    opts,
+  )
+  assert.equal(moveBlocked.length, 0, 'stale move after waitFor must not touch the pointer')
+  assert.equal(outMove.stale, true)
+  assert.match(outMove.notes.join('\n'), /interface already changed earlier in this batch/)
+
+  const moveExpired = []
+  const expiredEngine = makeEngine(moveExpired, { staleAfterFirstVerify: true, waitForSuccess: false })
+  const outExpired = await expiredEngine.runSteps([{ action: 'move', x: 100, y: 100, effect: 'none' }], opts)
+  assert.equal(moveExpired.length, 0, 'strict move must re-verify the observation before moving')
+  assert.equal(outExpired.stale, true)
+
+  for (const [action, extra] of [
+    ['zoom', { w: 100, h: 100 }],
+    ['zoomTo', { text: '确定' }],
+    ['copy_region', { w: 100, h: 100 }],
+  ]) {
+    const calls = []
+    const engine = makeEngine(calls)
+    const out = await engine.runSteps(
+      [waitStep, { action, x: 0, y: 0, ...extra, effect: 'none' }],
+      opts,
+    )
+    assert.equal(calls.length, 0, `stale ${action} after waitFor must not capture old coordinates`)
+    assert.equal(out.stale, true)
+    assert.match(out.notes.join('\n'), /interface already changed earlier in this batch/)
+  }
+})
+
+test('win-host borrow keeps a newly opened foreground through later steps and clears failed borrow state', () => {
+  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  assert.match(src, /bHaveInvokeFg = false, bHoldRestore = false;/)
+  const begin = src.slice(src.indexOf('public static bool BorrowBegin'), src.indexOf('public static int BorrowEnd'))
+  assert.ok(begin.length > 0)
+  assert.match(begin, /if \(!ok\) \{[\s\S]*bActive = false;[\s\S]*bUserFg = IntPtr\.Zero;[\s\S]*bTargetFg = IntPtr\.Zero;[\s\S]*bHaveOrigCursor = false;[\s\S]*bHoldRestore = false;/)
+  const end = src.slice(src.indexOf('public static int BorrowEnd'), src.indexOf('public static int BorrowRelease'))
+  assert.ok(end.length > 0)
+  assert.match(end, /if \(popup \|\| newWindow\) \{[\s\S]*bHoldRestore = true;[\s\S]*flags \|= 4;[\s\S]*return flags;/)
+  assert.match(end, /if \(bHoldRestore\) \{[\s\S]*flags \|= 4;[\s\S]*\} else if \(bUserFg != IntPtr\.Zero\)/)
+  const release = src.slice(src.indexOf('public static int BorrowRelease'), src.indexOf('// Background InvokePattern'))
+  assert.match(release, /bTargetFg = IntPtr\.Zero;[\s\S]*bHoldRestore = false;/)
+})
+
+test('OS type retry persists the recovered focus probe so guard.stays stops mid-text', async () => {
+  const typed = []
+  let focusCalls = 0
+  let stayChecks = 0
+  const driver = {
+    async type(t) { typed.push(t) },
+    async focus() {
+      focusCalls += 1
+      if (focusCalls === 1) throw Error('transient focus probe failure')
+      return { hwnd: '77', field: { name: 'Editor', role: 'edit', rect: [0, 0, 100, 20] } }
+    },
+    async foreground() {
+      if (typed.length === 0) return { hwnd: '77', title: 'App' }
+      stayChecks += 1
+      return stayChecks === 1 ? { hwnd: '77', title: 'App' } : { hwnd: '88', title: 'Other' }
+    },
+    async activity() { return { cursor: { x: 1, y: 1 } } },
+  }
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 1000, height: 1000 }, review: 'never', settle: 0 })
+  const engine = new Engine({ driver, guard, dataDir: mkdtempSync(join(tmpdir(), 'eng-type-reprobe-')), overlay: () => {} })
+  const step = { action: 'type', text: 'a'.repeat(120) }
+  await guard.assertAllowed(step)
+  assert.equal(guard.focusBefore, null, 'the first failed probe must leave focusBefore empty')
+  await assert.rejects(() => engine.perform(step, () => {}, {}), /Paused · The target changed/)
+  assert.equal(guard.focusBefore.hwnd, '77')
+  assert.equal(typed.join('').length, 80, 'the third 40-character chunk must not be sent after focus moved')
+})
+
+test('copy_region is read-only for verification and classic screenshot workflows complete', async () => {
+  const guard = new Guard({
+    driver: {}, bounds: { x: 0, y: 0, width: 1000, height: 1000 }, review: 'never', settle: 0,
+  })
+  assert.equal(guard.shouldVerify({ action: 'copy_region' }), false)
+  const dir = mkdtempSync(join(tmpdir(), 'wf-screenshot-'))
+  await workflow('save workflow shot ["screenshot"]', { directory: dir })
+  const out = await workflow('run workflow shot', {
+    directory: dir,
+    guard,
+    check: () => {},
+    runStep: async (step) => {
+      assert.equal(step.action, 'copy_region')
+      if (guard.shouldVerify(step)) guard.unverified = true
+      return { result: 'Done' }
+    },
+  })
+  assert.equal(guard.unverified, false)
+  assert.equal(out, 'Workflow complete')
+})
+
+test('approvalDecision treats read-only copy_region and record as non-mutating', () => {
+  const guard = new Guard({
+    driver: {}, bounds: { x: 0, y: 0, width: 1000, height: 1000 }, review: 'never', settle: 0,
+  })
+  for (const step of [
+    { action: 'copy_region', x: 0, y: 0, w: 100, h: 100, effect: 'none' },
+    { action: 'record', seconds: 5, effect: 'none' },
+  ]) {
+    const decision = guard.approvalDecision(step, { policy: {}, review: 'all' })
+    assert.equal(decision.mutating, false, `${step.action} must not count as mutating`)
+    assert.equal(decision.ask, false, `${step.action} must not trigger review=all approval`)
+  }
+  const click = guard.approvalDecision({ action: 'click', x: 10, y: 10, effect: 'none' }, { policy: {}, review: 'all' })
+  assert.equal(click.mutating, true)
+  assert.equal(click.ask, true)
+})
+
+test('UIA reuse fails closed when window rect or DPI evidence is missing', async () => {
+  let scans = 0
+  const driver = {
+    async foreground() { return { hwnd: '10', title: 'Doc', process: 'App' } },
+    async focus() { return null },
+    async uia() {
+      scans += 1
+      return [{ name: 'OK', role: 'button', x: 10, y: 10, w: 40, h: 20, iid: '', invoke: false, settable: false }]
+    },
+  }
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 1000, height: 700 }, review: 'never', settle: 0 })
+  await guard.refreshItems({ force: true, newObservation: true })
+  await guard.refreshItems({ newObservation: true })
+  assert.equal(scans, 2, 'missing rect/DPI must force a fresh UIA scan instead of reusing old grid coordinates')
+})
+
+test('press RPC timeout covers max repeat/hold and host key-up is wrapped in finally', async () => {
+  const d = new WindowsDriver({ dataDir: mkdtempSync(join(tmpdir(), 'opensky-press-timeout-')) })
+  let seen = null
+  d.call = async (action, args, timeoutMs) => { seen = { action, args, timeoutMs }; return true }
+  await d.press('ctrl+shift+a', { repeat: 20, hold: 2000 })
+  assert.equal(seen.action, 'press')
+  assert.equal(seen.args.repeat, 20)
+  assert.equal(seen.args.hold, 2000)
+  assert.equal(seen.args.vks.length, 3)
+  // 20 * (3 keys * 16 ms + 2000 ms hold) + 19 * 50 ms gap = 41910 ms + 5 s margin.
+  assert.equal(seen.timeoutMs, 46910)
+  assert.ok(seen.timeoutMs >= 42000, 'timeout must exceed the worst valid key chord duration')
+  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const chord = src.slice(src.indexOf('public static void KeyChordEx'), src.indexOf('public static string CropPng'))
+  assert.match(chord, /try \{[\s\S]*while \(down < vks\.Length\)[\s\S]*\} finally \{[\s\S]*KeyEvent\(\(ushort\)vks\[i\], false\)/)
+})
+
+test('cancelled/taken-over borrow state is reset without restoring stale focus or cursor', async () => {
+  const d = new WindowsDriver({ dataDir: mkdtempSync(join(tmpdir(), 'opensky-borrow-reset-')) })
+  let seen = null
+  d.call = async (action, args, timeoutMs, opts) => {
+    seen = { action, args, timeoutMs, opts }
+    return { reset: true }
+  }
+  assert.deepEqual(await d.borrowReset(), { reset: true })
+  assert.equal(seen.action, 'borrow_reset')
+  assert.equal(seen.opts.borrowCleanup, true)
+  const host = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const reset = host.slice(host.indexOf('public static void BorrowReset'), host.indexOf('// Background InvokePattern'))
+  assert.ok(reset.length > 0)
+  assert.match(reset, /bUserFg = IntPtr\.Zero;[\s\S]*bTargetFg = IntPtr\.Zero;[\s\S]*bHaveOrigCursor = false;[\s\S]*bHoldRestore = false;/)
+  assert.match(host, /'borrow_reset' \{[\s\S]*\[OSK\]::BorrowReset\(\)/)
+  const index = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  const resetCalls = index.match(/drv\.borrowReset\(\)/g) || []
+  assert.ok(resetCalls.length >= 2, 'both opensky_command and opensky_live cleanup paths must call borrowReset on cancel/stop')
+})
+
+test('guard.before skips markScreen/captureFrame for copy_region and record', async () => {
+  let marks = 0
+  let frames = 0
+  const fg = { hwnd: '1', title: 'App', exe: 'app.exe', process: 'App', pid: 1, rect: [0, 0, 100, 100], dpi: 96 }
+  const driver = {
+    async foreground() { return fg },
+    async markScreen() { marks += 1; return { at: 1 } },
+    async captureFrame() { frames += 1; return { at: 1 } },
+  }
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 100, height: 100 }, review: 'never', settle: 0 })
+  await guard.before({ action: 'copy_region', x: 0, y: 0, w: 100, h: 100, effect: 'none' })
+  await guard.before({ action: 'record', seconds: 2, effect: 'none' })
+  assert.equal(marks, 0)
+  assert.equal(frames, 0)
+  await guard.before({ action: 'click', x: 50, y: 50, effect: 'none' })
+  assert.equal(marks, 1, 'screen-changing actions still capture a before mark')
+})
+
+test('drag documentation matches absolute endpoint semantics', () => {
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8')
+  const decl = readFileSync(new URL('../live.js', import.meta.url), 'utf8')
+  assert.match(readme, /drag 拖动.*起点 `\(x,y\)`、终点 `\(w,h\)`/)
+  assert.doesNotMatch(readme, /drag 拖动.*终点 `\(x\+w, y\+h\)`/)
+  assert.match(decl, /drag \(x,y start → w,h end\)/)
+})
+test('model tool input cannot spoof internal item data', () => {
+  assert.throws(
+    () => validate([{ action: 'click', x: 50, y: 50, effect: 'none', item: { name: 'OK', role: 'button', target: { window: '999' } } }]),
+    /internal control data/,
+  )
+  assert.throws(
+    () => validate([{ action: 'setValue', id: 1, text: 'x', effect: 'none', item: { name: 'Edit', iid: 'fake' } }]),
+    /internal control data/,
+  )
+  assert.doesNotThrow(() => validate(
+    [{ action: 'setValue', text: 'x', effect: 'none', item: { name: 'Edit', iid: 'real' } }],
+    { allowInternalItem: true },
+  ))
+})
+
+test('setValue is not treated as typing for Send-click to Enter rewriting', async () => {
+  const fg = { hwnd: '1', title: 'Chat', exe: 'chat.exe', process: 'Chat', pid: 1, rect: [0, 0, 100, 100], dpi: 96 }
+  const driver = {
+    async foreground() { return fg },
+    async focus() { return { hwnd: '1', field: { name: 'Editor', role: 'edit', rect: [0, 0, 100, 20] } } },
+    async type() {},
+    async press() {},
+    async activity() { return { idle: 1 } },
+  }
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 100, height: 100 }, review: 'never', settle: 0 })
+  const engine = new Engine({ driver, guard, dataDir: mkdtempSync(join(tmpdir(), 'opensky-send-rewrite-')), overlay: () => {} })
+  const send = { action: 'click', x: 50, y: 50, text: '发送', item: { name: '发送', role: 'button' }, effect: 'none' }
+
+  const afterSetValue = []
+  engine.perform = async (step) => { afterSetValue.push(step.action); return 'ok' }
+  await engine.runSteps(
+    [{ action: 'setValue', text: 'draft', item: { name: 'Editor', role: 'edit' }, effect: 'none' }, { ...send }],
+    { skipReview: true, verify: false },
+  )
+  assert.deepEqual(afterSetValue, ['setValue', 'click'], 'background setValue must keep the explicit Send click')
+
+  const afterType = []
+  engine.perform = async (step) => { afterType.push(step.action); return 'ok' }
+  await engine.runSteps(
+    [{ action: 'type', text: 'hello', effect: 'none' }, { ...send }],
+    { skipReview: true, verify: false },
+  )
+  assert.deepEqual(afterType, ['type', 'press'], 'real typing still allows the Send-to-Enter optimization')
+})
+
+test('scroll verification region follows explicit anchor coordinates', () => {
+  const guard = new Guard({
+    driver: {}, bounds: { x: 0, y: 0, width: 1000, height: 1000 }, review: 'never', settle: 0,
+    surfaceRect: { x: 0, y: 0, width: 1000, height: 1000 },
+  })
+  const frame = { left: 0, top: 0, width: 1000, height: 1000 }
+  const centered = guard.regionPx({ action: 'scroll' }, frame)
+  assert.deepEqual(centered, { x: 0, y: 250, w: 1000, h: 500 })
+  const anchored = guard.regionPx({ action: 'scroll', x: 500, y: 850 }, frame)
+  assert.equal(anchored.h, 500)
+  assert.equal(anchored.y, 500, 'bottom-anchored scroll must compare the bottom band, not just the centre')
+  assert.ok(anchored.y <= 850 && anchored.y + anchored.h >= 850)
+})
+
+test('browser scroll offset includes all scrollable ancestors for chained scroll', async () => {
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: null })
+  const outer = { scrollTop: 100, scrollHeight: 1000, clientHeight: 500, parentElement: null }
+  const inner = { scrollTop: 300, scrollHeight: 800, clientHeight: 300, parentElement: outer }
+  const center = { parentElement: inner }
+  const se = { scrollTop: 0 }
+  const doc = {
+    scrollingElement: se,
+    documentElement: {},
+    body: {},
+    elementFromPoint: () => center,
+  }
+  const getComputedStyle = (node) => ({ overflowY: node === inner || node === outer ? 'auto' : 'visible' })
+  browser.rawEvaluate = async (expr) =>
+    new Function('document', 'scrollY', 'innerWidth', 'innerHeight', 'getComputedStyle', `return ${expr}`)(
+      doc, 50, 1000, 800, getComputedStyle,
+    )
+  const offset = await browser._scrollOffset()
+  assert.equal(offset, 450, 'page scrollY + inner scrollTop + outer scrollTop must all be counted')
+})
+
+test('cancellation during an in-flight borrow cleanup keeps the waiter alive for the grace period', async () => {
+  const d = new WindowsDriver({ dataDir: mkdtempSync(join(tmpdir(), 'opensky-borrow-cancel-cleanup-')), borrowCleanupGraceMs: 150 })
+  d.child = { stdin: { write() {} } }
+  let aborted = 0
+  d.abortHost = () => { aborted += 1 }
+  const pendingCall = d.call('borrow_end', {}, 8000, { borrowCleanup: true })
+  pendingCall.catch(() => {})
+  assert.equal(d.pending.size, 1)
+  d.cancelPending('Esc stop')
+  assert.equal(aborted, 0, 'an in-flight cleanup must not immediately kill the helper')
+  assert.equal(d.cancelled, false)
+  assert.equal(d.cancelPendingActive, true)
+  assert.equal(d.pending.size, 1, 'the cleanup waiter must stay pending so borrow_end can restore foreground/cursor')
+  const [id, waiter] = [...d.pending][0]
+  d.pending.delete(id)
+  waiter.resolve({ ok: true })
+  assert.deepEqual(await pendingCall, { ok: true })
+  d.clearBorrowAbortTimer()
+})
+
+test('mark-verified guard.before invalidates stale lastFrame cache', async () => {
+  const fg = { hwnd: '1', title: 'App', exe: 'app.exe', process: 'App', pid: 1, rect: [0, 0, 100, 100], dpi: 96 }
+  const driver = {
+    async foreground() { return fg },
+    async markScreen() { return { left: 0, top: 0, width: 100, height: 100 } },
+  }
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 100, height: 100 }, review: 'never', settle: 0 })
+  guard.lastFrame = { at: performance.now(), left: 0, top: 0, width: 100, height: 100, png: Buffer.from('old') }
+  const before = await guard.before({ action: 'click', x: 50, y: 50, effect: 'none' })
+  assert.ok(before.mark, 'mark path should be used')
+  assert.equal(guard.lastFrame, null, 'a pre-mutation cached frame must not survive a mark-verified action')
+})
+
+test('browser scroll that leaves native offset unchanged is reported as unverified, not a definite no-op', async () => {
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: null })
+  browser._viewport = async () => ({ width: 1000, height: 800 })
+  let offset = 500
+  browser._scrollOffset = async () => offset
+  browser.cdp = async () => ({})
+  assert.equal(await browser.scrollBy(600), 0)
+  assert.equal(browser.scrollUnverified, true)
+
+  offset = 500
+  let reads = 0
+  browser._scrollOffset = async () => (++reads === 1 ? 500 : 1100)
+  assert.equal(await browser.scrollBy(600), 600)
+  assert.equal(browser.scrollUnverified, false, 'a real native offset change clears the unverified flag')
+
+  const fg = { hwnd: '1', title: 'Page - Chrome', exe: 'chrome.exe', process: 'Chrome_WidgetWin_1', pid: 1, rect: [0, 0, 1000, 800], dpi: 96 }
+  const guard = {
+    review: 'never', observation: null, focusBefore: null, ocr: null, lastFrame: null, slow: false,
+    ownInput: async () => {}, stays: async () => {}, toStep: (x, y) => ({ x, y }), toPx: (x, y) => ({ x, y }), sanitizeFocus: (x) => x,
+  }
+  const driver = { foreground: async () => fg, activity: async () => ({ idle: 1 }) }
+  const engine = new Engine({ driver, guard, browser, dataDir: mkdtempSync(join(tmpdir(), 'opensky-custom-scroll-')) })
+  engine.browserAttached = async () => ({ ok: true })
+  engine.browser.scrollUnverified = true
+  engine.browser.scrollBy = async () => 0
+  const out = await engine.runSteps([{ action: 'scroll', dy: 600, effect: 'none' }], { skipReview: true, verify: false })
+  assert.match(out.result, /native scroll offset did not change/)
+  assert.doesNotMatch(out.result, /Browser DOM scroll had no effect/)
+})
+
+test('adoptSnapshot drops malformed UIA rows instead of collapsing them to (0,0)', () => {
+  const guard = new Guard({ driver: {}, bounds: { x: 0, y: 0, width: 1000, height: 1000 }, review: 'never', settle: 0 })
+  const obs = guard.adoptSnapshot([
+    { name: 'NullX', role: 'button', x: null, y: 10, w: 20, h: 20 },
+    { name: 'MissingDims', role: 'button' },
+    { name: 'ZeroWidth', role: 'button', x: 10, y: 10, w: 0, h: 20 },
+    { name: 'Good', role: 'button', x: 10, y: 10, w: 20, h: 20 },
+  ], { hwnd: '1' })
+  assert.deepEqual(obs.items.map((it) => it.name), ['Good'])
+  assert.equal(obs.items[0].id, 1)
+})
+
+test('workflow recorder persists the focused field selector and UIA type replay refocuses or refuses', async () => {
+  const rec = new WorkflowRecorder({ goal: 'type into search' })
+  rec.addCall({
+    beforeObs: { window: '1', title: 'App', items: [] },
+    afterObs: { window: '1', title: 'App', items: [] },
+    trace: [{
+      action: 'type', step: { action: 'type', text: 'hello', effect: 'none' }, item: null,
+      focus: { name: '搜索框', role: 'edit', automationId: 'searchBox', sensitive: false, isPassword: false },
+      result: 'Typed 5 characters', mutated: true, windowTitle: 'App', windowId: '1',
+    }],
+  })
+  const draft = rec.build()
+  assert.deepEqual(draft.steps[0].selector, { name: '搜索框', role: 'edit', automationId: 'searchBox' })
+
+  const dir = mkdtempSync(join(tmpdir(), 'wf-uia-type-focus-'))
+  saveWorkflowDraft(dir, { ...draft, name: 'search-type', draft: false })
+  const makeGuard = (items) => ({
+    observation: { window: '1', title: 'App', items: [] },
+    ocr: null,
+    async map() { return { window: '1', title: 'App', items } },
+    async refreshOcr() { return null },
+  })
+  const runWorkflow = async (guard) => {
+    const calls = []
+    await workflow('run workflow search-type', {
+      directory: dir, guard, check: () => {},
+      runStep: async (step) => {
+        if (step.action === 'waitFor') return { result: 'waitFor satisfied' }
+        validate([step], { allowInternalItem: true })
+        calls.push(step)
+        return { result: step.action === 'type' ? 'Typed 5 characters' : 'Clicked' }
+      },
+    })
+    return calls
+  }
+  const unfocused = await runWorkflow(makeGuard([
+    { name: '搜索框', role: 'edit', automationId: 'searchBox', focused: false, x: 500, y: 300, w: 200, h: 40, target: { window: '1' }, source: 'uia' },
+  ]))
+  assert.deepEqual(unfocused.map((c) => c.action), ['click', 'type'], 'drifted focus must be restored before typing')
+  assert.equal(unfocused[0].x, 500)
+  assert.equal(unfocused[1].text, 'hello')
+
+  const focused = await runWorkflow(makeGuard([
+    { name: '搜索框', role: 'edit', automationId: 'searchBox', focused: true, x: 500, y: 300, w: 200, h: 40, target: { window: '1' }, source: 'uia' },
+  ]))
+  assert.deepEqual(focused.map((c) => c.action), ['type'], 'already-focused field needs no click')
+
+  const missingCalls = []
+  await assert.rejects(
+    () => workflow('run workflow search-type', {
+      directory: dir, guard: makeGuard([]), check: () => {},
+      runStep: async (step) => {
+        if (step.action === 'waitFor') return { result: 'waitFor satisfied' }
+        missingCalls.push(step)
+        return { result: 'Done' }
+      },
+    }),
+    /refusing to type into an unverified field/,
+  )
+  assert.equal(missingCalls.some((c) => c.action === 'type'), false, 'missing recorded target must not fall back to blind typing')
+})
+
+test('monitor specs are validated, reported as tool errors and never stored when invalid', async () => {
+  assert.equal(normalizeMonitorArg(' 2 ', 2), '2')
+  assert.equal(normalizeMonitorArg('display2', 2), 'display2')
+  assert.throws(() => normalizeMonitorArg('monitor-2', 2), /Invalid monitor/)
+  assert.throws(() => normalizeMonitorArg('3', 2), /this PC has 2 monitors/)
+
+  let rounds = 0
+  const streamOptions = []
+  let engineRan = 0
+  const llm = {
+    stream(options) {
+      rounds++
+      streamOptions.push(options)
+      const n = rounds
+      return (async function* () {
+        if (n === 2) {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: 'done' }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: 'done' } }
+          yield { type: 'finish', reason: { kind: 'completed' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: JSON.stringify({ monitor: 'bogus', steps: [{ action: 'wait', seconds: 0.01, effect: 'none' }] }) }
+        yield { type: 'finish', reason: { kind: 'completed' } }
+      })()
+    },
+  }
+  const engine = { guard: null, exclusive: (fn) => fn(), async runSteps() { engineRan++; return { result: 'Waited', notes: [], marks: [] } } }
+  const driver = { async snap() { return { jpeg: Buffer.from('jpg') } }, async activity() { return { idle: 999999 } } }
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver })
+  const out = await runner.run('x', {})
+  assert.equal(out.reason, 'done')
+  assert.equal(engineRan, 0)
+  assert.equal(runner.monitor, 'auto', 'an invalid monitor argument must not overwrite the runner preference')
+  const toolErr = streamOptions[1].messages.find((m) => m.role === 'tool')
+  assert.equal(toolErr.isError, true)
+  assert.match(toolErr.content[0].text, /Invalid monitor/)
+})
+
+test('unknown live.mode is a configuration error instead of silently running auto', async () => {
+  await assert.rejects(
+    () => resolveLiveRoute({
+      sessionProvider: 's', sessionModel: 'm',
+      cfg: { live: { mode: 'sesion' } }, env: {}, canUse: async () => true,
+    }),
+    /live\.mode "sesion" is not supported/,
+  )
+})
+
+test('mixed valid/invalid rounds never dispatch and exhaust the same retry budget as invalid rounds', async () => {
+  let rounds = 0
+  let ran = 0
+  const llm = {
+    stream() {
+      rounds++
+      const n = rounds
+      return (async function* () {
+        if (n === 6) {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: 'ok' }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
+          yield { type: 'finish', reason: { kind: 'completed' } }
+          return
+        }
+        const invalid = JSON.stringify({ steps: Array.from({ length: 9 }, () => ({ action: 'wait', effect: 'none' })) })
+        const valid = JSON.stringify({ steps: [{ action: 'wait', seconds: 0.01, effect: 'none' }] })
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: 'bad', name: 'desktop', argumentsDelta: invalid }
+        yield { type: 'block-start', index: 1, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 1, id: 'good', name: 'desktop', argumentsDelta: valid }
+        yield { type: 'finish', reason: { kind: 'completed' } }
+      })()
+    },
+  }
+  const engine = { guard: null, exclusive: (fn) => fn(), async runSteps() { ran++; return { result: 'Waited', notes: [], marks: [] } } }
+  const driver = { async snap() { return { jpeg: Buffer.from('jpg') } }, async activity() { return { idle: 999999 } } }
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver })
+  const out = await runner.run('x', {})
+  assert.equal(out.reason, 'error')
+  assert.match(out.error, /Invalid tool call/)
+  assert.equal(out.rounds, 4)
+  assert.equal(ran, 0, 'no part of an invalid round may execute')
+})
+
+test('a normal app title mentioning DeepSeek Harness is not treated as the protected host', () => {
+  const normal = { exe: 'notepad.exe', exePath: 'C:\\Windows\\System32\\notepad.exe', title: 'DeepSeek Harness 笔记 - 记事本' }
+  assert.equal(evaluatePolicy({}, normal, { action: 'click', x: 10, y: 10 }).allowed, true)
+  assert.equal(evaluatePolicy({}, normal, { action: 'type', text: 'hello' }).allowed, true)
+  assert.equal(evaluatePolicy({}, { title: 'DeepSeek Harness' }, { action: 'click' }).code, 'SENSITIVE_WINDOW_BLOCKED')
+})
+
+test('explicit non-foreground monitor cannot send pointer actions outside the observed foreground window', async () => {
+  const fg = { hwnd: '100', title: 'Allowed App', process: 'Notepad', pid: 42, rect: [0, 0, 1000, 1000], dpi: 96 }
+  const driver = { async foreground() { return fg } }
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 2000, height: 1000 }, review: 'never', settle: 0 })
+  const obs = {
+    id: 'obs-monitor-1', at: performance.now(), window: '100', pid: 42,
+    process: 'Notepad', title: 'Allowed App', rect: [0, 0, 1000, 1000], dpi: 96,
+  }
+  guard.setSurface({ x: 1000, y: 0, width: 1000, height: 1000 }, { monitor: 2 })
+  guard.observation = obs
+  await assert.rejects(
+    () => guard.verifyObservation(obs, { id: 'obs-monitor-1', step: { action: 'click', x: 500, y: 500, effect: 'none' } }),
+    /outside the observed foreground window/,
+  )
+  await assert.rejects(
+    () => guard.verifyObservation(obs, { id: 'obs-monitor-1', step: { action: 'drag', x: 10, y: 10, w: 500, h: 500, effect: 'none' } }),
+    /outside the observed foreground window/,
+  )
+  await assert.rejects(
+    () => guard.verifyObservation(obs, { id: 'obs-monitor-1', step: { action: 'scroll', dy: 300, effect: 'none' } }),
+    /outside the observed foreground window/,
+  )
+  guard.setSurface({ x: 0, y: 0, width: 1000, height: 1000 })
+  guard.observation = obs
+  await assert.doesNotReject(
+    () => guard.verifyObservation(obs, { id: 'obs-monitor-1', step: { action: 'click', x: 500, y: 500, effect: 'none' } }),
+  )
+})
+
+test('normalizeMonitorArg rejects arrays, objects and booleans instead of coercing them', () => {
+  assert.equal(normalizeMonitorArg('2', 2), '2')
+  assert.equal(normalizeMonitorArg(2, 2), '2')
+  for (const bad of [['2'], ['primary'], { toString: () => '2' }, true, false]) {
+    assert.throws(() => normalizeMonitorArg(bad, 2), /expected a string/)
+  }
+})
+
+test('pointer actions verify the actual top-level window and enforce that window\'s policy', async () => {
+  const fg = { hwnd: '100', title: 'Allowed App', process: 'Notepad', pid: 42, rect: [0, 0, 1000, 1000], dpi: 96 }
+  const obs = {
+    id: 'obs-hit-test', at: performance.now(), window: '100', pid: 42,
+    process: 'Notepad', title: 'Allowed App', rect: [0, 0, 1000, 1000], dpi: 96,
+  }
+  let hits = 0
+  const target = { exists: true, visible: true, iconic: false, hwnd: '200', title: 'Topmost Overlay', process: 'Chrome_WidgetWin_1', exe: 'evil.exe', pid: 77 }
+  const makeDriver = (windowInfo) => ({
+    async foreground() { return fg },
+    async windowAt() { hits++; return { hwnd: '200' } },
+    async window() { return windowInfo },
+  })
+  const denied = new Guard({
+    driver: makeDriver(target),
+    bounds: { x: 0, y: 0, width: 1000, height: 1000 },
+    review: 'never', settle: 0, security: { denyApps: ['evil.exe'] },
+  })
+  denied.observation = obs
+  await assert.rejects(
+    () => denied.verifyObservation(obs, { id: 'obs-hit-test', step: { action: 'click', x: 500, y: 500, effect: 'none' } }),
+    /denyApps/,
+  )
+  assert.ok(hits > 0)
+  const asking = new Guard({
+    driver: makeDriver(target),
+    bounds: { x: 0, y: 0, width: 1000, height: 1000 },
+    review: 'never', settle: 0, security: { appPolicies: { 'evil.exe': 'ask' } },
+  })
+  asking.observation = obs
+  await assert.rejects(
+    () => asking.verifyObservation(obs, { id: 'obs-hit-test', step: { action: 'click', x: 500, y: 500, effect: 'none' } }),
+    /requires approval/,
+  )
+  const allowed = new Guard({
+    driver: makeDriver({ ...target, exe: 'notepad.exe', title: 'Other Editor' }),
+    bounds: { x: 0, y: 0, width: 1000, height: 1000 },
+    review: 'never', settle: 0,
+  })
+  allowed.observation = obs
+  await assert.doesNotReject(
+    () => allowed.verifyObservation(obs, { id: 'obs-hit-test', step: { action: 'click', x: 500, y: 500, effect: 'none' } }),
+  )
+  const hidden = new Guard({
+    driver: makeDriver({ ...target, iconic: true }),
+    bounds: { x: 0, y: 0, width: 1000, height: 1000 },
+    review: 'never', settle: 0,
+  })
+  hidden.observation = obs
+  await assert.rejects(
+    () => hidden.verifyObservation(obs, { id: 'obs-hit-test', step: { action: 'click', x: 500, y: 500, effect: 'none' } }),
+    /hidden or minimized/,
+  )
+})
+
+test('verified cross-monitor targets are actionable and keep their owning window hwnd', async () => {
+  const fg = { hwnd: '100', title: 'Monitor 1 App', process: 'Notepad', pid: 42, rect: [0, 0, 1000, 1000], dpi: 96 }
+  const driver = {
+    async foreground() { return fg },
+    async windowAt() { return { hwnd: '200' } },
+    async window() {
+      return { exists: true, visible: true, iconic: false, hwnd: '200', title: 'Monitor 2 App', process: 'Chrome_WidgetWin_1', exe: 'notepad.exe', pid: 7 }
+    },
+  }
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 2000, height: 1000 }, review: 'never', settle: 0 })
+  const obs = {
+    id: 'obs-cross-monitor', at: performance.now(), window: '100', pid: 42,
+    process: 'Notepad', title: 'Monitor 1 App', rect: [0, 0, 1000, 1000], dpi: 96,
+  }
+  guard.setSurface({ x: 1000, y: 0, width: 1000, height: 1000 }, { monitor: 2 })
+  guard.observation = obs
+  await assert.doesNotReject(
+    () => guard.verifyObservation(obs, { id: 'obs-cross-monitor', step: { action: 'click', x: 500, y: 500, effect: 'none' } }),
+  )
+  const snap = guard.adoptSnapshot([
+    { id: 1, name: 'Other button', role: 'button', x: 1100, y: 100, w: 120, h: 40, window: 200, iid: 'b1', invoke: true },
+  ], fg)
+  assert.equal(snap.items[0].target.window, '200')
+})
+
+test('pointer boundary is exclusive and unverifiable hit tests fail closed', async () => {
+  const fg = { hwnd: '100', title: 'App', process: 'Notepad', pid: 1, rect: [0, 0, 1000, 1000], dpi: 96 }
+  const obs = {
+    id: 'obs-boundary', at: performance.now(), window: '100', pid: 1,
+    process: 'Notepad', title: 'App', rect: [0, 0, 1000, 1000], dpi: 96,
+  }
+  const hits = []
+  const okDriver = {
+    async foreground() { return fg },
+    async windowAt(x, y) { hits.push([x, y]); return { hwnd: '100' } },
+    async window() { return { ...fg, exists: true, visible: true, iconic: false } },
+  }
+  const guard = new Guard({ driver: okDriver, bounds: { x: 0, y: 0, width: 1000, height: 1000 }, review: 'never', settle: 0 })
+  guard.observation = obs
+  await guard.verifyObservation(obs, { id: 'obs-boundary', step: { action: 'click', x: 1000, y: 500, effect: 'none' } })
+  assert.deepEqual(hits, [[999, 500]], 'target must be the last interior pixel, never the exclusive right edge')
+  const failing = new Guard({
+    driver: { async foreground() { return fg }, async windowAt() { throw Error('helper failed') } },
+    bounds: { x: 0, y: 0, width: 1000, height: 1000 },
+    review: 'never', settle: 0,
+  })
+  failing.observation = obs
+  await assert.rejects(
+    () => failing.verifyObservation(obs, { id: 'obs-boundary', step: { action: 'click', x: 500, y: 500, effect: 'none' } }),
+    /could not be mapped to a top-level window/,
+  )
+  const zero = new Guard({
+    driver: { async foreground() { return fg }, async windowAt() { return { hwnd: '0' } } },
+    bounds: { x: 0, y: 0, width: 1000, height: 1000 },
+    review: 'never', settle: 0,
+  })
+  zero.observation = obs
+  await assert.rejects(
+    () => zero.verifyObservation(obs, { id: 'obs-boundary', step: { action: 'click', x: 500, y: 500, effect: 'none' } }),
+    /could not be mapped to a top-level window/,
+  )
+})
+
+test('first call numeric monitor is validated against the live monitor count', async () => {
+  let rounds = 0
+  let engineRan = 0
+  let infoCalls = 0
+  const streamOptions = []
+  const llm = {
+    stream(options) {
+      rounds++
+      streamOptions.push(options)
+      const n = rounds
+      return (async function* () {
+        if (n === 2) {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: 'done' }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: 'done' } }
+          yield { type: 'finish', reason: { kind: 'completed' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: JSON.stringify({ monitor: '99', steps: [{ action: 'wait', seconds: 0.01, effect: 'none' }] }) }
+        yield { type: 'finish', reason: { kind: 'completed' } }
+      })()
+    },
+  }
+  const engine = { guard: null, exclusive: (fn) => fn(), async runSteps() { engineRan++; return { result: 'Waited', notes: [], marks: [] } } }
+  const driver = {
+    async info() { infoCalls++; return { monitors: [{ index: 1, name: 'DISPLAY1', primary: true }] } },
+    async snap() { return { jpeg: Buffer.from('jpg') } },
+    async activity() { return { idle: 999999 } },
+  }
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver })
+  const out = await runner.run('x', {})
+  assert.equal(out.reason, 'done')
+  assert.equal(engineRan, 0)
+  assert.equal(infoCalls, 1)
+  assert.equal(runner.monitor, 'auto')
+  const toolErr = streamOptions[1].messages.find((m) => m.role === 'tool')
+  assert.equal(toolErr.isError, true)
+  assert.match(toolErr.content[0].text, /this PC has 1 monitor/)
+})
+
+test('cross-window setValue and item-bound clicks validate the owning window policy', async () => {
+  const fg = { hwnd: '100', title: 'Allowed App', process: 'Notepad', pid: 42, rect: [0, 0, 1000, 1000], dpi: 96 }
+  const obs = {
+    id: 'obs-item-owner', at: performance.now(), window: '100', pid: 42,
+    process: 'Notepad', title: 'Allowed App', rect: [0, 0, 1000, 1000], dpi: 96,
+  }
+  const info = (hwnd, exe, title) => ({ exists: true, visible: true, iconic: false, hwnd, title, process: 'Chrome_WidgetWin_1', exe, pid: 9 })
+  const driver = {
+    async foreground() { return fg },
+    async windowAt() { return { hwnd: '300' } },
+    async window({ hwnd } = {}) {
+      if (String(hwnd) === '200') return info('200', 'evil.exe', 'Denied Background Window')
+      if (String(hwnd) === '300') return info('300', 'notepad.exe', 'Allowed Covering Window')
+      return { exists: false }
+    },
+  }
+  const makeGuard = (security) => new Guard({ driver, bounds: { x: 0, y: 0, width: 1000, height: 1000 }, review: 'never', settle: 0, security })
+  const deny = makeGuard({ denyApps: ['evil.exe'] })
+  deny.observation = obs
+  const sv = { action: 'setValue', text: 'x', item: { id: 1, name: 'Field', role: 'edit', target: { window: '200' }, settable: true, iid: '5' } }
+  await assert.rejects(
+    () => deny.verifyObservation(obs, { id: 'obs-item-owner', step: sv }),
+    /denyApps/,
+    'setValue must validate item.target.window even without pointer coordinates',
+  )
+  const click = { action: 'click', x: 500, y: 500, effect: 'none', item: { name: 'Hidden', role: 'button', target: { window: '200' } } }
+  await assert.rejects(
+    () => deny.verifyObservation(obs, { id: 'obs-item-owner', step: click }),
+    /denyApps/,
+    'item target policy is checked even when an allowed covering window is under the pointer',
+  )
+  const ask = makeGuard({ appPolicies: { 'evil.exe': 'ask' } })
+  ask.observation = obs
+  await assert.rejects(
+    () => ask.verifyObservation(obs, { id: 'obs-item-owner', step: click }),
+    (err) => err?.code === 'APP_POLICY_BLOCKED' && /requires approval/.test(err.message),
+  )
+  const allow = makeGuard({})
+  allow.observation = obs
+  await assert.doesNotReject(() => allow.verifyObservation(obs, { id: 'obs-item-owner', step: click }))
+})
+
+test('non-strict local pointer actions still validate target window policy', async () => {
+  const fg = { hwnd: '100', title: 'Allowed App', process: 'Notepad', pid: 42, rect: [0, 0, 1000, 1000], dpi: 96 }
+  const driver = {
+    async foreground() { return fg },
+    async windowAt() { return { hwnd: '200' } },
+    async window({ hwnd } = {}) {
+      return String(hwnd) === '200'
+        ? { exists: true, visible: true, iconic: false, hwnd: '200', title: 'Denied', process: 'X', exe: 'evil.exe', pid: 9 }
+        : { exists: false }
+    },
+  }
+  const denied = new Guard({ driver, bounds: { x: 0, y: 0, width: 1000, height: 1000 }, review: 'never', settle: 0, security: { denyApps: ['evil.exe'] } })
+  await assert.rejects(() => denied.assertPointerTargets({ action: 'click', x: 500, y: 500, effect: 'none' }), /denyApps/)
+  await assert.rejects(() => denied.assertPointerTargets({ action: 'setValue', item: { target: { window: '200' } } }), /denyApps/)
+  const allowed = new Guard({ driver, bounds: { x: 0, y: 0, width: 1000, height: 1000 }, review: 'never', settle: 0 })
+  await assert.doesNotReject(() => allowed.assertPointerTargets({ action: 'click', x: 500, y: 500, effect: 'none' }))
+  const engineSrc = readFileSync(new URL('../engine.js', import.meta.url), 'utf8')
+  assert.match(engineSrc, /if \(!strict && \['click', 'double_click', 'right_click', 'drag', 'scroll', 'move', 'setValue'\]\.includes\(current\.action\) && typeof this\.guard\.assertPointerTargets === 'function'\)/)
+})
+
+test('cross-window APP_POLICY_BLOCKED is returned as a skipped-step note instead of killing the run', async () => {
+  const fg = { hwnd: '100', title: 'Allowed App', process: 'Notepad', pid: 42, rect: [0, 0, 1000, 1000], dpi: 96 }
+  const driver = {
+    async foreground() { return fg },
+    async windowAt() { return { hwnd: '200' } },
+    async window() { return { exists: true, visible: true, iconic: false, hwnd: '200', title: 'Asking App', process: 'X', exe: 'evil.exe', pid: 9 } },
+    async focus() { return null },
+  }
+  const guard = new Guard({
+    driver, bounds: { x: 0, y: 0, width: 1000, height: 1000 }, review: 'never', settle: 0,
+    security: { appPolicies: { 'evil.exe': 'ask' } },
+  })
+  const obs = {
+    id: 'obs-ask-block', at: performance.now(), window: '100', pid: 42,
+    process: 'Notepad', title: 'Allowed App', rect: [0, 0, 1000, 1000], dpi: 96,
+  }
+  guard.setSurface({ x: 0, y: 0, width: 1000, height: 1000 })
+  guard.observation = obs
+  const engine = new Engine({ driver, guard, dataDir: mkdtempSync(join(tmpdir(), 'eng-blocked-note-')), overlay: () => {}, mode: 'local' })
+  const out = await engine.runSteps(
+    [{ action: 'click', x: 500, y: 500, effect: 'none' }],
+    { requireObservation: true, verify: false },
+  )
+  assert.equal(out.result, 'Nothing executed')
+  const notes = out.notes.join('\n')
+  assert.match(notes, /requires approval/)
+  assert.match(notes, /Stopped before step 1/)
+})
+
+test('coordinate click UIA invoke only uses controls owned by the observed foreground window', () => {
+  const src = readFileSync(new URL('../engine.js', import.meta.url), 'utf8')
+  assert.match(src, /const obsWindow = ctx\?\.obsWindow \?\? target \?\? null/)
+  assert.match(src, /String\(candidate\.target\.window\) === String\(obsWindow\)/)
+  assert.match(src, /obsWindow: roundObs\?\.window \|\| this\.guard\.observation\?\.window \|\| null/)
+})
+
+test('stale cached monitor count is refreshed before a numeric monitor is accepted', async () => {
+  let rounds = 0
+  let engineRan = 0
+  const infoArgs = []
+  const streamOptions = []
+  const llm = {
+    stream(options) {
+      rounds++
+      streamOptions.push(options)
+      const n = rounds
+      return (async function* () {
+        if (n === 2) {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: 'done' }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: 'done' } }
+          yield { type: 'finish', reason: { kind: 'completed' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: JSON.stringify({ monitor: '2', steps: [{ action: 'wait', seconds: 0.01, effect: 'none' }] }) }
+        yield { type: 'finish', reason: { kind: 'completed' } }
+      })()
+    },
+  }
+  const engine = { guard: null, exclusive: (fn) => fn(), async runSteps() { engineRan++; return { result: 'Waited', notes: [], marks: [] } } }
+  const driver = {
+    async info(opts) { infoArgs.push(opts); return { monitors: [{ index: 1, name: 'DISPLAY1', primary: true }] } },
+    async snap() { return { jpeg: Buffer.from('jpg'), monitors: [{ index: 1 }, { index: 2 }, { index: 3 }] } },
+    async activity() { return { idle: 999999 } },
+  }
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments: fakeAttachments(), engine, driver })
+  runner.knownMonitorCount = 3
+  runner.knownMonitorCountAt = Date.now()
+  const out = await runner.run('x', {})
+  assert.equal(out.reason, 'done')
+  assert.equal(engineRan, 0)
+  assert.equal(infoArgs.length, 1)
+  assert.equal(infoArgs[0]?.fresh, true)
+  assert.equal(runner.monitor, 'auto')
+  const toolErr = streamOptions[1].messages.find((m) => m.role === 'tool')
+  assert.equal(toolErr.isError, true)
+  assert.match(toolErr.content[0].text, /this PC has 1 monitor/)
+})
+
+test('browser type recording keeps the resolved CDP selector for browser_text and browser_ref steps', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-browser-type-trace-'))
+  const driver = {
+    async foreground() { return { hwnd: '100', title: 'Browser', process: 'Chrome', pid: 7, rect: [0, 0, 1000, 1000], dpi: 96 } },
+    async focus() { return null },
+    async uia() { return [] },
+    async snap() { return { jpeg: Buffer.from('jpg') } },
+  }
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 1000, height: 1000 }, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  const browser = {
+    enabled: true,
+    async attachForForeground() { return {} },
+    current() { return { refs: new Map([['b1_3', { name: '搜索框', role: 'textbox' }]]) } },
+    resolveRef(ref) { return { item: { ref, name: '搜索框', role: 'textbox' } } },
+    findRefByText() { return { ref: 'b1_3', name: '搜索框', role: 'textbox' } },
+    async typeRef() {},
+  }
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false, browser })
+  const outText = await engine.runSteps(
+    [{ action: 'type', text: 'hello', browser_text: '搜索框', effect: 'none' }],
+    { skipReview: true, verify: false },
+  )
+  assert.equal(outText.trace?.[0]?.item?.source, 'cdp')
+  assert.equal(outText.trace?.[0]?.item?.name, '搜索框')
+  assert.equal(outText.trace?.[0]?.item?.role, 'textbox')
+  const outRef = await engine.runSteps(
+    [{ action: 'type', text: 'world', browser_ref: 'b1_3', effect: 'none' }],
+    { skipReview: true, verify: false },
+  )
+  assert.equal(outRef.trace?.[0]?.item?.source, 'cdp')
+  assert.equal(outRef.trace?.[0]?.item?.name, '搜索框')
+
+  const rec = new WorkflowRecorder({ goal: 'type into browser field' })
+  rec.addCall({
+    beforeObs: { window: '100', title: 'Browser', items: [] },
+    afterObs: { window: '100', title: 'Browser', items: [] },
+    trace: [{ action: 'type', step: { action: 'type', text: 'hello', browser_text: '搜索框', effect: 'none' }, item: null }],
+  })
+  assert.deepEqual(rec.build().steps[0].selector, { name: '搜索框', role: 'textbox', source: 'cdp' })
+})
+
+test('legacy type steps without a selector fail closed instead of typing into the current focus', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-legacy-type-refuse-'))
+  writeFileSync(join(dir, 'workflows.json'), JSON.stringify({
+    legacy: {
+      version: 2, name: 'legacy', draft: false, goal: 'type blind',
+      windowTitle: 'app',
+      steps: [{ action: 'type', text: 'secret', effect: 'none', windowTitle: 'app', windowId: '1' }],
+      fields: [],
+    },
+  }), 'utf8')
+  const calls = []
+  const guard = {
+    observation: null, ocr: null,
+    async map() {
+      guard.observation = {
+        window: '1', title: 'app',
+        items: [{ name: '输入框', role: 'edit', x: 100, y: 100, w: 200, h: 30, focused: true, target: { window: '1' } }],
+      }
+      return guard.observation
+    },
+    async refreshOcr() { return { lines: [] } },
+  }
+  await assert.rejects(
+    () => workflow('run workflow legacy', {
+      directory: dir, guard, check: () => {},
+      runStep: async (step) => { calls.push(step); return { result: 'Done' } },
+    }),
+    /no recorded selector/,
+  )
+  assert.equal(calls.some((c) => c.action === 'type'), false, 'must not dispatch an unverified type step')
 })

@@ -264,6 +264,25 @@ $takeW = 84
 $panelW = 580
 $panelH = 372
 
+# WinForms paints the HUD at a high rate while state/streaming updates arrive.
+# Without double buffering, every Invalidate erases the background first and
+# then redraws, which shows up as visible flicker on the top-right layered
+# window. Control.SetStyle/DoubleBuffered are protected, so call them via
+# reflection once before the handle is created.
+function Enable-DoubleBuffered($control) {
+  try {
+    $bf = [System.Reflection.BindingFlags]'Instance,NonPublic'
+    $flags = [System.Windows.Forms.ControlStyles]::OptimizedDoubleBuffer -bor
+             [System.Windows.Forms.ControlStyles]::AllPaintingInWmPaint
+    $setStyle = [System.Windows.Forms.Control].GetMethod('SetStyle', $bf)
+    if ($setStyle) { $setStyle.Invoke($control, @($flags, $true)) | Out-Null }
+    $prop = [System.Windows.Forms.Control].GetProperty('DoubleBuffered', $bf)
+    if ($prop) { $prop.SetValue($control, $true, $null) }
+    $updateStyles = [System.Windows.Forms.Control].GetMethod('UpdateStyles', $bf)
+    if ($updateStyles) { $updateStyles.Invoke($control, @()) | Out-Null }
+  } catch {}
+}
+
 function New-RoundPath([single]$x, [single]$y, [single]$w, [single]$h, [single]$r) {
   $p = New-Object System.Drawing.Drawing2D.GraphicsPath
   if ($w -le 0 -or $h -le 0) { return $p }
@@ -296,6 +315,21 @@ function Get-StateBool($obj, [string]$name, [bool]$fallback = $false) {
   $p = $obj.PSObject.Properties[$name]
   if ($null -eq $p -or $null -eq $p.Value) { return $fallback }
   try { return [bool]$p.Value } catch { return $fallback }
+}
+
+function Get-HudSignature($state) {
+  if ($null -eq $state) { return '' }
+  $parts = @(
+    (Get-StateBool $state 'active' $false),
+    (Get-StateString $state 'phase' ''),
+    [int](Get-StateNumber $state 'round' 0),
+    (Get-StateString $state 'thought' ''),
+    (Get-StateString $state 'action' ''),
+    (Get-StateString $state 'message' ''),
+    [string](Get-StateNumber $state 'startedAt' 0),
+    [int][Math]::Floor((Get-ElapsedSeconds $state))
+  )
+  return ($parts -join [string][char]31)
 }
 
 function Get-ElapsedSeconds($state) {
@@ -500,6 +534,7 @@ $script:pausedShown = $false
 $script:panelVisible = $false
 $script:closing = $false
 $script:tick = 0
+$script:lastPaintSig = ''
 $script:pauseRect = New-Object System.Drawing.RectangleF(0, 0, 0, 0)
 $script:takeRect = New-Object System.Drawing.RectangleF(0, 0, 0, 0)
 
@@ -512,6 +547,7 @@ if ($hudY -lt $work.Top + 8) { $hudY = $work.Top + 8 }
 
 # ---- HUD window ----------------------------------------------------------
 $hud = New-Object System.Windows.Forms.Form
+Enable-DoubleBuffered $hud
 $hud.Text = 'dsh-opensky HUD'
 $hud.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $hud.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
@@ -806,8 +842,16 @@ $timer.Add_Tick({
               if (-not [string]$parsed.message -and $script:state) { $parsed.message = [string]$script:state.message }
             } catch {}
           }
-          $script:state = $parsed
-          $hud.Invalidate()
+          # Repaint only when something visible changed (or the elapsed
+          # second ticked). Previously every 110ms poll invalidated the whole
+          # window even when the state file was identical, which combined with
+          # rebinding paints made the top-right HUD visibly flicker.
+          $sig = Get-HudSignature $parsed
+          if ($sig -ne $script:lastPaintSig) {
+            $script:lastPaintSig = $sig
+            $script:state = $parsed
+            if ($hud.Visible) { $hud.Invalidate() }
+          }
         }
       }
     }

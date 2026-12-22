@@ -75,23 +75,23 @@ function compactText(text, max = 160) {
  */
 export function applyProgress(ui, ev) {
   if (!ui || !ev || typeof ev !== 'object') return null
-  if (ev.type === 'thinking') {
-    const r = compactText(ev.reasoning, 160)
-    const t = compactText(ev.text, 160)
-    if (r) ui.thought = r
-    else if (t) ui.thought = t
+  if (ev.type === 'waiting' || ev.type === 'thinking' || ev.type === 'verifying') {
     if (Number.isFinite(ev.round)) ui.round = ev.round
-    return {
-      phase: 'thinking',
-      round: ui.round,
-      thought: ui.thought,
-      action: '思考中…',
-    }
+    // The HUD lives in another process. Never copy raw reasoning into its IPC files.
+    const action = ev.type === 'waiting' ? '等待模型响应…' : ev.type === 'verifying' ? '正在核对操作后的画面…' : '正在分析画面…'
+    if (ui.action === action) return null
+    ui.action = action
+    ui.thought = '可随时点击暂停或接管'
+    return { phase: ev.type === 'verifying' ? 'acting' : 'thinking', round: ui.round, thought: ui.thought, action }
   }
   if (ev.type === 'call-start') {
     if (Number.isFinite(ev.round)) ui.round = ev.round
     const steps = Array.isArray(ev.steps) ? ev.steps.filter(Boolean) : []
-    if (steps.length) ui.action = steps.join(' → ')
+    const labels = { click: '点击', double_click: '双击', right_click: '右键', press: '按键', type: '输入',
+      scroll: '滚动', move: '移动指针', drag: '拖动', open: '打开', setValue: '填写', get_state: '读取状态',
+      wait: '等待', waitFor: '等待界面就绪', zoom: '放大', zoomTo: '放大控件', ocr: '识别文字',
+      record: '录屏', copy_region: '复制区域', label: '标注', box: '框选', line: '画线' }
+    if (steps.length) ui.action = steps.map(s => labels[s] || s).join(' → ')
     return {
       phase: 'acting',
       round: ui.round,
@@ -113,8 +113,7 @@ export function applyProgress(ui, ev) {
         message: '',
       }
     }
-    const results = calls.map((c) => String(c?.result || '').trim()).filter(Boolean)
-    if (results.length) ui.action = compactText(results.join(' | '), 140)
+    ui.action = '已收到操作结果，正在检查…'
     return {
       phase: 'thinking',
       round: ui.round,
@@ -288,6 +287,7 @@ export class TakeoverHelper {
 
   update(patch = {}, force = false) {
     if (!this.paths || !this.started) return
+    if (patch.phase && patch.phase !== this.state.phase) force = true
     Object.assign(this.state, patch)
     if (this.state.active && this.state.startedAt) {
       this.state.elapsedMs = Math.max(0, this.now() - this.state.startedAt)

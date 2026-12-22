@@ -36,6 +36,8 @@ function makeFakeCdp({ elements, text = '你好 世界', password = false, focus
           ]
           page = { ok: true, title: '豆包', url: 'https://www.doubao.com/chat/', viewport: { width: 1000, height: 800, dpr: 1, scrollX: 0, scrollY: 0 }, elements: list, text, interactiveCount: list.length }
           value = page
+        } else if (expr.includes('visibilityState') && expr.includes('location.href')) {
+          value = { vis: 'visible', title: '豆包', href: 'https://www.doubao.com/chat/' }
         } else if (expr.includes('getBoundingClientRect') && expr.includes('data-dsh-ref')) {
           value = { x: 101, y: 202, w: 40, h: 20, inView: true }
         } else if (expr.includes('innerWidth') && expr.includes('devicePixelRatio')) {
@@ -361,6 +363,62 @@ test('browser-cdp: non-navigation pressShortcut keys cannot bypass the active se
   failing.rawEvaluate = async () => { throw Error('CDP evaluate timeout') }
   await assert.rejects(() => failing.pressShortcut('a'), /could not verify the active page field/, 'failed sensitive probe must fail closed')
   await assert.rejects(() => failing.pressShortcut('enter'), /could not verify the active page field/, 'failed probe also fails closed for submit keys')
+})
+
+test('browser-cdp: repeated pressShortcut re-checks the active field before each key press', async () => {
+  const fake = makeFakeCdp()
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  await browser.observe(fgChrome, { observationId: 'obs_repeat' })
+  let probes = 0
+  browser.rawEvaluate = async () => ({ sensitive: ++probes > 1 })
+  const refusal = await browser.pressShortcut('a', { repeat: 2 }).then(() => null, (e) => e)
+  assert.ok(refusal, 'focus moving into a password field between repeats must refuse the second key')
+  assert.match(refusal.message, /password field is protected/)
+  assert.equal(probes, 2, 'the active element must be probed before every repeated press')
+  assert.equal(fake.methods.filter((m) => m.method === 'Input.dispatchKeyEvent').length, 2, 'only the first press may dispatch keyDown/keyUp')
+})
+
+test('browser-cdp: _focusRef does not select or clear when focus fails', async () => {
+  let value = '123'
+  let selects = 0
+  let clears = 0
+  let inputs = 0
+  const body = { tagName: 'BODY' }
+  const el = {
+    tagName: 'INPUT', type: 'number', isConnected: true, isContentEditable: false,
+    disabled: false, readOnly: false,
+    get value() { return value },
+    set value(v) { clears++; value = v },
+    getAttribute() { return null },
+    getBoundingClientRect() { return { left: 10, top: 10, right: 110, bottom: 40, width: 100, height: 30 } },
+    scrollIntoView() {},
+    focus() {}, // focus is rejected; document.activeElement stays BODY
+    select() { selects++; throw Error('select rejected') },
+    dispatchEvent() { inputs++ },
+  }
+  const doc = {
+    activeElement: body, body, title: 'Test',
+    querySelector(sel) { return String(sel).includes('data-dsh-ref') ? el : null },
+    getElementById() { return null },
+  }
+  const run = (expr) => new Function(
+    'document', 'getComputedStyle', 'getSelection', 'Event', 'HTMLInputElement', 'HTMLTextAreaElement',
+    `return ${expr}`,
+  )(
+    doc,
+    () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    () => ({ removeAllRanges() {}, addRange() {} }),
+    class { constructor(type, opts) { this.type = type; this.opts = opts } },
+    undefined,
+    undefined,
+  )
+  const browser = Object.create(BrowserCDP.prototype)
+  browser.rawEvaluate = async (expr) => run(expr)
+  await assert.rejects(() => browser._focusRef('b1_1'), /could not be focused/)
+  assert.equal(value, '123', 'failed focus must not clear the field value')
+  assert.equal(selects, 0, 'failed focus must not call select()')
+  assert.equal(clears, 0, 'failed focus must not write the value')
+  assert.equal(inputs, 0, 'failed focus must not fire input events')
 })
 
 test('engine: a browser sensitive press refusal is never retried on the OS keyboard lane', async () => {
@@ -855,4 +913,130 @@ test('browser-cdp: hasText searches past the 60000-character page text truncatio
   browser.pageText = async (max) => String(long).slice(0, max)
   assert.equal(await browser.hasText('needle'), true, 'text past char 60000 must still be found')
   assert.equal(await browser.hasText('needle', { state: 'disappear' }), false, 'present text past the cutoff must not look disappeared')
+})
+
+test('browser-cdp: long DOM observations keep in-view controls before the 240-element cap', async () => {
+  const makeButton = (name, top) => {
+    const attrs = {}
+    return {
+      tagName: 'BUTTON', type: 'button', id: '', disabled: false, isContentEditable: false, innerText: name,
+      getAttribute(n) { return Object.hasOwn(attrs, n) ? attrs[n] : null },
+      setAttribute(n, v) { attrs[n] = String(v) }, removeAttribute(n) { delete attrs[n] },
+      getBoundingClientRect() { return { left: 10, top, right: 110, bottom: top + 30, width: 100, height: 30 } },
+    }
+  }
+  const buttons = []
+  for (let i = 0; i < 245; i++) buttons.push(makeButton(`Offscreen ${i}`, 2000))
+  buttons.push(makeButton('Visible 245', 100))
+  buttons.push(makeButton('Visible 246', 140))
+  const doc = {
+    querySelector() { return null },
+    querySelectorAll(sel) { return String(sel) === '[data-dsh-ref]' ? [] : buttons },
+    getElementById() { return null }, activeElement: null, title: 'Long page', body: { innerText: 'Long page' },
+  }
+  const run = (expr) => new Function(
+    'document', 'getComputedStyle', 'innerWidth', 'innerHeight', 'devicePixelRatio', 'scrollX', 'scrollY', 'location',
+    `return ${expr}`,
+  )(doc, () => ({ display: 'block', visibility: 'visible', opacity: '1' }), 1000, 800, 1, 0, 1200, { href: 'https://example.com/long' })
+  const fake = makeFakeCdp()
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  await browser.observe(fgChrome, { observationId: 'obs_long' })
+  const observeExpr = fake.methods.filter((m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('const prefix')).pop()?.params.expression
+  const page = run(observeExpr)
+  assert.equal(page.elements[0].name, 'Visible 245')
+  assert.equal(page.elements[1].name, 'Visible 246')
+  assert.equal(page.elements[0].inView, true)
+  assert.equal(page.elements.some((e) => !e.inView), true)
+  assert.equal(page.elements.length, 24)
+  assert.equal(page.interactiveCount, 240)
+})
+
+test('browser-cdp: scrollBy clamps the wheel delta and returns the effective amount', async () => {
+  const browser = new BrowserCDP({ disabled: false })
+  browser._viewport = async () => ({ width: 1000, height: 800 })
+  const deltas = []
+  let offset = 0
+  browser.rawEvaluate = async () => offset
+  browser.cdp = async (method, params) => {
+    if (method === 'Input.dispatchMouseEvent') {
+      deltas.push(params.deltaY)
+      offset = Math.max(0, Math.min(3000, offset + params.deltaY))
+    }
+    return {}
+  }
+  assert.equal(await browser.scrollBy(20000), 3000)
+  assert.equal(await browser.scrollBy(-99999), -3000)
+  assert.deepEqual(deltas, [3000, -3000])
+})
+
+test('browser-cdp: scrollBy reports the real distance moved, not the requested delta', async () => {
+  const browser = new BrowserCDP({ disabled: false })
+  browser._viewport = async () => ({ width: 1000, height: 800 })
+  let offset = 500
+  const max = 1200
+  const deltas = []
+  browser.rawEvaluate = async (expr) => {
+    assert.match(expr, /scrollY/)
+    return offset
+  }
+  browser.cdp = async (method, params) => {
+    if (method === 'Input.dispatchMouseEvent') {
+      deltas.push(params.deltaY)
+      offset = Math.max(0, Math.min(max, offset + params.deltaY))
+    }
+    return {}
+  }
+  assert.equal(await browser.scrollBy(1000), 700, '500 -> 1200 only moved 700px')
+  assert.equal(await browser.scrollBy(1000), 0, 'already at the bottom: no movement')
+  assert.equal(await browser.scrollBy(-500), -500)
+  assert.equal(offset, 700)
+  assert.deepEqual(deltas, [1000, 1000, -500])
+})
+
+test('browser-cdp: scrollBy waits for smooth scrolling to settle before reporting distance', async () => {
+  const browser = new BrowserCDP({ disabled: false })
+  browser._viewport = async () => ({ width: 1000, height: 800 })
+  let offset = 0
+  let target = 0
+  let moving = false
+  browser.rawEvaluate = async () => {
+    if (moving && offset !== target) {
+      const step = Math.min(300, Math.abs(target - offset))
+      offset += Math.sign(target - offset) * step
+    }
+    return offset
+  }
+  browser.cdp = async (method, params) => {
+    if (method === 'Input.dispatchMouseEvent') {
+      moving = true
+      target = Math.min(2000, offset + params.deltaY)
+    }
+    return {}
+  }
+  assert.equal(await browser.scrollBy(1000), 1000, 'animation must be followed until the full delta is applied')
+  assert.equal(offset, 1000)
+})
+
+test('browser-cdp: scrollBy does not dispatch when the starting offset is unreadable', async () => {
+  const browser = new BrowserCDP({ disabled: false })
+  browser._viewport = async () => ({ width: 1000, height: 800 })
+  let dispatched = false
+  browser.rawEvaluate = async () => null
+  browser.cdp = async () => { dispatched = true; return {} }
+  assert.equal(await browser.scrollBy(500), null, 'null asks the engine to use the native wheel lane')
+  assert.equal(dispatched, false, 'no wheel event may be sent without a verified baseline')
+})
+
+test('browser-cdp: scrollBy rejects as ambiguous when the post-dispatch offset cannot be read', async () => {
+  const browser = new BrowserCDP({ disabled: false })
+  browser._viewport = async () => ({ width: 1000, height: 800 })
+  let reads = 0
+  let dispatched = 0
+  browser.rawEvaluate = async () => {
+    reads++
+    return reads === 1 ? 0 : null
+  }
+  browser.cdp = async () => { dispatched++; return {} }
+  await assert.rejects(() => browser.scrollBy(500), (e) => e?.ambiguousInput === true)
+  assert.equal(dispatched, 1, 'wheel is dispatched at most once and never retried through the OS lane')
 })
