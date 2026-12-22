@@ -684,7 +684,24 @@ public static class OSK {
     return false;
   }
 
-  public static bool ForceForeground(long h) {
+  public static long[] EditorWindows() {
+    var result = new System.Collections.Generic.List<long>();
+    EnumWindows((hw, l) => {
+      if (!IsWindowVisible(hw) || IsCloakedWindow(hw)) return true;
+      var cls = new System.Text.StringBuilder(128);
+      GetClassNameW(hw, cls, cls.Capacity);
+      if (!String.Equals(cls.ToString(), "Notepad", StringComparison.OrdinalIgnoreCase)) return true;
+      try {
+        using (var proc = System.Diagnostics.Process.GetProcessById(WindowPid(hw.ToInt64()))) {
+          if (String.Equals(proc.ProcessName, "Notepad", StringComparison.OrdinalIgnoreCase)) result.Add(hw.ToInt64());
+        }
+      } catch {}
+      return true;
+    }, IntPtr.Zero);
+    return result.ToArray();
+  }
+
+  public static bool ForceForeground(long h, bool allowAlt = true) {
     IntPtr target = new IntPtr(h);
     if (target == IntPtr.Zero) return false;
     if (GetForegroundWindow() == target) return true;
@@ -701,7 +718,7 @@ public static class OSK {
       try {
         BringWindowToTop(target);
         SetForegroundWindow(target);
-        if (GetForegroundWindow() != target) {
+        if (allowAlt && GetForegroundWindow() != target) {
           keybd_event(0x12, 0, 0, UIntPtr.Zero);
           keybd_event(0x12, 0, 2, UIntPtr.Zero);
           SetForegroundWindow(target);
@@ -2318,6 +2335,12 @@ function Handle-Request($req) {
     'activity' {
       $c = [OSK]::Cursor()
       return [pscustomobject]@{ cursor = [pscustomobject]@{ x = $c[0]; y = $c[1] }; idle = [long][OSK]::IdleMs() }
+    }
+    'editorwindows' { return @{ handles = @([OSK]::EditorWindows()) } }
+    'focuseditor' {
+      $target = [long]$req.hwnd
+      if ([OSK]::EditorWindows() -notcontains $target) { return $false }
+      return [OSK]::ForceForeground($target, $false)
     }
     'activate' { return [OSK]::Activate([long]$req.hwnd) }
     'crop' {

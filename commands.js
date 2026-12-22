@@ -11,12 +11,12 @@ export const programs = {
   calendar: ['Calendar', 'outlookcal:', 'olk.exe', 'HxOutlook.exe', 'OUTLOOK.EXE', 'Calendar.exe'],
   mail: ['Mail', 'mailto:', 'olk.exe', 'HxOutlook.exe', 'OUTLOOK.EXE'],
   calculator: ['Calculator', 'calc.exe'],
-  notes: ['Notes', 'notepad.exe'],
-  files: ['Finder', 'explorer.exe'],
-  browser: ['Safari', 'https://www.google.com', 'chrome.exe', 'msedge.exe', 'firefox.exe', 'chromium.exe', 'brave.exe', 'opera.exe', 'vivaldi.exe', 'arc.exe'],
+  notes: ['Notepad', 'notepad.exe'],
+  files: ['File Explorer', 'explorer.exe'],
+  browser: ['Default browser', 'https://www.google.com', 'chrome.exe', 'msedge.exe', 'firefox.exe', 'chromium.exe', 'brave.exe', 'opera.exe', 'vivaldi.exe', 'arc.exe'],
   settings: ['System Settings', 'ms-settings:', 'SystemSettings.exe'],
   music: ['Music', 'spotify:', 'Microsoft.Media.Player.exe', 'wmplayer.exe'],
-  camera: ['Photo Booth', 'microsoft.windows.camera:', 'WindowsCamera.exe'],
+  camera: ['Camera', 'microsoft.windows.camera:', 'WindowsCamera.exe'],
   spotify: ['Spotify', 'spotify:'],
   chrome: ['Google Chrome', 'chrome.exe'],
   edge: ['Microsoft Edge', 'msedge.exe'],
@@ -26,12 +26,13 @@ export const programs = {
   whatsapp: ['WhatsApp', 'WhatsApp.exe'],
   teams: ['Microsoft Teams', 'ms-teams.exe', 'Teams.exe'],
   slack: ['Slack', 'slack:'],
-  textedit: ['TextEdit', 'notepad.exe'],
-  notepad: ['TextEdit', 'notepad.exe'],
+  textedit: ['Notepad', 'notepad.exe'],
+  notepad: ['Notepad', 'notepad.exe'],
 }
 const appNames = [...new Set([...Object.keys(programs), ...folders, ...windowsApps])]
 // Names models often use for the same programs.
 const aliases = {
+  'notepad.exe': 'notepad', 'calc.exe': 'calculator',
   safari: 'browser', 'web browser': 'browser', 'default browser': 'browser',
   'google chrome': 'chrome', 'microsoft edge': 'edge', 'microsoft word': 'word',
   'microsoft excel': 'excel', 'microsoft teams': 'teams', 'visual studio code': 'vscode',

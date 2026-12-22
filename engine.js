@@ -1368,6 +1368,10 @@ export class Engine {
         // the post-action pixel check sees the change.
         let prev = null
         try { prev = await driver.foreground() } catch {}
+        if (programs[step.text]?.[1] === 'notepad.exe' && driver.openEditor) {
+          await driver.openEditor(step.text, prev, check)
+          return 'Opened Notepad; verify the new frame and document before typing.'
+        }
         await driver.openProgram(step.text)
         if (typeof driver.waitForForegroundChange === 'function') {
           await driver.waitForForegroundChange(prev, 5000, check)

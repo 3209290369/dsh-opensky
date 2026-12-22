@@ -924,6 +924,31 @@ export class WindowsDriver {
     await this.call('clipboard', { png: frame.png, x: rectPx.x, y: rectPx.y, w: rectPx.w, h: rectPx.h })
   }
 
+  async openEditor(name, prev, check) {
+    const windows = async () => (await this.call('editorwindows')).handles.map(String)
+    const existing = new Set(await windows())
+    check?.()
+    await this.openProgram(name)
+    const start = performance.now()
+    let attempted = false
+    while (performance.now() - start < 3000) {
+      check?.()
+      const handles = await windows()
+      const fg = await this.foreground()
+      const fresh = handles.filter(h => !existing.has(h))
+      const target = fresh.length === 1 ? fresh[0] : handles.length === 1 ? handles[0] : null
+      const elapsed = performance.now() - start
+      if (handles.includes(String(fg?.hwnd)) && (fresh.includes(String(fg.hwnd)) || (!fresh.length && elapsed >= 600))) return fg
+      if (target && !attempted && elapsed >= (fresh.length ? 180 : 900) && prev?.hwnd && String(fg?.hwnd) === String(prev.hwnd)) {
+        check?.()
+        attempted = true
+        await this.call('focuseditor', { hwnd: target })
+      }
+      await delay(90)
+    }
+    throw Error('Notepad launch requested but foreground not verified. Stop; do not launch again or use Win+R. Ask the user to select Notepad.')
+  }
+
   async openProgram(name) {
     const launch = (file, args) => spawnDetached(file, args, this.spawnImpl)
     // Pass the target through an environment variable instead of embedding it
