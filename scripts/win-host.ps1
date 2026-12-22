@@ -533,38 +533,109 @@ public static class OSK {
     return MarkScreenRect(b.X, b.Y, b.Width, b.Height);
   }
 
+  // Async mark capture: the worker captures while the host scans focus/UIA,
+  // then MarkFinish() publishes the buffer used by DiffMark* and returns the rect.
+  static byte[] amBuf = null; static int amStride = 0, amW = 0, amH = 0, amX = 0, amY = 0;
+  static string amErr = null; static System.Threading.Thread amThread = null;
+  static System.Threading.ManualResetEvent amDone = null; static int amGen = 0;
+  public static void MarkStart(int x, int y, int w, int h) {
+    int gen = ++amGen;
+    amBuf = null; amErr = null;
+    // Each capture keeps its own completion event: a delayed worker from an
+    // earlier call must never signal (or overwrite) the newer capture.
+    var done = new System.Threading.ManualResetEvent(false);
+    var prev = amDone;
+    amDone = done;
+    if (prev != null) { try { prev.Close(); } catch {} }
+    try {
+      Rectangle r = ClampToVirtual(x, y, w, h);
+      int rx = r.X, ry = r.Y, rw = r.Width, rh = r.Height;
+      amThread = new System.Threading.Thread(() => {
+        try {
+          using (var bmp = CaptureRect(new Rectangle(rx, ry, rw, rh))) {
+            var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try {
+              byte[] buf = new byte[data.Stride * bmp.Height];
+              Marshal.Copy(data.Scan0, buf, 0, buf.Length);
+              // Drop the result when a newer MarkStart has superseded this capture.
+              if (gen == amGen) { amStride = data.Stride; amW = bmp.Width; amH = bmp.Height; amX = rx; amY = ry; amBuf = buf; }
+            } finally { bmp.UnlockBits(data); }
+          }
+        } catch (Exception e) { if (gen == amGen) amErr = e.Message; }
+        finally { try { done.Set(); } catch {} }
+      });
+      amThread.IsBackground = true;
+      amThread.Start();
+    } catch (Exception e) {
+      if (gen == amGen) amErr = e.Message;
+      try { done.Set(); } catch {}
+    }
+  }
+  public static int[] MarkFinish() {
+    bool ok = false;
+    try { ok = amDone != null && amDone.WaitOne(8000); } catch {}
+    if (!ok || amBuf == null || amErr != null) return null;
+    markBuf = amBuf; markStride = amStride; markW = amW; markH = amH; markX = amX; markY = amY;
+    return new int[] { markX, markY, markW, markH };
+  }
+
+  // Diff one locked mark-sized capture against the mark inside (rx,ry,rw,rh).
+  static string DiffBmpRegion(Bitmap bmp, int rx, int ry, int rw, int rh) {
+    if (rw <= 0 || rh <= 0) { rx = 0; ry = 0; rw = markW; rh = markH; }
+    rx = Math.Max(0, Math.Min(rx, markW)); ry = Math.Max(0, Math.Min(ry, markH));
+    rw = Math.Min(rw, markW - rx); rh = Math.Min(rh, markH - ry);
+    if (rw <= 0 || rh <= 0) return "0,0";
+    var rect = new Rectangle(rx, ry, rw, rh);
+    var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+    try {
+      int stride = data.Stride;
+      byte[] row = new byte[stride];
+      long changed = 0, total = (long)rw * rh;
+      for (int y = 0; y < rh; y++) {
+        Marshal.Copy(IntPtr.Add(data.Scan0, y * stride), row, 0, stride);
+        int rowStart = (ry + y) * markStride + rx * 3;
+        for (int x = 0; x < rw; x++) {
+          int i = x * 3;
+          int d0 = Math.Abs(row[i] - markBuf[rowStart + i]);
+          int d1 = Math.Abs(row[i + 1] - markBuf[rowStart + i + 1]);
+          int d2 = Math.Abs(row[i + 2] - markBuf[rowStart + i + 2]);
+          if (Math.Max(d0, Math.Max(d1, d2)) > 12) changed++;
+        }
+      }
+      return changed + "," + total;
+    } finally { bmp.UnlockBits(data); }
+  }
+
   // Capture the same rectangle again and diff it against the mark inside (rx,ry,rw,rh).
   public static string DiffMarkRegion(int rx, int ry, int rw, int rh) {
     if (markBuf == null) return "nomark";
     using (var bmp = CaptureRect(new Rectangle(markX, markY, markW, markH))) {
       if (bmp.Width != markW || bmp.Height != markH) return "size-mismatch";
-      if (rw <= 0 || rh <= 0) { rx = 0; ry = 0; rw = markW; rh = markH; }
-      rx = Math.Max(0, Math.Min(rx, markW)); ry = Math.Max(0, Math.Min(ry, markH));
-      rw = Math.Min(rw, markW - rx); rh = Math.Min(rh, markH - ry);
-      if (rw <= 0 || rh <= 0) return "0,0";
-      var rect = new Rectangle(rx, ry, rw, rh);
-      var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-      try {
-        int stride = data.Stride;
-        byte[] row = new byte[stride];
-        long changed = 0, total = (long)rw * rh;
-        for (int y = 0; y < rh; y++) {
-          Marshal.Copy(IntPtr.Add(data.Scan0, y * stride), row, 0, stride);
-          int rowStart = (ry + y) * markStride + rx * 3;
-          for (int x = 0; x < rw; x++) {
-            int i = x * 3;
-            int d0 = Math.Abs(row[i] - markBuf[rowStart + i]);
-            int d1 = Math.Abs(row[i + 1] - markBuf[rowStart + i + 1]);
-            int d2 = Math.Abs(row[i + 2] - markBuf[rowStart + i + 2]);
-            if (Math.Max(d0, Math.Max(d1, d2)) > 12) changed++;
-          }
-        }
-        return changed + "," + total;
-      } finally { bmp.UnlockBits(data); }
+      return DiffBmpRegion(bmp, rx, ry, rw, rh);
+    }
+  }
+
+  // Whole view + target region from ONE capture: "changed,total,regionChanged,regionTotal".
+  public static string DiffMarkBoth(int rx, int ry, int rw, int rh) {
+    if (markBuf == null) return "nomark";
+    using (var bmp = CaptureRect(new Rectangle(markX, markY, markW, markH))) {
+      if (bmp.Width != markW || bmp.Height != markH) return "size-mismatch";
+      string whole = DiffBmpRegion(bmp, 0, 0, 0, 0);
+      string region = (rw <= 0 || rh <= 0) ? "0,0" : DiffBmpRegion(bmp, rx, ry, rw, rh);
+      return whole + "," + region;
     }
   }
 
   // Live-mode snapshot: capture a desktop rectangle and return a downscaled JPEG in memory.
+  // Cache the JPEG encoder lookup (GetImageEncoders is a GDI+ enumeration).
+  static ImageCodecInfo jpegCodec = null;
+  public static ImageCodecInfo JpegCodec() {
+    if (jpegCodec == null) {
+      foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.MimeType == "image/jpeg") { jpegCodec = c; break; }
+    }
+    return jpegCodec;
+  }
+
   // No PNG, no disk write - one call ~130-160 ms at 2880x1920 -> 1024 wide.
   public static byte[] SnapJpegRect(int rx, int ry, int rw, int rh, int maxEdge, int quality) {
     Rectangle b = ClampToVirtual(rx, ry, rw, rh);
@@ -579,8 +650,7 @@ public static class OSK {
           g2.InterpolationMode = InterpolationMode.Bilinear;
           g2.DrawImage(full, 0, 0, nw, nh);
         }
-        ImageCodecInfo jpg = null;
-        foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.MimeType == "image/jpeg") jpg = c;
+        ImageCodecInfo jpg = JpegCodec();
         using (var ms = new System.IO.MemoryStream()) {
           var ep = new EncoderParameters(1);
           ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
@@ -623,8 +693,7 @@ public static class OSK {
           g2.PixelOffsetMode = PixelOffsetMode.HighQuality;
           g2.DrawImage(full, new Rectangle(0, 0, nw, nh), new Rectangle(0, 0, w0, h0), GraphicsUnit.Pixel);
         }
-        ImageCodecInfo jpg = null;
-        foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.MimeType == "image/jpeg") jpg = c;
+        ImageCodecInfo jpg = JpegCodec();
         using (var ms = new System.IO.MemoryStream()) {
           var ep = new EncoderParameters(1);
           ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
@@ -1035,8 +1104,7 @@ public static class OSK {
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         g.DrawImage(src, 0, 0, nw, nh);
-        ImageCodecInfo jpg = null;
-        foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.MimeType == "image/jpeg") jpg = c;
+        ImageCodecInfo jpg = JpegCodec();
         var ep = new EncoderParameters(1);
         ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
         dst.Save(outp, jpg, ep);
@@ -1064,6 +1132,7 @@ public static class OSK {
   static System.Threading.Thread pThread = null;
   static System.Threading.ManualResetEvent pDone = null;
   static Rectangle pRect = Rectangle.Empty;
+  static int snapGen = 0;
 
   static Bitmap CaptureRect(Rectangle r) {
     var bmp = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb);
@@ -1109,6 +1178,7 @@ public static class OSK {
   }
 
   public static void SnapStart(int x, int y, int w, int h) {
+    int gen = ++snapGen;
     try {
       Rectangle b = ClampToVirtual(x, y, w, h);
       int x0 = b.X, y0 = b.Y;
@@ -1117,16 +1187,26 @@ public static class OSK {
       try { if (pBmp != null) pBmp.Dispose(); } catch {}
       pBmp = null; pErr = null;
       if (pDone != null) { try { pDone.Close(); } catch {} }
-      pDone = new System.Threading.ManualResetEvent(false);
+      // Own completion event per capture: a delayed worker from an earlier
+      // SnapStart must not signal or publish into the newer capture.
+      var done = new System.Threading.ManualResetEvent(false);
+      pDone = done;
       var capRect = pRect;
       pThread = new System.Threading.Thread(() => {
-        try { pBmp = CaptureRect(capRect); }
-        catch (Exception e) { pErr = e.Message; }
-        finally { try { pDone.Set(); } catch {} }
+        try {
+          var bmp = CaptureRect(capRect);
+          if (gen == snapGen) pBmp = bmp;
+          else { try { bmp.Dispose(); } catch {} }
+        }
+        catch (Exception e) { if (gen == snapGen) pErr = e.Message; }
+        finally { try { done.Set(); } catch {} }
       });
       pThread.IsBackground = true;
       pThread.Start();
-    } catch (Exception e) { pErr = e.Message; }
+    } catch (Exception e) {
+      if (gen == snapGen) pErr = e.Message;
+      try { if (pDone != null) pDone.Set(); } catch {}
+    }
   }
 
   static bool SnapWait() {
@@ -1143,30 +1223,85 @@ public static class OSK {
   // Coarse 48x27 visual fingerprint used to reuse the previous screenshot when
   // the window and UIA tree did not change at all. Tiny caret changes do not
   // flip a cell because cell averages are quantized.
-  public static string SnapPendingHash() {
+  // Combined visual + exact fingerprint over one LockBits pass over the rows.
+  // The coarse 48x27 grid/quantization is identical to the old GetPixel loop,
+  // but reads sampled rows via LockBits instead of ~46k GDI+ GetPixel calls.
+  // Returns "visual|exact|WxH" (exact without the "-WxH" suffix) or "err:...".
+  public static string SnapPendingHashes() {
     if (!SnapWait()) return "err:" + (pErr ?? "capture failed");
     try {
       var bmp = pBmp;
-      int gw = 48, gh = 27;
-      ulong h = 1469598103934665603UL;
-      for (int gy = 0; gy < gh; gy++) {
-        for (int gx = 0; gx < gw; gx++) {
-          int x0 = gx * bmp.Width / gw, x1 = Math.Max(x0 + 1, (gx + 1) * bmp.Width / gw);
-          int y0 = gy * bmp.Height / gh, y1 = Math.Max(y0 + 1, (gy + 1) * bmp.Height / gh);
-          long sum = 0; int n = 0;
-          int stepX = Math.Max(1, (x1 - x0) / 6), stepY = Math.Max(1, (y1 - y0) / 6);
-          for (int yy = y0; yy < y1; yy += stepY) {
-            for (int xx = x0; xx < x1; xx += stepX) {
-              Color c = bmp.GetPixel(xx, yy);
-              sum += (c.R * 3 + c.G * 6 + c.B); n++;
+      int w = bmp.Width, h = bmp.Height;
+      int bpp = Math.Max(1, Image.GetPixelFormatSize(bmp.PixelFormat) / 8);
+      if (bpp != 3) return "err:unsupported format";
+      var rect = new Rectangle(0, 0, w, h);
+      var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, bmp.PixelFormat);
+      try {
+        int rowBytes = w * bpp;
+        if (data.Stride < rowBytes) return "err:unsupported stride";
+        int words = rowBytes / 8;
+        byte[] row = new byte[rowBytes];
+        ulong[] wbuf = new ulong[words];
+        // Exact and coarse fingerprints share ONE row pass: every row is copied
+        // once (exact hash) and the coarse 48x27 grid samples the same buffer
+        // on its sample rows, so the image is never read twice. Per-cell
+        // accumulators keep the original cell order (and therefore the exact
+        // same visual hash) even when h < 27 and several cells share a row.
+        ulong eh = 1469598103934665603UL;
+        const ulong P = 1099511628211UL;
+        int gw = 48, gh = 27;
+        ulong vh = 1469598103934665603UL;
+        long[] sums = new long[gh * gw];
+        int[] ns = new int[gh * gw];
+        int[] gyY0 = new int[gh], gyY1 = new int[gh], gyStep = new int[gh];
+        for (int gy = 0; gy < gh; gy++) {
+          gyY0[gy] = gy * h / gh;
+          gyY1[gy] = Math.Max(gyY0[gy] + 1, (gy + 1) * h / gh);
+          gyStep[gy] = Math.Max(1, (gyY1[gy] - gyY0[gy]) / 6);
+        }
+        int flushGy = 0;
+        for (int y = 0; y < h; y++) {
+          Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, rowBytes);
+          // Exact fingerprint: one ulong per FNV mix -- any changed byte
+          // changes the word at its position, so stale-frame detection stays exact.
+          if (words > 0) {
+            Buffer.BlockCopy(row, 0, wbuf, 0, words * 8);
+            for (int k = 0; k < words; k++) { eh ^= wbuf[k]; eh *= P; }
+          }
+          for (int i = words * 8; i < rowBytes; i++) { eh ^= row[i]; eh *= P; }
+          for (int gy = 0; gy < gh; gy++) {
+            if (y < gyY0[gy] || y >= gyY1[gy]) continue;
+            if ((y - gyY0[gy]) % gyStep[gy] != 0) continue;
+            int baseIdx = gy * gw;
+            for (int gx = 0; gx < gw; gx++) {
+              int x0 = gx * w / gw, x1 = Math.Max(x0 + 1, (gx + 1) * w / gw);
+              int stepX = Math.Max(1, (x1 - x0) / 6);
+              long s = sums[baseIdx + gx]; int n = ns[baseIdx + gx];
+              for (int xx = x0; xx < x1; xx += stepX) {
+                int i = xx * 3;
+                s += row[i + 2] * 3 + row[i + 1] * 6 + row[i]; n++;
+              }
+              sums[baseIdx + gx] = s; ns[baseIdx + gx] = n;
             }
           }
-          int q = n > 0 ? (int)(sum / n / 24) : 0;
-          h ^= (ulong)(q & 0xff); h *= 1099511628211UL;
+          while (flushGy < gh && gyY1[flushGy] - 1 <= y) {
+            int baseIdx = flushGy * gw;
+            for (int gx = 0; gx < gw; gx++) {
+              int q = ns[baseIdx + gx] > 0 ? (int)(sums[baseIdx + gx] / ns[baseIdx + gx] / 24) : 0;
+              vh ^= (ulong)(q & 0xff); vh *= 1099511628211UL;
+            }
+            flushGy++;
+          }
         }
-      }
-      return h.ToString("x16");
+        return vh.ToString("x16") + "|" + eh.ToString("x16") + "|" + w + "x" + h;
+      } finally { try { bmp.UnlockBits(data); } catch {} }
     } catch (Exception e) { return "err:" + e.Message; }
+  }
+
+  public static string SnapPendingHash() {
+    string all = SnapPendingHashes();
+    if (all.StartsWith("err:")) return all;
+    return all.Split('|')[0];
   }
 
   // Exact fingerprint of every pixel in the pending capture (via LockBits, so
@@ -1174,27 +1309,10 @@ public static class OSK {
   // hash alone can miss small typed text, caret/focus rings or disabled states,
   // which would show the model a stale screenshot.
   public static string SnapPendingExactHash() {
-    if (!SnapWait()) return "err:" + (pErr ?? "capture failed");
-    try {
-      var bmp = pBmp;
-      var rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
-      var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, bmp.PixelFormat);
-      try {
-        int bpp = Math.Max(1, Image.GetPixelFormatSize(bmp.PixelFormat) / 8);
-        int rowBytes = bmp.Width * bpp;
-        // Only hash top-down rows with enough stride space; a negative stride
-        // (unusual bottom-up GDI+ bitmap) would make row offsets underflow
-        // Scan0, so fail the hash cleanly and let the caller render normally.
-        if (data.Stride < rowBytes) return "err:unsupported stride";
-        byte[] row = new byte[rowBytes];
-        ulong h = 1469598103934665603UL;
-        for (int y = 0; y < bmp.Height; y++) {
-          Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, rowBytes);
-          for (int i = 0; i < rowBytes; i++) { h ^= row[i]; h *= 1099511628211UL; }
-        }
-        return h.ToString("x16") + "-" + bmp.Width + "x" + bmp.Height;
-      } finally { try { bmp.UnlockBits(data); } catch {} }
-    } catch (Exception e) { return "err:" + e.Message; }
+    string all = SnapPendingHashes();
+    if (all.StartsWith("err:")) return all;
+    string[] p = all.Split('|');
+    return p.Length >= 3 ? p[1] + "-" + p[2] : "err:bad hash";
   }
 
   public static void SnapPendingClear() {
@@ -1250,8 +1368,7 @@ public static class OSK {
             }
           }
         }
-        ImageCodecInfo jpg = null;
-        foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.MimeType == "image/jpeg") jpg = c;
+        ImageCodecInfo jpg = JpegCodec();
         using (var ms = new System.IO.MemoryStream()) {
           var ep = new EncoderParameters(1);
           ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
@@ -1307,8 +1424,7 @@ public static class OSK {
             }
           }
         }
-        ImageCodecInfo jpg = null;
-        foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.MimeType == "image/jpeg") jpg = c;
+        ImageCodecInfo jpg = JpegCodec();
         using (var ms = new System.IO.MemoryStream()) {
           var ep = new EncoderParameters(1);
           ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
@@ -1336,7 +1452,7 @@ function Test-SensitiveField([string]$aid, [string]$label) {
   return $false
 }
 
-function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd) {
+function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd, [switch]$NoCache) {
   $result = New-Object System.Collections.ArrayList
   # Drop handles older than 60 s so the helper never accumulates stale elements.
   try {
@@ -1350,6 +1466,32 @@ function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd) {
   try { $rootEl = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd) } catch { return $result }
   if ($null -eq $rootEl) { return $result }
   $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+  # UIA CacheRequest fetches all properties/patterns for a child in one
+  # cross-process call during the tree walk, instead of one RPC per property
+  # (~40% faster scans). Falls back to live property reads when unavailable.
+  $cache = $null
+  if (-not $NoCache) {
+    try {
+      if ($null -eq $script:uiaCache) {
+        $c = New-Object System.Windows.Automation.CacheRequest
+        $c.TreeScope = [System.Windows.Automation.TreeScope]::Element
+        foreach ($prop in @(
+          [System.Windows.Automation.AutomationElement]::NameProperty,
+          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+          [System.Windows.Automation.AutomationElement]::BoundingRectangleProperty,
+          [System.Windows.Automation.AutomationElement]::IsOffscreenProperty,
+          [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
+          [System.Windows.Automation.AutomationElement]::HelpTextProperty,
+          [System.Windows.Automation.AutomationElement]::IsPasswordProperty,
+          [System.Windows.Automation.AutomationElement]::HasKeyboardFocusProperty
+        )) { $c.Add($prop) }
+        $c.Add([System.Windows.Automation.InvokePattern]::Pattern)
+        $c.Add([System.Windows.Automation.ValuePattern]::Pattern)
+        $script:uiaCache = $c
+      }
+      $cache = $script:uiaCache
+    } catch { $cache = $null }
+  }
   $queue = New-Object System.Collections.Queue
   $queue.Enqueue(@($rootEl, 0))
   $visited = 0
@@ -1357,14 +1499,27 @@ function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd) {
     $pair = $queue.Dequeue()
     $el = $pair[0]; $depth = $pair[1]
     $child = $null
-    try { $child = $walker.GetFirstChild($el) } catch {}
+    if ($null -ne $cache) {
+      try { $child = $walker.GetFirstChild($el, $cache) }
+      catch { $cache = $null; try { $child = $walker.GetFirstChild($el) } catch {} }
+    } else { try { $child = $walker.GetFirstChild($el) } catch {} }
     while ($null -ne $child -and $result.Count -lt $maxItems -and $visited -lt $maxNodes) {
       $visited++
       try {
-        $cur = $child.Current
+        $cur = $null
+        if ($null -ne $cache) {
+          try { $cur = $child.Cached } catch { $cache = $null }
+        }
+        if ($null -eq $cur) { $cur = $child.Current }
         $r = $cur.BoundingRectangle
         if (-not $cur.IsOffscreen -and -not $r.IsEmpty -and $r.Width -gt 2 -and $r.Height -gt 2 -and -not [double]::IsInfinity($r.Width)) {
-          $role = ($cur.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower()
+          $role = ''
+          try { $role = [string]($cur.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower() } catch {}
+          if (-not $role -and $null -ne $cache) {
+            # Legacy providers may not populate the cached ControlType; fall
+            # back to a live read so the element (and its subtree) is not lost.
+            try { $role = [string]($child.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower() } catch {}
+          }
           $autoId = ''
           try { $autoId = [string]$cur.AutomationId } catch {}
           $name = $cur.Name
@@ -1406,13 +1561,13 @@ function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd) {
             $canSet = $false
             if ($role -match '^(button|checkbox|radiobutton|menuitem|tabitem|splitbutton|hyperlink|listitem|treeitem|dataitem|togglebutton|pane|custom)$') {
               try {
-                $pat = $child.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+                $pat = if ($null -ne $cache) { $child.GetCachedPattern([System.Windows.Automation.InvokePattern]::Pattern) } else { $child.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern) }
                 if ($null -ne $pat) { $canInvoke = $true }
               } catch {}
             }
             if ($editable -and -not $sensitive) {
               try {
-                $vp = $child.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+                $vp = if ($null -ne $cache) { $child.GetCachedPattern([System.Windows.Automation.ValuePattern]::Pattern) } else { $child.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern) }
                 if ($null -ne $vp) { $canSet = $true }
               } catch {}
             }
@@ -1433,8 +1588,18 @@ function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd) {
         }
         if ($depth -lt 6) { $queue.Enqueue(@($child, ($depth + 1))) }
       } catch {}
-      try { $child = $walker.GetNextSibling($child) } catch { $child = $null }
+      $next = $null
+      if ($null -ne $cache) {
+        try { $next = $walker.GetNextSibling($child, $cache) }
+        catch { $cache = $null; try { $next = $walker.GetNextSibling($child) } catch {} }
+      } else { try { $next = $walker.GetNextSibling($child) } catch {} }
+      $child = $next
     }
+  }
+  if ($result.Count -eq 0 -and $null -ne $cache) {
+    # Safety net: if the cached walk produced nothing (e.g. a legacy provider
+    # that does not populate cached properties), rescan with live reads.
+    return (Uia-Items $maxNodes $maxItems $hwnd -NoCache)
   }
   return $result
 }
@@ -2105,6 +2270,25 @@ function Get-ForegroundInfo {
   }
 }
 
+$script:focusCache = $null
+function Get-FocusCache {
+  if ($null -eq $script:focusCache) {
+    $cr = New-Object System.Windows.Automation.CacheRequest
+    $ae = [System.Windows.Automation.AutomationElement]
+    $cr.Add($ae::BoundingRectangleProperty)
+    $cr.Add($ae::NameProperty)
+    $cr.Add($ae::ControlTypeProperty)
+    $cr.Add($ae::ClassNameProperty)
+    $cr.Add($ae::AutomationIdProperty)
+    $cr.Add($ae::IsKeyboardFocusableProperty)
+    $cr.Add($ae::HasKeyboardFocusProperty)
+    $cr.Add($ae::NativeWindowHandleProperty)
+    $cr.Add($ae::IsPasswordProperty)
+    $script:focusCache = $cr
+  }
+  return $script:focusCache
+}
+
 function Get-FocusedFieldInfo([long]$HwndHint = 0) {
   $field = $null
   try {
@@ -2171,26 +2355,50 @@ function Get-FocusedFieldInfo([long]$HwndHint = 0) {
         if ($null -eq $child) { break }
         $el = $child
       }
-      $r = $el.Current.BoundingRectangle
+      # Pull all field properties in one cached UIA round trip instead of
+      # ~10 separate live Current.* cross-process calls. Falls back to live
+      # Current when GetUpdatedCache is unavailable.
+      $props = $null
+      try {
+        $fEl = $el.GetUpdatedCache((Get-FocusCache))
+        if ($null -ne $fEl) { $props = $fEl.Cached }
+      } catch { $props = $null }
+      if ($null -eq $props) { $props = $el.Current }
+      $r = $props.BoundingRectangle
+      if ($r.IsEmpty) {
+        # A provider that does not populate cached geometry would otherwise hide
+        # the focused field entirely; retry with a live read in that case.
+        try {
+          $liveProps = $el.Current
+          if (-not $liveProps.BoundingRectangle.IsEmpty) { $props = $liveProps; $r = $liveProps.BoundingRectangle }
+        } catch {}
+      }
       if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0 -and -not [double]::IsInfinity($r.Width)) {
         $rid = ''
         try { $rid = ($el.GetRuntimeId() -join '.') } catch {}
         $name = ''
-        try { $name = [string]$el.Current.Name } catch {}
+        try { $name = [string]$props.Name } catch {}
         $role = ''
-        try { $role = ($el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower() } catch {}
+        try { $role = [string]($props.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower() } catch {}
+        if (-not $role) {
+          # Cached ControlType missing (legacy provider): fall back to a live read.
+          try { $role = [string]($el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower() } catch {}
+        }
         $klass = ''
-        try { $klass = [string]$el.Current.ClassName } catch {}
+        try { $klass = [string]$props.ClassName } catch {}
+        if (-not $klass) {
+          try { $klass = [string]$el.Current.ClassName } catch {}
+        }
         $aid = ''
-        try { $aid = [string]$el.Current.AutomationId } catch {}
+        try { $aid = [string]$props.AutomationId } catch {}
         $kfocus = $false
-        try { $kfocus = [bool]$el.Current.IsKeyboardFocusable } catch {}
+        try { $kfocus = [bool]$props.IsKeyboardFocusable } catch {}
         $hfocus = $false
-        try { $hfocus = [bool]$el.Current.HasKeyboardFocus } catch {}
+        try { $hfocus = [bool]$props.HasKeyboardFocus } catch {}
         $nh = 0
-        try { $nh = [long]$el.Current.NativeWindowHandle } catch {}
+        try { $nh = [long]$props.NativeWindowHandle } catch {}
         $isPass = $false
-        try { $isPass = [bool]$el.Current.IsPassword } catch {}
+        try { $isPass = [bool]$props.IsPassword } catch {}
         if (-not $isPass -and ($role -eq 'edit' -or $role -eq 'combobox')) {
           if (Test-SensitiveField $aid $name) { $isPass = $true }
         }
@@ -2400,19 +2608,6 @@ function Handle-Request($req) {
       $withMark = [bool]$req.mark
       $withUia = $true
       if ($null -ne $req.uia) { $withUia = [bool]$req.uia }
-      $mk = $null
-      if ($withMark) {
-        $m = $null
-        if ($null -ne $req.markRect -and @($req.markRect).Count -ge 4) {
-          $m = [OSK]::MarkScreenRect([int]$req.markRect[0], [int]$req.markRect[1], [int]$req.markRect[2], [int]$req.markRect[3])
-        } elseif ($null -ne $req.monitor) {
-          $mon = Resolve-MonitorSpec $req.monitor (Get-ForegroundInfo)
-          $m = [OSK]::MarkScreenRect($mon.left, $mon.top, $mon.width, $mon.height)
-        } else {
-          $m = [OSK]::MarkScreen()
-        }
-        $mk = [pscustomobject]@{ left = $m[0]; top = $m[1]; width = $m[2]; height = $m[3] }
-      }
       # Read the foreground once and scan UIA against that exact HWND: reading
       # fg and then scanning the unnamed foreground could pair one window's
       # geometry/title with another window's controls if focus changes between
@@ -2420,11 +2615,34 @@ function Handle-Request($req) {
       $fg = Get-ForegroundInfo
       $hwnd = 0
       try { $hwnd = [long]$fg.hwnd } catch {}
+      $mk = $null
+      $markArgs = $null
+      if ($withMark) {
+        if ($null -ne $req.markRect -and @($req.markRect).Count -ge 4) {
+          $markArgs = @([int]$req.markRect[0], [int]$req.markRect[1], [int]$req.markRect[2], [int]$req.markRect[3])
+        } elseif ($null -ne $req.monitor) {
+          $mon = Resolve-MonitorSpec $req.monitor $fg
+          $markArgs = @([int]$mon.left, [int]$mon.top, [int]$mon.width, [int]$mon.height)
+        } else {
+          $mb = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $markArgs = @([int]$mb.X, [int]$mb.Y, [int]$mb.Width, [int]$mb.Height)
+        }
+        # Capture on a worker thread while focus/UIA are scanned below.
+        try { [OSK]::MarkStart($markArgs[0], $markArgs[1], $markArgs[2], $markArgs[3]) } catch {}
+      }
       $field = Get-FocusedFieldInfo $hwnd
       $maxNodes = 320; if ($req.maxNodes) { $maxNodes = [int]$req.maxNodes }
       $maxItems = 64; if ($req.maxItems) { $maxItems = [int]$req.maxItems }
       $items = @()
       if ($withUia) { $items = @(Uia-Items $maxNodes $maxItems $hwnd) }
+      if ($markArgs) {
+        $m = $null
+        try { $m = [OSK]::MarkFinish() } catch {}
+        if ($null -eq $m) {
+          try { $m = [OSK]::MarkScreenRect($markArgs[0], $markArgs[1], $markArgs[2], $markArgs[3]) } catch {}
+        }
+        if ($null -ne $m) { $mk = [pscustomobject]@{ left = $m[0]; top = $m[1]; width = $m[2]; height = $m[3] } }
+      }
       $result = @{
         foreground = $fg
         focus = [pscustomobject]@{ hwnd = "$hwnd"; rect = [OSK]::WindowRect($hwnd); field = $field }
@@ -2477,6 +2695,27 @@ function Handle-Request($req) {
       $parts = $r.Split(',')
       return [pscustomobject]@{ mismatch = $false; changed = [long]$parts[0]; total = [long]$parts[1] }
     }
+    'diffmark2' {
+      $rx = 0; $ry = 0; $rw = 0; $rh = 0
+      if ($null -ne $req.rect) {
+        $rx = [int]$req.rect[0]; $ry = [int]$req.rect[1]; $rw = [int]$req.rect[2]; $rh = [int]$req.rect[3]
+        # Same rule as 'diffmark': an explicit empty/invalid rect must not be
+        # treated as a whole-mark request for the target region.
+        if ($rw -le 0 -or $rh -le 0) {
+          return [pscustomobject]@{ mismatch = $false; changed = 0; total = 1; target = [pscustomobject]@{ mismatch = $false; changed = 0; total = 1 } }
+        }
+      }
+      $r = [OSK]::DiffMarkBoth($rx, $ry, $rw, $rh)
+      if ($r -eq 'nomark') { return [pscustomobject]@{ nomark = $true } }
+      if ($r -eq 'size-mismatch') {
+        return [pscustomobject]@{ mismatch = $true; changed = 1; total = 1; target = [pscustomobject]@{ mismatch = $true; changed = 1; total = 1 } }
+      }
+      $parts = $r.Split(',')
+      return [pscustomobject]@{
+        mismatch = $false; changed = [long]$parts[0]; total = [long]$parts[1];
+        target = [pscustomobject]@{ mismatch = $false; changed = [long]$parts[2]; total = [long]$parts[3] }
+      }
+    }
     'zoom' {
       $rx = 0; $ry = 0; $rw = 0; $rh = 0
       if ($null -ne $req.rect) { $rx = [int]$req.rect[0]; $ry = [int]$req.rect[1]; $rw = [int]$req.rect[2]; $rh = [int]$req.rect[3] }
@@ -2493,10 +2732,13 @@ function Handle-Request($req) {
       return ([string]$fg.hwnd + ':' + $sample)
     }
     'snap' {
+      $tm = $null
+      if ($req.timings) { $tm = [System.Diagnostics.Stopwatch]::StartNew() }
       $maxEdge = 1024; if ($req.maxEdge) { $maxEdge = [int]$req.maxEdge }
       $quality = 68; if ($req.quality) { $quality = [int]$req.quality }
       $fgSnap = Get-ForegroundInfo
       $mon = Resolve-MonitorSpec $req.monitor $fgSnap
+      if ($tm) { $tm.Stop(); $tms = @{ prep = $tm.ElapsedMilliseconds }; $tm.Restart() }
       $mons = @($mon.monitors)
       $monOut = [pscustomobject]@{
         index = [int]$mon.index; name = [string]$mon.name; primary = [bool]$mon.primary; mode = [string]$mon.mode
@@ -2519,6 +2761,7 @@ function Handle-Request($req) {
         $cap = Get-CaptureRect $fgSnap $cropMode $mon
         # Capture on a worker thread; UIA scan below runs concurrently on this thread.
         [OSK]::SnapStart([int]$cap.x, [int]$cap.y, [int]$cap.w, [int]$cap.h)
+        if ($tm) { $tm.Stop(); $tms.start = $tm.ElapsedMilliseconds; $tm.Restart() }
         $prevList = @()
         if ($null -ne $req.prevItems) { $prevList = @($req.prevItems) }
         $reuse = $req.reuse
@@ -2546,11 +2789,19 @@ function Handle-Request($req) {
         }
         $items = @(Get-NumberedItems 30 $cap ([long]$fgSnap.hwnd) $extraHwnds)
         $items = @(Assign-StableIds $items $prevList)
+        if ($tm) { $tm.Stop(); $tms.uia = $tm.ElapsedMilliseconds; $tm.Restart() }
         $vis = ''
-        try { $vis = [OSK]::SnapPendingHash() } catch {}
         $pixelHash = ''
-        try { $pixelHash = [OSK]::SnapPendingExactHash() } catch {}
+        try {
+          $hashes = [OSK]::SnapPendingHashes()
+          if ($hashes.StartsWith('err:')) { $vis = $hashes; $pixelHash = $hashes }
+          else {
+            $hp = $hashes.Split('|')
+            if ($hp.Length -ge 3) { $vis = $hp[0]; $pixelHash = $hp[1] + '-' + $hp[2] }
+          }
+        } catch {}
         $itemsSig = Get-ItemsSignature $items
+        if ($tm) { $tm.Stop(); $tms.hash = $tm.ElapsedMilliseconds; $tm.Restart() }
         $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
         $nw = [int]$cap.w; $nh = [int]$cap.h
         if ([Math]::Max($nw, $nh) -gt $maxEdge) {
@@ -2591,7 +2842,7 @@ function Handle-Request($req) {
             $nw = [int]$rp[0]; $nh = [int]$rp[1]; $jpeg = $rp[2]; $bytes = $jpeg.Length
           }
         }
-        return [pscustomobject]@{
+        $out = [pscustomobject]@{
           jpeg = $jpeg; bytes = $bytes; unchanged = $unchanged;
           items = @($items); itemsSig = $itemsSig; visualHash = $vis; pixelHash = $pixelHash;
           capture = $cap;
@@ -2600,6 +2851,11 @@ function Handle-Request($req) {
           scaled = [pscustomobject]@{ width = $nw; height = $nh };
           foreground = $fgSnap
         }
+        if ($tm) {
+          $tm.Stop(); $tms.render = $tm.ElapsedMilliseconds
+          $out | Add-Member -NotePropertyName timings -NotePropertyValue $tms
+        }
+        return $out
       }
       if (@($req.rect).Count -ge 4) {
         $cr = [OSK]::ClampRect([int]$req.rect[0], [int]$req.rect[1], [int]$req.rect[2], [int]$req.rect[3])
@@ -2644,7 +2900,7 @@ function Handle-Request($req) {
       $maxNodes = 400; if ($req.maxNodes) { $maxNodes = [int]$req.maxNodes }
       $maxItems = 48; if ($req.maxItems) { $maxItems = [int]$req.maxItems }
       $hwnd = [long]0; if ($req.hwnd) { $hwnd = [long]$req.hwnd }
-      $items = Uia-Items $maxNodes $maxItems $hwnd
+      $items = Uia-Items $maxNodes $maxItems $hwnd -NoCache:([bool]$req.nocache)
       return [pscustomobject]@{ items = @($items) }
     }
     'shortcuts' {

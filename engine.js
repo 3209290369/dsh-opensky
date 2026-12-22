@@ -1136,13 +1136,13 @@ export class Engine {
           if (needsApproval) {
             const savedReview = this.guard.review
             this.guard.review = beforeReview
-            try { before = await this.guard.before(current, { check, light: true }) }
+            try { before = await this.guard.before(current, { check, light: true, verify: false }) }
             finally { this.guard.review = savedReview }
           } else {
             before = { frame: null, item: current.item || null, kind: null, app: pre?.fg || null }
           }
         } else {
-          before = await this.guard.before(current, { check, light: !verify })
+          before = await this.guard.before(current, { check, light: !verify, verify })
         }
         check()
         let resolvedTarget = windowTarget

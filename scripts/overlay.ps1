@@ -2,7 +2,8 @@
 # Click-through, never activates, auto-closes. Launched by ui.js:
 #   powershell -File overlay.ps1 -Payload <base64 json>
 # Payload: { marks: [{action, x, y, w, h, text} | {action:'numbers', points:[{x,y}]}], durationMs, selftest? }
-# Coordinates are screen pixels (already converted from the 0-1000 grid by the plugin).
+# Coordinates are absolute virtual-desktop pixels (already converted from the
+# 0-1000 grid by the plugin), so marks on any monitor land on that monitor.
 param([Parameter(Mandatory = $true)][string]$Payload)
 $ErrorActionPreference = 'Stop'
 
@@ -44,11 +45,13 @@ function New-RoundPath([single]$x, [single]$y, [single]$w, [single]$h, [single]$
   return $p
 }
 
-function Draw-Marks($g, $marks, [single]$w, [single]$h) {
+function Draw-Marks($g, $marks, [single]$left, [single]$top, [single]$w, [single]$h) {
   $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
   $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
   # Opensky sizes are CSS px; scale them up on high-DPI / 4K screens.
-  $fs = [single]([Math]::Max(1.0, $w / 1920.0))
+  $fs = [single]([Math]::Max(1.0, ([System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Width) / 1920.0))
+  $boundRight = [single]($left + $w)
+  $boundBottom = [single]($top + $h)
   $labelFont = New-Object System.Drawing.Font('Segoe UI', [single](15 * $fs), [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
   $numFont = New-Object System.Drawing.Font('Segoe UI', [single](14 * $fs), [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
   foreach ($m in $marks) {
@@ -83,11 +86,11 @@ function Draw-Marks($g, $marks, [single]$w, [single]$h) {
       $pw = [single][Math]::Min($maxW, [Math]::Ceiling($size.Width) + 2 * $padX)
       $ph = [single]([Math]::Ceiling($size.Height) + 2 * $padY)
       $lx = [single]$m.x; $ly = [single]$m.y
-      # Keep the pill on screen.
-      if ($lx + $pw + 4 -gt $w) { $lx = $w - $pw - 4 }
-      if ($ly + $ph + 4 -gt $h) { $ly = $h - $ph - 4 }
-      if ($lx -lt 4) { $lx = 4 }
-      if ($ly -lt 4) { $ly = 4 }
+      # Keep the pill inside the overlay (virtual desktop) bounds.
+      if ($lx + $pw + 4 -gt $boundRight) { $lx = $boundRight - $pw - 4 }
+      if ($ly + $ph + 4 -gt $boundBottom) { $ly = $boundBottom - $ph - 4 }
+      if ($lx -lt $left + 4) { $lx = $left + 4 }
+      if ($ly -lt $top + 4) { $ly = $top + 4 }
       $outer = New-RoundPath ($lx - 2) ($ly - 2) ($pw + 4) ($ph + 4) (12 * $fs)
       $fill = New-RoundPath $lx $ly $pw $ph (10 * $fs)
       $t = New-Object System.Drawing.SolidBrush $white
@@ -105,17 +108,17 @@ function Draw-Marks($g, $marks, [single]$w, [single]$h) {
     if ($m.action -eq 'box') {
       $edge = 4
       $grow = [single](10 * $fs)
-      $left = [Math]::Max($edge, $x - $grow); $top = [Math]::Max($edge, $y - $grow)
-      $right = [Math]::Min($w - $edge, $x + $mw + $grow); $bottom = [Math]::Min($h - $edge, $y + $mh + $grow)
-      $bw = $right - $left; $bh = $bottom - $top
+      $leftEdge = [Math]::Max($left + $edge, $x - $grow); $topEdge = [Math]::Max($top + $edge, $y - $grow)
+      $rightEdge = [Math]::Min($boundRight - $edge, $x + $mw + $grow); $bottomEdge = [Math]::Min($boundBottom - $edge, $y + $mh + $grow)
+      $bw = $rightEdge - $leftEdge; $bh = $bottomEdge - $topEdge
       if ($bw -le 0 -or $bh -le 0) { continue }
       $r = 10 * $fs
       $penW = New-Object System.Drawing.Pen($white, [single](7 * $fs))
       $penW.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
-      $g.DrawPath($penW, (New-RoundPath $left $top $bw $bh $r)); $penW.Dispose()
+      $g.DrawPath($penW, (New-RoundPath $leftEdge $topEdge $bw $bh $r)); $penW.Dispose()
       $penB = New-Object System.Drawing.Pen($accent, [single](3 * $fs))
       $penB.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
-      $g.DrawPath($penB, (New-RoundPath $left $top $bw $bh $r)); $penB.Dispose()
+      $g.DrawPath($penB, (New-RoundPath $leftEdge $topEdge $bw $bh $r)); $penB.Dispose()
     }
     elseif ($m.action -eq 'line') {
       $x1 = $x; $y1 = $y; $x2 = $x + $mw; $y2 = $y + $mh
@@ -130,16 +133,17 @@ function Draw-Marks($g, $marks, [single]$w, [single]$h) {
   $labelFont.Dispose(); $numFont.Dispose()
 }
 
-$screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
 
 # Selftest: paint the marks onto a PNG instead of showing a window.
 if ($data.selftest) {
-  $scale = [single](1440.0 / $screen.Width)
+  $scale = [single][Math]::Min(1440.0 / $vs.Width, 960.0 / $vs.Height)
   $bmp = New-Object System.Drawing.Bitmap(1440, 960, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
   $g = [System.Drawing.Graphics]::FromImage($bmp)
   $g.Clear([System.Drawing.Color]::FromArgb(32, 33, 36))
+  $g.TranslateTransform(-$vs.Left, -$vs.Top)
   $g.ScaleTransform($scale, $scale)
-  Draw-Marks $g @($script:marks) ([single]$screen.Width) ([single]$screen.Height)
+  Draw-Marks $g @($script:marks) ([single]$vs.Left) ([single]$vs.Top) ([single]$vs.Width) ([single]$vs.Height)
   $g.Dispose()
   $bmp.Save([string]$data.selftest, [System.Drawing.Imaging.ImageFormat]::Png)
   $bmp.Dispose()
@@ -167,7 +171,7 @@ if ($data.durationMs) { $duration = [int]$data.durationMs }
 $form = New-Object System.Windows.Forms.Form
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
-$form.Bounds = $screen
+$form.Bounds = $vs
 $form.TopMost = $true
 $form.ShowInTaskbar = $false
 $form.BackColor = [System.Drawing.Color]::FromArgb(255, 0, 255)
@@ -175,7 +179,8 @@ $form.TransparencyKey = [System.Drawing.Color]::FromArgb(255, 0, 255)
 $form.Add_HandleCreated({ try { [OV]::ClickThrough($form.Handle) } catch {} })
 $form.Add_Paint({
   param($s, $e)
-  Draw-Marks $e.Graphics $script:marks ([single]$screen.Width) ([single]$screen.Height)
+  $e.Graphics.TranslateTransform(-$vs.Left, -$vs.Top)
+  Draw-Marks $e.Graphics $script:marks ([single]$vs.Left) ([single]$vs.Top) ([single]$vs.Width) ([single]$vs.Height)
 })
 
 $timer = New-Object System.Windows.Forms.Timer

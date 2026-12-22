@@ -122,3 +122,54 @@ test('cropped capture keeps 0-1000 grid coordinates mapped to the window rect', 
   assert.deepEqual(tl, { x: 254, y: 240 })
   assert.deepEqual(br, { x: 1746, y: 1266 })
 })
+
+test('guard.before skips the before-mark when the caller will not verify (verify:false)', async () => {
+  let marks = 0
+  const fg = { hwnd: '9', title: 'Ed', process: 'notepad.exe', pid: 2, rect: [0, 0, 800, 600] }
+  const driver = {
+    async foreground() { return fg },
+    async markScreen() { marks++; return { left: 0, top: 0, width: 800, height: 600 } },
+  }
+  const g = new Guard({ driver, bounds: { x: 0, y: 0, width: 800, height: 600 }, approve: async () => 'allowed', now: () => 1000 })
+  // Default keeps the classic verified path: the mark is still captured.
+  const verified = await g.before({ action: 'press', text: 'a', effect: 'none' })
+  assert.ok(verified.mark)
+  assert.equal(marks, 1)
+  // Live batches pass verify:false and reflect once per batch instead.
+  const live = await g.before({ action: 'press', text: 'b', effect: 'none' }, { light: true, verify: false })
+  assert.equal(live.mark, null)
+  assert.equal(live.frame, null)
+  assert.equal(marks, 1, 'no discarded mark capture for unverified steps')
+})
+
+test('diffBatchState diffs whole view and target region in one diffMarkPair call', async () => {
+  let wholeCalls = 0
+  let pairCalls = 0
+  const driver = {
+    async diffMark() { wholeCalls++; return { mismatch: false, changed: 5, total: 1000 } },
+    async diffMarkPair(rect) {
+      pairCalls++
+      assert.deepEqual(rect, { x: 10, y: 20, w: 100, h: 80 })
+      return { mismatch: false, changed: 5, total: 1000, target: { mismatch: false, changed: 0, total: 8000 } }
+    },
+  }
+  const g = new Guard({ driver, bounds: { x: 0, y: 0, width: 1000, height: 1000 } })
+  const out = await g.diffBatchState({ mark: { left: 0, top: 0, width: 1000, height: 1000 } }, { x: 10, y: 20, w: 100, h: 80 })
+  assert.equal(pairCalls, 1)
+  assert.equal(wholeCalls, 0, 'pair replaces the two separate diffMark RPCs')
+  assert.equal(out.pixelChanged, true)
+  assert.equal(out.targetChanged, false)
+  // Fallback when the pair RPC fails on an older helper: classic two-call path.
+  const oldDriver = {
+    async diffMark(rect) {
+      if (rect) return { mismatch: false, changed: 0, total: 8000 }
+      wholeCalls++
+      return { mismatch: false, changed: 5, total: 1000 }
+    },
+  }
+  const g2 = new Guard({ driver: oldDriver, bounds: { x: 0, y: 0, width: 1000, height: 1000 } })
+  const out2 = await g2.diffBatchState({ mark: {} }, { x: 10, y: 20, w: 100, h: 80 })
+  assert.equal(wholeCalls, 1)
+  assert.equal(out2.pixelChanged, true)
+  assert.equal(out2.targetChanged, false)
+})

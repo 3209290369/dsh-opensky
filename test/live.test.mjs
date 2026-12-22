@@ -1929,3 +1929,72 @@ test('a previous zoom is never counted as a full screen and obsolete state coord
   assert.deepEqual(refs(3), ['att-1', 'att-3'])
   assert.doesNotMatch(JSON.stringify(requests[3]), /OLD-CONTROL-XYZ|Zoomed image attached/)
 })
+
+test('live app shortcut card rides on every fresh tool frame (older frames collapse to summaries)', async () => {
+  const calls = []
+  const fgA = { hwnd: '100', title: 'App A', process: 'a.exe', pid: 1, rect: [0, 0, 800, 600], dpi: 96 }
+  const fgB = { hwnd: '200', title: 'App B', process: 'b.exe', pid: 2, rect: [0, 0, 800, 600], dpi: 96 }
+  const llm = {
+    stream(options) {
+      calls.push(options)
+      const n = calls.length
+      return (async function* () {
+        if (n <= 3) {
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+          yield { type: 'tool-call-delta', index: 0, id: `c${n}`, name: 'desktop', argumentsDelta: '{"steps":[{"action":"click","x":500,"y":500,"effect":"none"}]}' }
+          yield { type: 'finish', reason: { kind: 'completed' } }
+          return
+        }
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: '完成' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: '完成' } }
+        yield { type: 'finish', reason: { kind: 'completed' } }
+      })()
+    },
+  }
+  const items = [{ id: 4, name: 'OK', role: 'button', focused: false, x: 250, y: 320, w: 100, h: 40, invoke: true, iid: '1' }]
+  let snapN = 0
+  const driver = {
+    async snap() {
+      snapN++
+      return { jpeg: Buffer.from('jpeg-' + snapN), items, foreground: snapN >= 2 ? fgB : fgA, scaledWidth: 800, scaledHeight: 600 }
+    },
+    async activity() { return { idle: 999999 } },
+  }
+  const guard = {
+    bounds: { x: 0, y: 0, width: 800, height: 600 },
+    observation: null,
+    seq: 0,
+    adoptSnapshot(raw, foreground) {
+      this.seq++
+      const id = `obs_${this.seq}`
+      this.observation = { id, items: raw, app: foreground, window: foreground?.hwnd, title: foreground?.title, snapshot: null }
+      return this.observation
+    },
+    attachSnapshot() {},
+    resolveId(id) { return this.observation.items.find((it) => it.id === id) },
+  }
+  const engine = { guard, exclusive: (fn) => fn(), async runSteps() { return { result: 'Clicked', notes: [], marks: [] } } }
+  const shortcutCache = { get: (app) => ({ text: app?.hwnd === '200' ? 'B shortcuts: Ctrl+B' : 'A shortcuts: Ctrl+A' }) }
+  const runner = new LiveRunner({
+    llm, route: ROUTE, attachments: fakeAttachments(), engine, driver, shortcutCache,
+    workingMemoryRounds: 2, memorySummaryEvery: 20, memoryMaxChars: 100000,
+  })
+  const out = await runner.run('switch apps', { maxRounds: 6 })
+  assert.equal(out.reason, 'done')
+  assert.equal(calls.length, 4)
+  const textOf = (m) => (m.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n')
+  const lastTool = (i) => {
+    const tools = calls[i].messages.filter((m) => m.role === 'tool')
+    return textOf(tools.at(-1))
+  }
+  // Initial user message carries the initial app's card.
+  assert.match(textOf(calls[0].messages.find((m) => m.role === 'user')), /App shortcuts: A shortcuts: Ctrl\+A/)
+  // Round 1 switched to app B: the fresh frame's tool result carries card B.
+  assert.match(lastTool(1), /App shortcuts: B shortcuts: Ctrl\+B/)
+  // Round 2 is still app B, yet its fresh tool result must carry card B again:
+  // requestReply collapses the earlier round's tool text to its action summary,
+  // so a card emitted only on app change would vanish from the next request.
+  assert.match(lastTool(2), /App shortcuts: B shortcuts: Ctrl\+B/)
+  assert.doesNotMatch(lastTool(2), /A shortcuts: Ctrl\+A/)
+})

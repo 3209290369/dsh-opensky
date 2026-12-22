@@ -1,6 +1,6 @@
 import { appendFileSync } from 'node:fs'
 
-export const buildId = 'focus7'
+export const buildId = 'focus10'
 
 // Disk logs are diagnostic counters, not a transcript of the user's desktop.
 // Keep free-form text, model arguments, window titles and URLs in memory only.

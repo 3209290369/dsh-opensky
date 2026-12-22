@@ -786,6 +786,21 @@ export class WindowsDriver {
     return { mismatch: !!out.mismatch, changed, total, ratio: total ? changed / total : 1 }
   }
 
+  // Whole view + target-region diff in a single host round-trip (one capture).
+  async diffMarkPair(rect) {
+    const out = await this.call('diffmark2', rect ? { rect: [rect.x, rect.y, rect.w, rect.h] } : {}, 15000)
+    if (out?.nomark) return undefined
+    const total = out.total ?? 1
+    const changed = out.changed ?? 1
+    const t = out.target || {}
+    const tt = t.total ?? 1
+    const tc = t.changed ?? 1
+    return {
+      mismatch: !!out.mismatch, changed, total, ratio: total ? changed / total : 1,
+      target: { mismatch: !!t.mismatch, changed: tc, total: tt, ratio: tt ? tc / tt : 1 },
+    }
+  }
+
   // Live-mode snapshot: in-memory downscaled JPEG (no disk write).
   // monitor: "auto" (foreground window's monitor), "primary", "all" (virtual
   // desktop) or a 1-based monitor index; null keeps the host default (primary).

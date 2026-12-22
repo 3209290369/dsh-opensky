@@ -1281,9 +1281,22 @@ export class Guard {
     let whole = null
     let target = null
     if (before?.mark && typeof this.driver.diffMark === 'function') {
-      try { whole = await this.driver.diffMark() } catch {}
-      if (targetRect && targetRect.w > 0 && targetRect.h > 0) {
-        try { target = await this.driver.diffMark(targetRect) } catch {}
+      const hasTarget = !!(targetRect && targetRect.w > 0 && targetRect.h > 0)
+      let paired = false
+      // One host round-trip captures the screen once and diffs both the whole
+      // view and the target region against the mark (~35-50 ms saved per batch).
+      if (hasTarget && typeof this.driver.diffMarkPair === 'function') {
+        try {
+          const pair = await this.driver.diffMarkPair(targetRect)
+          paired = true
+          if (pair) { whole = pair; target = pair.target || null }
+        } catch {}
+      }
+      if (!paired) {
+        try { whole = await this.driver.diffMark() } catch {}
+        if (hasTarget) {
+          try { target = await this.driver.diffMark(targetRect) } catch {}
+        }
       }
     }
     const total = whole?.total ?? 1
@@ -1601,7 +1614,7 @@ export class Guard {
     return { ...result, fg }
   }
 
-  async before(step, { check = () => {}, typed = false, light = false } = {}) {
+  async before(step, { check = () => {}, typed = false, light = false, verify = true } = {}) {
     check()
     await this.checkTakeover(light ? 120 : 0)
     let fg = await this.driver.foreground()
@@ -1693,7 +1706,10 @@ export class Guard {
     let mark = null
     // Only capture a before-frame/mark for actions that will be verified as
     // screen-changing; read-only/annotation/record/screenshot steps skip it.
-    if (this.shouldVerify(step)) {
+    // Callers that will not run after() (live batch reflection, approval-only
+    // pre-checks) pass verify:false, so the ~40-60 ms mark capture per step is
+    // skipped instead of being taken and discarded.
+    if (verify && this.shouldVerify(step)) {
       if (typeof this.driver.markScreen === 'function') {
         // In-memory reference frame: ~50 ms instead of PNG capture+encode (~150 ms).
         try {
@@ -1809,7 +1825,7 @@ export class Guard {
   async afterMark(step, before, { more = false, actedAt = this.now(), check = () => {} } = {}) {
     const m = before.mark
     const v = this.view()
-      const frameLike = { left: m.left ?? v.x, top: m.top ?? v.y, width: m.width ?? v.width, height: m.height ?? v.height }
+    const frameLike = { left: m.left ?? v.x, top: m.top ?? v.y, width: m.width ?? v.width, height: m.height ?? v.height }
     let rect = this.regionPx(step, frameLike)
     if (['type', 'press'].includes(step.action) && before?.focus?.field?.rect) {
       const [fx, fy, fw, fh] = before.focus.field.rect

@@ -1321,6 +1321,10 @@ export class LiveRunner {
               parts.push(`Browser DOM lane: ${out.browser}`)
             }
             if (out.appCard) {
+              // Keep the card on every fresh frame: requestReply collapses older
+              // tool messages to their action summary once their frame goes
+              // stale, so a card emitted only on app change disappears from the
+              // model's context after one round.
               parts.push(`App shortcuts: ${out.appCard}`)
             }
 
