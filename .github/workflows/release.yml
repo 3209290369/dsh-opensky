@@ -14,12 +14,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Build archive packages
         run: |
           VERSION="$(node -p "require('./package.json').version")"
           PREFIX="dsh-opensky-${VERSION}"
           git archive --format=tar.gz --prefix="${PREFIX}/" -o "${PREFIX}.tar.gz" HEAD
-          ls -lh "${PREFIX}.tar.gz"
+          npm pack
+          cp "dsh-opensky-${VERSION}.tgz" "dsh-opensky.tgz"
+          ls -lh "${PREFIX}.tar.gz" "dsh-opensky-${VERSION}.tgz" "dsh-opensky.tgz"
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
       - name: Ensure release exists
         env:
@@ -32,4 +37,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           PREFIX="dsh-opensky-${VERSION}"
-          gh release upload "v${VERSION}" "${PREFIX}.tar.gz" --clobber
+          gh release upload "v${VERSION}" "${PREFIX}.tar.gz" "dsh-opensky-${VERSION}.tgz" "dsh-opensky.tgz" --clobber
