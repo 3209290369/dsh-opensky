@@ -1,5 +1,7 @@
 # dsh-opensky 2.1.0
 
+北辰中转站：https://beichenapi.com/register?aff=ZCS8UAQ6LFQJ
+
 适用于 DeepSeek Harness（DSH）桌面版的 Windows 桌面操作插件。可以让会话模型看屏幕、识别控件、操作鼠标键盘，也能用本地命令完成固定动作或回放工作流。
 
 ## 安装或从 2.0.0 升级
