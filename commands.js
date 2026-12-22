@@ -10,7 +10,8 @@ export const programs = {
   doubao: ['豆包', 'Doubao.exe'],
   calendar: ['Calendar', 'outlookcal:', 'olk.exe', 'HxOutlook.exe', 'OUTLOOK.EXE', 'Calendar.exe'],
   mail: ['Mail', 'mailto:', 'olk.exe', 'HxOutlook.exe', 'OUTLOOK.EXE'],
-  calculator: ['Calculator', 'calc.exe'],
+  calculator: ['Calculator', 'calc.exe', 'CalculatorApp.exe', 'Calculator.exe'],
+  'resume notepad': ['Notepad', 'notepad.exe'],
   notes: ['Notepad', 'notepad.exe'],
   files: ['File Explorer', 'explorer.exe'],
   browser: ['Default browser', 'https://www.google.com', 'chrome.exe', 'msedge.exe', 'firefox.exe', 'chromium.exe', 'brave.exe', 'opera.exe', 'vivaldi.exe', 'arc.exe'],
@@ -32,7 +33,7 @@ export const programs = {
 const appNames = [...new Set([...Object.keys(programs), ...folders, ...windowsApps])]
 // Names models often use for the same programs.
 const aliases = {
-  'notepad.exe': 'notepad', 'calc.exe': 'calculator',
+  'notepad.exe': 'notepad', 'calc.exe': 'calculator', calc: 'calculator', '返回记事本': 'resume notepad',
   safari: 'browser', 'web browser': 'browser', 'default browser': 'browser',
   'google chrome': 'chrome', 'microsoft edge': 'edge', 'microsoft word': 'word',
   'microsoft excel': 'excel', 'microsoft teams': 'teams', 'visual studio code': 'vscode',

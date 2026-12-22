@@ -3,7 +3,7 @@ import { appendFileSync } from 'node:fs'
 // Disk logs are diagnostic counters, not a transcript of the user's desktop.
 // Keep free-form text, model arguments, window titles and URLs in memory only.
 const fields = [
-  'type', 'round', 'rounds', 'maxRounds', 'maxSeconds', 'elapsedMs', 'ms', 'ttfcMs',
+  'type', 'build', 'round', 'rounds', 'maxRounds', 'maxSeconds', 'elapsedMs', 'ms', 'ttfcMs',
   'transport', 'routeSource', 'finish', 'reasoningLen', 'textLen', 'goalLength',
   'reused', 'capture', 'monitor', 'edge', 'bytes', 'items', 'dynamic', 'scanned',
   'expanded', 'truncated', 'summaries', 'steps', 'attempt', 'draft',

@@ -684,16 +684,31 @@ public static class OSK {
     return false;
   }
 
-  public static long[] EditorWindows() {
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumWindowsProc cb, IntPtr lParam);
+  static bool CalculatorFrame(IntPtr parent) {
+    bool found = false;
+    EnumChildWindows(parent, (child, unused) => {
+      if (!IsWindowVisible(child)) return true;
+      try {
+        using (var proc = System.Diagnostics.Process.GetProcessById(WindowPid(child.ToInt64()))) {
+          found = String.Equals(proc.ProcessName, "CalculatorApp", StringComparison.OrdinalIgnoreCase);
+        }
+      } catch {}
+      return !found;
+    }, IntPtr.Zero);
+    return found;
+  }
+  public static long[] AppWindows(bool calculator) {
     var result = new System.Collections.Generic.List<long>();
     EnumWindows((hw, l) => {
       if (!IsWindowVisible(hw) || IsCloakedWindow(hw)) return true;
       var cls = new System.Text.StringBuilder(128);
       GetClassNameW(hw, cls, cls.Capacity);
-      if (!String.Equals(cls.ToString(), "Notepad", StringComparison.OrdinalIgnoreCase)) return true;
+      if (!calculator && !String.Equals(cls.ToString(), "Notepad", StringComparison.OrdinalIgnoreCase)) return true;
       try {
         using (var proc = System.Diagnostics.Process.GetProcessById(WindowPid(hw.ToInt64()))) {
-          if (String.Equals(proc.ProcessName, "Notepad", StringComparison.OrdinalIgnoreCase)) result.Add(hw.ToInt64());
+          string exe = proc.ProcessName.ToLowerInvariant();
+          if (calculator ? (exe == "calculatorapp" || exe == "calculator" || exe == "calc" || (exe == "applicationframehost" && CalculatorFrame(hw))) : exe == "notepad") result.Add(hw.ToInt64());
         }
       } catch {}
       return true;
@@ -2336,10 +2351,10 @@ function Handle-Request($req) {
       $c = [OSK]::Cursor()
       return [pscustomobject]@{ cursor = [pscustomobject]@{ x = $c[0]; y = $c[1] }; idle = [long][OSK]::IdleMs() }
     }
-    'editorwindows' { return @{ handles = @([OSK]::EditorWindows()) } }
-    'focuseditor' {
+    'appwindows' { return @{ handles = @([OSK]::AppWindows([bool]$req.calculator)) } }
+    'focusapp' {
       $target = [long]$req.hwnd
-      if ([OSK]::EditorWindows() -notcontains $target) { return $false }
+      if ([OSK]::AppWindows([bool]$req.calculator) -notcontains $target -or [OSK]::WindowPid($target) -ne [int]$req.pid) { return $false }
       return [OSK]::ForceForeground($target, $false)
     }
     'activate' { return [OSK]::Activate([long]$req.hwnd) }

@@ -1368,8 +1368,10 @@ export class Engine {
         // the post-action pixel check sees the change.
         let prev = null
         try { prev = await driver.foreground() } catch {}
-        if (programs[step.text]?.[1] === 'notepad.exe' && driver.openEditor) {
-          await driver.openEditor(step.text, prev, check)
+        if ((programs[step.text]?.[1] === 'notepad.exe' || step.text === 'calculator') && driver.openVerified) {
+          await driver.openVerified(step.text, prev, check)
+          if (step.text === 'calculator') return 'Calculator focused. Check display before input.'
+          if (step.text === 'resume notepad') return 'Notepad focused. Verify document before appending.'
           return 'Opened Notepad; verify the new frame and document before typing.'
         }
         await driver.openProgram(step.text)

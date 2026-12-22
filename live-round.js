@@ -87,6 +87,13 @@ export function planRound(calls, round, checkMonitor) {
       return { ...call, id, error: err.message || 'invalid desktop actions' }
     }
   })
+  let switched = false
+  for (const call of plan) {
+    for (const step of call.steps || []) {
+      if (switched && !['get_state', 'wait', 'waitFor'].includes(step.action)) call.error = 'Inspect the new window in a separate round before input. Send open alone.'
+      if (step.action === 'open' && ['notepad', 'resume notepad', 'notes', 'textedit', 'calculator'].includes(step.text)) switched = true
+    }
+  }
   const invalid = plan.find(call => call.error)
   if (!invalid) return { calls: plan }
   // Never expose executable steps for a partially validated turn.
