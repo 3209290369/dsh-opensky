@@ -1239,7 +1239,7 @@ test('win-host stable-id assignment and hot UIA helpers avoid PowerShell New-Obj
 })
 
 test('win-host stable-id assignment runs in C# and reads JSON PSObject prev items', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
   assert.match(src, /using System\.Management\.Automation;/)
   assert.match(src, /public static List<NumberedOutItem> AssignStableIds\(object itemsArg, object prevArg\)/)
   assert.match(src, /static System\.Collections\.IEnumerable StableSeq\(object value\) \{[\s\S]{0,300}if \(value is string \|\| value is System\.Collections\.IDictionary\) return new object\[\] \{ value \};/)
@@ -1373,7 +1373,7 @@ test('SnapJpegMarkedOut renders fallback JPEG and rejects malformed numbered ite
 })
 
 test('win-host DXGI capture keeps GDI fallback, skips pointer-only frames and reads output descriptors safely', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
   assert.match(src, /static class DxgiGrabber/)
   assert.match(src, /public static bool TryCaptureScaled\(Rectangle r, int nw, int nh, byte\[\] dst, int dstride\)/)
   assert.match(src, /bool ok = mapped\.pData != IntPtr\.Zero;/)
