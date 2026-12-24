@@ -39,6 +39,15 @@ test('installer refuses nested links and leaves outside contents alone', t => {
   assert.equal(fs.readFileSync(join(ctx.vendor, 'main'), 'utf8'), 'old')
 })
 
+test('installer prunes obsolete package test directory but keeps unrelated files', t => {
+  const ctx = fixture(t)
+  fs.mkdirSync(join(ctx.vendor, 'test'))
+  fs.writeFileSync(join(ctx.vendor, 'test', 'old.test.mjs'), 'stale')
+  updateProfile({ ...ctx, prune: ['test', '../outside'] })
+  assert.equal(fs.existsSync(join(ctx.link, 'test')), false)
+  assert.equal(fs.readFileSync(join(ctx.link, 'custom'), 'utf8'), 'keep')
+})
+
 test('concurrent installer cannot remove the lock or the previous version', t => {
   const ctx = fixture(t)
   const lock = join(ctx.root, '.dsh-opensky-install')
@@ -46,4 +55,13 @@ test('concurrent installer cannot remove the lock or the previous version', t =>
   assert.throws(() => updateProfile(ctx), /中断/)
   assert.ok(fs.existsSync(lock))
   assert.equal(fs.readFileSync(join(ctx.vendor, 'main'), 'utf8'), 'old')
+})
+
+test('package manifest declares DSH 0.3 compatibility metadata', () => {
+  const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(pkg.engines.node, '>=20')
+  assert.equal(pkg.engines.dsh, '>=0.2.2-rc.1 <0.4.0-0')
+  assert.equal(pkg.dsh.manifestVersion, 1)
+  assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml')
+  assert.deepEqual(pkg.dsh.bundle.platforms, ['win32'])
 })

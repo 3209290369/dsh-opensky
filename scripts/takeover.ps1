@@ -156,7 +156,8 @@ public static class TK {
   }
 }
 '@
-Add-Type -TypeDefinition $cs
+. (Join-Path $PSScriptRoot 'powershell-type-cache.ps1')
+Add-CachedType -Source $cs -Name 'takeover'
 [TK]::Init()
 
 $data = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Payload)) | ConvertFrom-Json
@@ -264,6 +265,31 @@ $takeW = 84
 $panelW = 580
 $panelH = 372
 
+# Reuse GDI+ drawing objects across HUD paints (the timer repaints whenever
+# the visible state or elapsed second changes). Single UI thread, process-lifetime.
+$hudFontTitle = New-Object System.Drawing.Font('Microsoft YaHei UI', [single]13.5, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+$hudFontSmall = New-Object System.Drawing.Font('Microsoft YaHei UI', [single]11.5, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+$hudFontBody = New-Object System.Drawing.Font('Microsoft YaHei UI', [single]13.0, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+$hudFontTag = New-Object System.Drawing.Font('Microsoft YaHei UI', [single]11.0, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+$btnFont = New-Object System.Drawing.Font('Microsoft YaHei UI', [single]12.5, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+$hudBrushBg = New-Object System.Drawing.SolidBrush($bgDark)
+$hudBrushWhite = New-Object System.Drawing.SolidBrush($white)
+$hudBrushMuted = New-Object System.Drawing.SolidBrush($muted)
+$hudBrushAccent = New-Object System.Drawing.SolidBrush($accent)
+$hudBrushBlue = New-Object System.Drawing.SolidBrush($blue)
+$hudBrushGreen = New-Object System.Drawing.SolidBrush($green)
+$hudBrushAmber = New-Object System.Drawing.SolidBrush($amber)
+$hudBrushRed = New-Object System.Drawing.SolidBrush($red)
+$hudPenLine = New-Object System.Drawing.Pen($bgLine, 1)
+$hudFmtLeft = New-Object System.Drawing.StringFormat
+$hudFmtLeft.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
+$hudFmtRight = New-Object System.Drawing.StringFormat
+$hudFmtRight.Alignment = [System.Drawing.StringAlignment]::Far
+$hudFmtRight.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
+$btnFmt = New-Object System.Drawing.StringFormat
+$btnFmt.Alignment = [System.Drawing.StringAlignment]::Center
+$btnFmt.LineAlignment = [System.Drawing.StringAlignment]::Center
+
 # WinForms paints the HUD at a high rate while state/streaming updates arrive.
 # Without double buffering, every Invalidate erases the background first and
 # then redraws, which shows up as visible flicker on the top-right layered
@@ -368,21 +394,15 @@ function Draw-Button($g, [single]$x, [single]$y, [single]$w, [single]$h, [string
   $g.FillPath($b, $p)
   $b.Dispose()
   $p.Dispose()
-  $font = New-Object System.Drawing.Font('Microsoft YaHei UI', [single]12.5, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
   $tb = New-Object System.Drawing.SolidBrush($fg)
-  $sf = New-Object System.Drawing.StringFormat
-  $sf.Alignment = [System.Drawing.StringAlignment]::Center
-  $sf.LineAlignment = [System.Drawing.StringAlignment]::Center
-  $g.DrawString($label, $font, $tb, (New-Object System.Drawing.RectangleF($x, $y, $w, $h)), $sf)
-  $tb.Dispose(); $sf.Dispose(); $font.Dispose()
+  $g.DrawString($label, $btnFont, $tb, (New-Object System.Drawing.RectangleF($x, $y, $w, $h)), $btnFmt)
+  $tb.Dispose()
 }
 
 function Draw-Hud($g, [single]$w, [single]$h, $state) {
   $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
   $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
-  $bg = New-Object System.Drawing.SolidBrush($bgDark)
-  $g.FillRectangle($bg, 0, 0, $w, $h)
-  $bg.Dispose()
+  $g.FillRectangle($hudBrushBg, 0, 0, $w, $h)
 
   $phase = Get-StateString $state 'phase' 'thinking'
   $active = Get-StateBool $state 'active' $true
@@ -392,46 +412,26 @@ function Draw-Hud($g, [single]$w, [single]$h, $state) {
   $action = Get-StateString $state 'action' ''
   $elapsed = Get-ElapsedSeconds $state
 
-  $dotColor = $blue
-  if ($phase -eq 'acting') { $dotColor = $green }
-  elseif ($phase -eq 'done') { $dotColor = $green }
-  elseif ($phase -eq 'paused') { $dotColor = $amber }
-  elseif ($phase -eq 'error') { $dotColor = $red }
-  if (-not $active -and $phase -eq 'done') { $dotColor = $green }
+  $dotBrush = $hudBrushBlue
+  if ($phase -eq 'acting' -or $phase -eq 'done') { $dotBrush = $hudBrushGreen }
+  elseif ($phase -eq 'paused') { $dotBrush = $hudBrushAmber }
+  elseif ($phase -eq 'error') { $dotBrush = $hudBrushRed }
+  $g.FillEllipse($dotBrush, 16, 16, 9, 9)
 
-  $db = New-Object System.Drawing.SolidBrush($dotColor)
-  $g.FillEllipse($db, 16, 16, 9, 9)
-  $db.Dispose()
-
-  $fTitle = New-Object System.Drawing.Font('Microsoft YaHei UI', [single]13.5, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
-  $fSmall = New-Object System.Drawing.Font('Microsoft YaHei UI', [single]11.5, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
-  $fBody = New-Object System.Drawing.Font('Microsoft YaHei UI', [single]13.0, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
-  $fTag = New-Object System.Drawing.Font('Microsoft YaHei UI', [single]11.0, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
-  $wt = New-Object System.Drawing.SolidBrush($white)
-  $mt = New-Object System.Drawing.SolidBrush($muted)
-  $at = New-Object System.Drawing.SolidBrush($accent)
-  $fmtL = New-Object System.Drawing.StringFormat
-  $fmtL.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
-  $fmtR = New-Object System.Drawing.StringFormat
-  $fmtR.Alignment = [System.Drawing.StringAlignment]::Far
-  $fmtR.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
-
-  $g.DrawString('DSH Opensky', $fTitle, $wt, [single]32, [single]11, $fmtL)
+  $g.DrawString('DSH Opensky', $hudFontTitle, $hudBrushWhite, [single]32, [single]11, $hudFmtLeft)
   $right = if ($round -gt 0) { "步骤 $round  ·  " + (Format-Elapsed $elapsed) } else { Format-Elapsed $elapsed }
-  $g.DrawString($right, $fSmall, $mt, (New-Object System.Drawing.RectangleF(220, 14, ($w - 236), 18)), $fmtR)
+  $g.DrawString($right, $hudFontSmall, $hudBrushMuted, (New-Object System.Drawing.RectangleF(220, 14, ($w - 236), 18)), $hudFmtRight)
 
-  $linePen = New-Object System.Drawing.Pen($bgLine, 1)
-  $g.DrawLine($linePen, 16, 36, $w - 16, 36)
-  $linePen.Dispose()
+  $g.DrawLine($hudPenLine, 16, 36, $w - 16, 36)
 
-  $g.DrawString('思考', $fTag, $at, [single]16, [single]46)
+  $g.DrawString('思考', $hudFontTag, $hudBrushAccent, [single]16, [single]46)
   $thoughtText = if ($thought) { Get-Truncated $thought 74 } elseif ($phase -eq 'paused' -and $message) { Get-Truncated $message 74 } else { '正在观察屏幕…' }
-  $g.DrawString($thoughtText, $fBody, $wt, (New-Object System.Drawing.RectangleF(56, 43, ($w - 72), 36)), $fmtL)
+  $g.DrawString($thoughtText, $hudFontBody, $hudBrushWhite, (New-Object System.Drawing.RectangleF(56, 43, ($w - 72), 36)), $hudFmtLeft)
 
-  $g.DrawString('动作', $fTag, $at, [single]16, [single]84)
+  $g.DrawString('动作', $hudFontTag, $hudBrushAccent, [single]16, [single]84)
   $actionText = if ($action) { Get-Truncated $action 78 } elseif ($phase -eq 'thinking') { '思考中…' } else { '—' }
   if ($phase -eq 'paused' -and $message) { $actionText = Get-Truncated $message 78 }
-  $g.DrawString($actionText, $fBody, $mt, (New-Object System.Drawing.RectangleF(56, 81, ($w - 72), 22)), $fmtL)
+  $g.DrawString($actionText, $hudFontBody, $hudBrushMuted, (New-Object System.Drawing.RectangleF(56, 81, ($w - 72), 22)), $hudFmtLeft)
 
   $by = $h - 38
   $takeX = $w - 16 - $takeW
@@ -448,9 +448,6 @@ function Draw-Hud($g, [single]$w, [single]$h, $state) {
   }
   Draw-Button $g $pauseX $by $pauseW 27 $pauseLabel $pauseFill $pauseFg
   Draw-Button $g $takeX $by $takeW 27 '接管' $accent $white
-
-  $wt.Dispose(); $mt.Dispose(); $at.Dispose(); $fmtL.Dispose(); $fmtR.Dispose()
-  $fTitle.Dispose(); $fSmall.Dispose(); $fBody.Dispose(); $fTag.Dispose()
 }
 
 function Draw-PanelMock($g, [single]$w, [single]$h) {
@@ -530,6 +527,8 @@ if (Test-Path -LiteralPath $pidFile) {
 [System.IO.File]::WriteAllText($pidFile, [string]$PID, (New-Object System.Text.UTF8Encoding($false)))
 
 $script:state = $null
+$script:parsedState = $null
+$script:stateStamp = ''
 $script:pausedShown = $false
 $script:panelVisible = $false
 $script:closing = $false
@@ -826,32 +825,43 @@ $timer.Add_Tick({
     }
   }
 
-  # Refresh lightweight state written atomically by takeover.js.
+  # Refresh lightweight state written atomically by takeover.js. Reparse the
+  # file only when its timestamp/size changes; Get-HudSignature still runs on
+  # the cached object every tick so the elapsed-second counter keeps ticking.
   try {
     if (Test-Path -LiteralPath $stateFile) {
-      $raw = Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-      if ($raw) {
-        $parsed = $raw | ConvertFrom-Json
-        if ($null -ne $parsed) {
-          # Do not let a slightly stale state file flip the HUD back to active
-          # after the hook/button already paused the session.
-          if ([TK]::StopRequested -and $parsed.PSObject.Properties['active'] -and [bool]$parsed.active) {
-            try {
-              $parsed.active = $false
-              $parsed.phase = 'paused'
-              if (-not [string]$parsed.message -and $script:state) { $parsed.message = [string]$script:state.message }
-            } catch {}
+      $fi = New-Object System.IO.FileInfo($stateFile)
+      $stamp = [string]$fi.LastWriteTimeUtc.Ticks + ':' + [string]$fi.Length
+      if ($stamp -ne $script:stateStamp) {
+        $raw = [System.IO.File]::ReadAllText($stateFile, [System.Text.Encoding]::UTF8)
+        if ($raw) {
+          $parsedNew = $raw | ConvertFrom-Json
+          if ($null -ne $parsedNew) {
+            $script:parsedState = $parsedNew
+            $script:stateStamp = $stamp
           }
-          # Repaint only when something visible changed (or the elapsed
-          # second ticked). Previously every 110ms poll invalidated the whole
-          # window even when the state file was identical, which combined with
-          # rebinding paints made the top-right HUD visibly flicker.
-          $sig = Get-HudSignature $parsed
-          if ($sig -ne $script:lastPaintSig) {
-            $script:lastPaintSig = $sig
-            $script:state = $parsed
-            if ($hud.Visible) { $hud.Invalidate() }
-          }
+        }
+      }
+      $parsed = $script:parsedState
+      if ($null -ne $parsed) {
+        # Do not let a slightly stale state file flip the HUD back to active
+        # after the hook/button already paused the session.
+        if ([TK]::StopRequested -and $parsed.PSObject.Properties['active'] -and [bool]$parsed.active) {
+          try {
+            $parsed.active = $false
+            $parsed.phase = 'paused'
+            if (-not [string]$parsed.message -and $script:state) { $parsed.message = [string]$script:state.message }
+          } catch {}
+        }
+        # Repaint only when something visible changed (or the elapsed
+        # second ticked). Previously every 110ms poll invalidated the whole
+        # window even when the state file was identical, which combined with
+        # rebinding paints made the top-right HUD visibly flicker.
+        $sig = Get-HudSignature $parsed
+        if ($sig -ne $script:lastPaintSig) {
+          $script:lastPaintSig = $sig
+          $script:state = $parsed
+          if ($hud.Visible) { $hud.Invalidate() }
         }
       }
     }

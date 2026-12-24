@@ -41,16 +41,34 @@ export function showOverlay(marks, durationMs = 7000) {
 
 // Render overlay marks to a PNG for testing (no window shown).
 export function overlaySelftest(marks, outPng) {
+  return runSelftest('overlay.ps1', encode({ marks, selftest: outPng }), outPng)
+}
+
+function runSelftest(script, payload, outPng, timeoutMs = 30000) {
   return new Promise((resolve) => {
+    let child = null
+    let settled = false
+    let timer = null
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    timer = setTimeout(() => {
+      try { child?.kill() } catch {}
+      finish(false)
+    }, timeoutMs)
+    timer.unref?.()
     try {
-      const child = spawn(powershellPath(), psArgs('overlay.ps1', encode({ marks, selftest: outPng })), {
+      child = spawn(powershellPath(), psArgs(script, payload), {
         stdio: 'ignore',
         windowsHide: true,
       })
-      child.on('error', () => resolve(false))
-      child.on('exit', (code) => resolve(code === 0 && existsSync(outPng)))
+      child.on('error', () => finish(false))
+      child.on('exit', (code) => finish(code === 0 && existsSync(outPng)))
     } catch {
-      resolve(false)
+      finish(false)
     }
   })
 }
@@ -58,11 +76,13 @@ export function overlaySelftest(marks, outPng) {
 // Show the approval panel and resolve allowed | denied | timeout | cancelled | error.
 export function askPanel(payload, signal) {
   return new Promise((resolve) => {
-    let child
+    let child = null
     let settled = false
+    let watchdog = null
     const done = (value) => {
       if (settled) return
       settled = true
+      clearTimeout(watchdog)
       try { signal?.removeEventListener?.('abort', onAbort) } catch {}
       resolve(value)
     }
@@ -81,6 +101,15 @@ export function askPanel(payload, signal) {
       done('error')
       return
     }
+    // JS-side watchdog in case approval.ps1 hangs before its own timer can
+    // exit (deadlocked WinForms loop, broken pipe, etc.). Give it a small
+    // grace period beyond the panel's internal timeout.
+    const timeoutMs = Math.max(1000, Number(payload?.timeoutMs) || 24000)
+    watchdog = setTimeout(() => {
+      try { child?.kill() } catch {}
+      done('timeout')
+    }, timeoutMs + 5000)
+    watchdog.unref?.()
     try { signal?.addEventListener?.('abort', onAbort, { once: true }) } catch {}
     child.on('error', () => done('error'))
     child.on('exit', (code) => {
@@ -90,16 +119,5 @@ export function askPanel(payload, signal) {
 }
 
 export function approvalSelftest(payload, outPng) {
-  return new Promise((resolve) => {
-    try {
-      const child = spawn(powershellPath(), psArgs('approval.ps1', encode({ ...payload, selftest: outPng })), {
-        stdio: 'ignore',
-        windowsHide: true,
-      })
-      child.on('error', () => resolve(false))
-      child.on('exit', (code) => resolve(code === 0 && existsSync(outPng)))
-    } catch {
-      resolve(false)
-    }
-  })
+  return runSelftest('approval.ps1', encode({ ...payload, selftest: outPng }), outPng)
 }

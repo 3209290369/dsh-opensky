@@ -364,26 +364,18 @@ test('guard snapshots drop automation ids of sensitive fields but keep normal id
   assert.equal(snap.items[1].automationId, 'btnSend')
 })
 
-test('browser typeRef empty-value Backspace failure is marked ambiguousInput', async () => {
+test('browser typeRef evaluation failure is marked ambiguousInput', async () => {
   const b = Object.create(BrowserCDP.prototype)
   b.resolveRef = () => ({})
-  b._focusRef = async () => {}
-  b.cdp = async (method, params) => {
-    if (params?.type === 'keyUp') throw Error('CDP timeout: Input.dispatchKeyEvent')
-    return {}
-  }
+  b.rawEvaluate = async () => { throw Error('CDP timeout: Runtime.evaluate') }
   await assert.rejects(() => b.typeRef('b1_1', ''), (e) => e.ambiguousInput === true)
 })
 
-test('browser typeRef insertText and clickRef mouse dispatch failures are marked ambiguousInput', async () => {
+test('browser typeRef and clickRef dispatch failures are marked ambiguousInput', async () => {
   const b = Object.create(BrowserCDP.prototype)
   b.resolveRef = () => ({})
-  b._focusRef = async () => {}
+  b.rawEvaluate = async () => { throw Error('CDP timeout: Runtime.evaluate') }
   b._refRect = async () => ({ x: 10, y: 10 })
-  b.cdp = async (method, params) => {
-    if (method === 'Input.insertText') throw Error('CDP timeout: Input.insertText')
-    return {}
-  }
   await assert.rejects(() => b.typeRef('b1_1', 'hello'), (e) => e.ambiguousInput === true)
   b.cdp = async (method, params) => {
     if (params?.type === 'mouseReleased') throw Error('CDP timeout: Input.dispatchMouseEvent')
@@ -1257,22 +1249,22 @@ test('numberStep rejects show-numbers targets after the observation changes', ()
   assert.throws(() => guard.numberStep(1), /screen changed/i)
   assert.equal(guard.numbers, null)
 })
-test('browser typeRef with empty text deletes the selected field value via Backspace', async () => {
-  const calls = []
+test('browser typeRef replaces and clears through one atomic page evaluate', async () => {
+  const expressions = []
+  const cdpCalls = []
   const browser = Object.create(BrowserCDP.prototype)
   browser.resolveRef = () => ({})
-  browser._focusRef = async () => ({ cleared: true })
-  browser.cdp = async (method, params) => { calls.push({ method, params }) }
+  browser.rawEvaluate = async (expr) => {
+    expressions.push(expr)
+    return { ok: true, editable: true, active: true, inserted: true }
+  }
+  browser.cdp = async (...args) => { cdpCalls.push(args) }
   await browser.typeRef('r1', '')
-  assert.deepEqual(calls.map((c) => c.method), ['Input.dispatchKeyEvent', 'Input.dispatchKeyEvent'])
-  assert.equal(calls[0].params.type, 'keyDown')
-  assert.equal(calls[0].params.key, 'Backspace')
-  assert.equal(calls[1].params.type, 'keyUp')
-  calls.length = 0
   await browser.typeRef('r1', 'hello')
-  assert.equal(calls.length, 1)
-  assert.equal(calls[0].method, 'Input.insertText')
-  assert.equal(calls[0].params.text, 'hello')
+  assert.equal(expressions.length, 2)
+  assert.match(expressions[0], /const wanted = "";/)
+  assert.match(expressions[1], /const wanted = "hello";/)
+  assert.equal(cdpCalls.length, 0, 'typeRef must not send separate Input.insertText/Backspace commands')
 })
 test('rich replay resolves recorded CDP clicks DOM-first and keeps the recorded role', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'wf-cdp-click-'))
@@ -1547,8 +1539,9 @@ test('reflectBatch does not report NoVisibleChange when pixel mark evidence is u
 
 test('browser DOM focus rejects read-only fields', async () => {
   const browser = Object.create(BrowserCDP.prototype)
+  browser.resolveRef = () => ({})
   browser.rawEvaluate = async () => ({ readonly: true })
-  await assert.rejects(() => browser._focusRef('r1'), /read-only/)
+  await assert.rejects(() => browser.typeRef('r1', 'x'), /read-only/)
 })
 
 test('open validates quoted absolute paths and a cancelled driver never serves stale cached info', async () => {
@@ -1574,6 +1567,16 @@ test('formatControls assigns gap ids without colliding with explicit ids later i
   assert.match(text, /^#2 NoId /)
   assert.match(text, /; #1 ExplicitOne /)
   assert.match(text, /; #3 NoIdTwo \(/)
+})
+
+test('formatControls ignores padded string ids like mapControls does', () => {
+  const runner = Object.create(LiveRunner.prototype)
+  const text = runner.formatControls([
+    { id: ' 1 ', name: 'Padded', role: 'button', x: 10, y: 10, w: 20, h: 20 },
+    { id: 1, name: 'RealOne', role: 'button', x: 50, y: 10, w: 20, h: 20 },
+  ])
+  assert.match(text, /^#2 Padded /)
+  assert.match(text, /; #1 RealOne /)
 })
 
 test('Engine.type chunks do not split UTF-16 surrogate pairs at the 40-unit boundary', async () => {
@@ -1911,15 +1914,19 @@ test('ambiguous CDP press failure does not fall back to the OS keyboard and dupl
 
 test('BrowserCDP.pressShortcut marks failed input dispatch as ambiguousInput', async () => {
   const browser = new BrowserCDP({})
-  browser.rawEvaluate = async () => ({ sensitive: false })
+  browser.rawEvaluate = async (expr) => {
+    const id = /const id = "([^"]+)"/.exec(expr)?.[1]
+    return expr.includes('window.addEventListener')
+      ? { sensitive: false, guardId: id }
+      : { blocked: null }
+  }
   browser.cdp = async () => { throw Error('CDP WebSocket timeout') }
   await assert.rejects(() => browser.pressShortcut('a'), (e) => e?.ambiguousInput === true)
 })
 
-test('BrowserCDP.typeActive marks a failed insertText as ambiguousInput', async () => {
+test('BrowserCDP.typeActive marks a failed page evaluate as ambiguousInput', async () => {
   const browser = new BrowserCDP({})
-  browser.rawEvaluate = async () => ({ ok: true })
-  browser.cdp = async () => { throw Error('CDP WebSocket timeout') }
+  browser.rawEvaluate = async () => { throw Error('CDP WebSocket timeout') }
   await assert.rejects(() => browser.typeActive('hello'), (e) => e?.ambiguousInput === true)
 })
 
@@ -2028,7 +2035,7 @@ test('afterMark still reports a mid-action window switch when diffMark is lost',
   assert.equal(guard.focusBefore, null)
 })
 
-test('afterMark falls back to frame compare when the in-memory mark is lost', async () => {
+test('afterMark ignores a passed before.frame when the in-memory mark is lost', async () => {
   let compared = 0
   const driver = {
     foreground: async () => ({ hwnd: '100', title: 'App', rect: [0, 0, 1000, 1000] }),
@@ -2047,9 +2054,10 @@ test('afterMark falls back to frame compare when the in-memory mark is lost', as
     app: { hwnd: '100' },
   }
   const out = await guard.after(step, before, { actedAt: 900 })
-  assert.equal(compared, 1)
-  assert.equal(out.changed, true)
-  assert.equal(out.status, 'changed')
+  assert.equal(compared, 0, 'mark verification never captures a before frame; do not diff a stale/impossible one')
+  assert.equal(out.changed, false)
+  assert.equal(out.status, 'skipped')
+  assert.equal(guard.unverified, true)
 })
 
 test('afterMark marks verification unverified when the mark is lost and no frame fallback exists', async () => {
@@ -2186,8 +2194,12 @@ test('guard signature distinguishes browser refs, browser text and window bindin
 
 test('win-host scan and snapshot reuse bind the measured foreground hwnd and JPEG options', () => {
   const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
-  assert.match(src, /function Get-NumberedItems\(\[int\]\$maxItems, \$cap = \$null, \[long\]\$hwnd = 0, \[long\[\]\]\$extraHwnds = @\(\)\)/)
-  assert.match(src, /foreach \(\$it in \(Uia-Items 300 64 \$lh\)\)/)
+  assert.match(src, /function Get-NumberedItems\(\[int\]\$maxItems, \$cap = \$null, \[long\]\$hwnd = 0, \[long\[\]\]\$extraHwnds = @\(\), \[switch\]\$Prewarm, \[int\]\$ScanCap = 0\)/)
+  assert.match(src, /if \(\$ScanCap -le 0\) \{ \$ScanCap = \[Math\]::Min\(\$scanCapLimit, \[Math\]::Max\(12, \$maxItems \+ 10\)\) \}/)
+  assert.match(src, /\$scan = if \(\$Prewarm\) \{ Uia-Items 300 \$ScanCap \$lh -Prewarm -BudgetMs 900 \} else \{ Uia-Items 300 \$ScanCap \$lh \}\s*\$scanItems = @\(\$scan\)\s*if \(\$scanItems\.Count -ge \$ScanCap\) \{ \$hitCap = \$true \}\s*\$filtered = \[OSK\]::FilterVisibleItems\(\$scanItems, \$bx, \$by, \$bw, \$bh, \$lh, \[bool\]\$multiOwner\)\s*if \(\$filtered\.Count -gt 0\) \{ \$raw\.AddRange\(\$filtered\) \}/)
+  assert.match(src, /if \(-not \$Prewarm -and \$ScanCap -lt \$scanCapLimit -and \$out\.Count -lt \$maxItems -and \$hitCap\) \{\s*return \(Get-NumberedItems \$maxItems \$cap \$hwnd \$extraHwnds -ScanCap \$scanCapLimit\)/)
+  assert.match(src, /\$prefiltered = \(-not \$multiOwner -and \[long\]\$hwnd -ne 0\)/)
+  assert.match(src, /\$out = \[OSK\]::BuildNumberedItems\(\$raw, \$maxItems, \$bx, \$by, \$bw, \$bh, \[long\]\$hwnd, \[bool\]\$prefiltered\)/)
   assert.match(src, /if \(\$explicitMon -and \(\$mraw -eq 'primary' -or \$mraw -eq 'main'\)\) \{\s*try \{\s*\$fgMon = Resolve-MonitorSpec 'fg' \$fgSnap\s*if \(\[int\]\$fgMon\.index -eq \[int\]\$mon\.index\) \{ \$skipPrimaryExtras = \$true \}/)
   assert.match(src, /if \(\$explicitMon -and -not \$skipPrimaryExtras\) \{\s*try \{\s*\$extraHwnds = @\(\[OSK\]::WindowsInRect/)
   assert.match(src, /public static bool PointVisibleFromWindow\(long hwnd, int px, int py\)/)
@@ -2199,19 +2211,19 @@ test('win-host scan and snapshot reuse bind the measured foreground hwnd and JPE
   assert.match(src, /IsCloakedWindow\(hw\) \|\| IsClickThrough\(hw\) \|\| IsFallbackTransparent\(hw\)/)
   assert.match(src, /public static long WindowAt\(int x, int y\)/)
   assert.match(src, /public static bool PointVisibleFromWindow\(long hwnd, int px, int py\) \{\s*if \(hwnd == 0\) return true;\s*try \{\s*return WindowAt\(px, py\) == hwnd;/)
-  assert.match(src, /\$isVisible = \[OSK\]::PointVisibleFromWindow\(\$lh, \$cx, \$cy\)/)
+  assert.match(src, /bool visible = true;\s*try \{ visible = PointVisibleFromWindow\(hwnd, cx, cy\); \} catch \{ visible = false; \}/)
   assert.match(src, /IsClickThrough\(hw\)/)
   assert.match(src, /DwmGetWindowAttribute\(hwnd, 14, out cloaked, 4\)/)
   assert.match(src, /if \(outH\.Count > 8\) \{/)
   assert.doesNotMatch(src, /found\.Count > 4/, 'visible helper windows are no longer capped at four')
   assert.match(src, /'windowat' \{/)
-  assert.match(src, /window = if \(\$null -ne \$it\.targetWindow\) \{ \[long\]\$it\.targetWindow \} else \{ \[long\]\$hwnd \}/)
-  assert.match(src, /targetWindow -NotePropertyValue \(\[long\]\$lh\)/)
+  assert.match(src, /\$ow = \$it\.TargetWindowOr\(\[long\]\$hwnd\)/)
+  assert.match(src, /if \(multiOwner\) it\.SetTargetWindow\(hwnd\);/)
   assert.match(src, /\$groups = @\{\}/)
   assert.match(src, /\$inter = New-Object System\.Collections\.ArrayList/)
   assert.match(src, /if \(\$inter\.Count -gt 0\) \{ \$raw = \$inter \}/)
-  assert.match(src, /if \(-not \$isAuto -and \$null -eq \$picked\) \{\s*\$cnt = @\(\$mons\)\.Count/)
-  assert.match(src, /throw "Invalid monitor '\$raw': this PC has \$cnt \$word/)
+  assert.match(src, /if \(!isAuto && picked == null\) \{\s*int cnt = mons\.Count;/)
+  assert.match(src, /throw new Exception\("Invalid monitor '" \+ raw \+ "': this PC has " \+ cnt \+ " " \+ word \+ "; use 1-" \+ cnt \+ ", 'primary', 'all' or 'auto'\."\)/)
   assert.match(src, /\$items = @\(Get-NumberedItems 30 \$cap \(\[long\]\$fgSnap\.hwnd\) \$extraHwnds\)/)
   assert.match(src, /public static long\[\] WindowsInRect\(int x, int y, int w, int h\)/)
   assert.match(src, /\[string\]\$reuse\.maxEdge -eq "\$maxEdge"/)
@@ -2220,6 +2232,12 @@ test('win-host scan and snapshot reuse bind the measured foreground hwnd and JPE
   assert.match(src, /if \(\$fgPid -gt 0 -and \$fhPid -gt 0 -and \$fgPid -ne \$fhPid\) \{ return \$null \}/)
   assert.match(src, /field = \(Get-FocusedFieldInfo \$hwnd\)/)
   assert.match(src, /\$field = Get-FocusedFieldInfo \$hwnd/)
+})
+
+test('win-host warm action prewarms capture and scan without consuming the cold-scan budget', () => {
+  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  assert.match(src, /if \(uiaWarmed \|\| prewarm\) budget = budgetMs; else uiaWarmed = true;/)
+  assert.match(src, /'warm' \{[\s\S]{0,1800}Get-NumberedItems 30 \$null \(\[long\]\$fg\.hwnd\) @\(\) -Prewarm[\s\S]{0,700}SnapPendingHashes\(\)[\s\S]{0,260}SnapPendingJpeg\(900, 68/)
 })
 
 test('guard UIA refresh/scan binds the scan to the measured foreground window', async () => {
@@ -2258,13 +2276,13 @@ test('win-host focused-field password label heuristic excludes document nodes', 
   const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
   assert.doesNotMatch(src, /-not \$isPass -and \(\$role -eq 'edit' -or \$role -eq 'document'\)/)
   assert.match(src, /-not \$isPass -and \(\$role -eq 'edit' -or \$role -eq 'combobox'\)/)
-  // UIA item and focus reports share one expanded sensitive-field heuristic.
+  // UIA item formatting and focus reports share one expanded sensitive-field heuristic.
   assert.match(src, /function Test-SensitiveField\(\[string\]\$aid, \[string\]\$label\)/)
-  assert.match(src, /Test-SensitiveField \$autoId \$name/)
+  assert.match(src, /return \[OSK\]::IsSensitiveField\(\$aid, \$label\)/)
   assert.match(src, /Test-SensitiveField \$aid \$name/)
   assert.match(src, /card\\s\*number/)
   // Sensitive field automation ids never leave the host process.
-  assert.match(src, /automationId = \$\(if \(\$sensitive\) \{ '' \} else \{ \$autoId \}\)/)
+  assert.match(src, /item\.automationId = sensitive \? "" : autoId;/)
   assert.match(src, /automationId = \$\(if \(\$isPass\) \{ '' \} else \{ \$aid \}\)/)
 })
 

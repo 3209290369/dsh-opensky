@@ -109,6 +109,7 @@ export class RoundHistory {
       initialObsId: first?.obsId || null,
       systemMessage: null,
       initialMessage: null,
+      initialOmitted: false,
       baseUserText: '',
     }
   }
@@ -312,8 +313,12 @@ export class RoundHistory {
     const groups = memory.groups || []
     let selected = groups.slice(-this.workingMemoryRounds)
     const weightOf = () => {
-      const omitted = groups.length >= this.workingMemoryRounds || groups.length > selected.length
-      let weight = memory.baseUserText.length + memory.summary.length + (omitted ? 0 : MEMORY_IMAGE_WEIGHT)
+      const omitted = memory.initialOmitted === true ||
+        groups.length >= this.workingMemoryRounds || groups.length > selected.length
+      // Once the initial screenshot is dropped, only the goal line stays in the
+      // initial message, so weigh the trimmed text instead of the full first-frame hints.
+      const baseLen = omitted && memory.goalText ? memory.goalText.length : memory.baseUserText.length
+      let weight = baseLen + memory.summary.length + (omitted ? 0 : MEMORY_IMAGE_WEIGHT)
       for (const g of selected) weight += this.memoryMessageWeight(g.messages)
       return weight
     }
@@ -360,12 +365,27 @@ export class RoundHistory {
       olderRecords = olderOf()
       if (olderRecords.length && (!memory.summary || olderRecords.at(-1).round > memory.summaryAtRound)) {
         this.applyMemorySummary(memory, olderRecords, { selected, currentRound, olderRecords, overLimit: true, periodic })
+      } else if (memory.summary) {
+        // The summary itself pushed the context over budget, so the working
+        // window shrank again without a new summarized record. Refresh the
+        // footer count so "Last N round(s) stay verbatim" matches selection.
+        memory.summary = this.buildMemorySummary(memory, memory.summaryRecords, {
+          workingRounds: selected.length,
+          currentRound,
+          olderRounds: olderRecords.map((r) => r.round),
+        })
+        memory.summaryOlderRounds = olderRecords.map((r) => r.round)
       }
     }
-    const omittedInitial = groups.length >= this.workingMemoryRounds || groups.length > selected.length
+    const omittedInitial = memory.initialOmitted === true ||
+      groups.length >= this.workingMemoryRounds || groups.length > selected.length
+    if (omittedInitial) memory.initialOmitted = true
     // Keep the base goal + summary in the initial user message (no mid-stream
-    // system/user role injection that some providers reject).
-    const text = memory.summary ? `${memory.baseUserText}\n\n---\n${memory.summary}` : memory.baseUserText
+    // system/user role injection that some providers reject). Once the initial
+    // screenshot is gone, its controls/app-card/DOM hints describe a stale frame
+    // and stay out of context too; the goal line remains.
+    const baseText = omittedInitial && memory.goalText ? memory.goalText : memory.baseUserText
+    const text = memory.summary ? `${baseText}\n\n---\n${memory.summary}` : baseText
     const content = [{ type: 'text', text }]
     if (!omittedInitial && memory.initialRef) content.push({ type: 'image', attachment: memory.initialRef })
     memory.initialMessage.content = content
@@ -373,7 +393,9 @@ export class RoundHistory {
     for (const g of selected) rendered.push(...g.messages)
     messages.splice(0, messages.length, ...rendered)
     // Records retain milestones; complete tool arguments and frame references
-    // outside the maximum working window can never be selected again.
-    if (groups.length > this.workingMemoryRounds) groups.splice(0, groups.length - this.workingMemoryRounds)
+    // outside the maximum working window can never be selected again. Budget
+    // trimming may shrink `selected` below `workingMemoryRounds`; keep only the
+    // groups that were actually selected so dropped rounds stay dropped.
+    if (groups.length > selected.length) groups.splice(0, groups.length - selected.length)
   }
 }

@@ -27,7 +27,7 @@ test('numbered, plain and polling paths reject the same bad UIA rows and redact 
   const poll = await g.scanItems()
   for (const { items } of [numbered, plain, poll]) {
     assert.equal(items.length, 2)
-    assert.deepEqual([items[0].x, items[0].y], [519, 325])
+    assert.deepEqual([items[0].x, items[0].y], [519, 324])
     assert.doesNotMatch(JSON.stringify(items), /hidden|secret/)
   }
   assert.equal(g.observation, plain)
@@ -192,6 +192,27 @@ test('settling checks the requested monitor until two samples match and stops du
   const wait = runner.waitScreenSettled({ signal: c.signal })
   c.abort()
   await assert.rejects(wait, { name: 'AbortError' })
+})
+
+test('a settled lightweight screen sample is offered to the next snapshot exactly once', async () => {
+  const requests = []
+  const sampleArgs = []
+  const driver = {
+    async settleSample(monitor, crop) { sampleArgs.push([monitor, crop]); return 'stable' },
+    async snap(req) { requests.push(req); return { jpeg: Buffer.from('frame'), items: [] } },
+  }
+  const runner = makeRunner(driver, null)
+  runner.liveSettleMs = 1
+  await runner.waitScreenSettled()
+  assert.deepEqual(sampleArgs[0], ['auto', 'auto'], 'settling samples the same auto crop the snapshot requests')
+  await runner.captureFrame()
+  await runner.captureFrame()
+  assert.equal(requests[0].reuseSample, true)
+  assert.equal(requests[1].reuseSample, undefined)
+  runner._settleSampleReuse = true
+  await runner.waitScreenSettled({ skip: true })
+  await runner.captureFrame()
+  assert.equal(requests[2].reuseSample, undefined)
 })
 
 import { WindowsDriver } from '../driver.js'
@@ -379,6 +400,124 @@ test('history counts long tool arguments, keeps complete pairs and clears failed
   assert.equal(messages[3].toolCallId, 'call-2')
   assert.match(messages[1].content[0].text, /never submit/)
   assert.doesNotMatch(memory.summary, /obs_previous|Editor|xxxx/)
+})
+
+test('memory budget trimming drops unselected rounds from the working window permanently', () => {
+  const history = new RoundHistory({ workingMemoryRounds: 4, memorySummaryEvery: 3, memoryMaxChars: 1500 }, () => {})
+  const memory = history.createMemory('Goal', { fg })
+  memory.baseUserText = 'Goal'
+  memory.systemMessage = { role: 'system', content: [] }
+  memory.initialMessage = { role: 'user', content: [] }
+  for (let round = 1; round <= 4; round++) {
+    history.recordMemoryRound(memory, {
+      round,
+      groupMessages: [
+        { role: 'assistant', content: [{ type: 'text', text: `round-${round}-` + 'x'.repeat(700) }] },
+        { role: 'tool', toolCallId: `call-${round}`, content: [{ type: 'text', text: `result-${round}` }] },
+      ],
+    })
+  }
+  const messages = []
+  history.prepareMemoryMessages(messages, memory, 5)
+  const kept = memory.groups.map((g) => g.round)
+  assert.ok(kept.length >= 1 && kept.length < 4, `budget trimming should shrink the working window (got ${kept.length})`)
+  assert.deepEqual(
+    messages.filter((m) => m.role === 'assistant').map((m) => m.content[0].text.match(/^round-(\d+)-/)?.[1]),
+    kept.map(String),
+  )
+  const dropped = [1, 2, 3, 4].filter((r) => !kept.includes(r))
+  assert.ok(dropped.length > 0)
+
+  history.recordMemoryRound(memory, {
+    round: 5,
+    groupMessages: [{ role: 'assistant', content: [{ type: 'text', text: 'round-5-' + 'y'.repeat(100) }] }],
+  })
+  messages.length = 0
+  history.prepareMemoryMessages(messages, memory, 6)
+  const roundsAfter = memory.groups.map((g) => g.round)
+  assert.ok(roundsAfter.every((r) => !dropped.includes(r)), `dropped rounds resurfaced: ${roundsAfter}`)
+  const renderedTexts = messages.filter((m) => m.role === 'assistant').map((m) => m.content[0].text)
+  for (const r of dropped) {
+    assert.ok(!renderedTexts.some((t) => t.startsWith(`round-${r}-`)), `round ${r} must not be rendered again`)
+  }
+})
+
+
+test('memory budget trimming does not resurrect the initial screenshot after groups are pruned', () => {
+  const history = new RoundHistory({ workingMemoryRounds: 4, memorySummaryEvery: 99, memoryMaxChars: 4000 }, () => {})
+  const memory = history.createMemory('Goal', { fg, ref: 'img_initial' })
+  memory.baseUserText = 'Goal'
+  memory.systemMessage = { role: 'system', content: [] }
+  memory.initialMessage = { role: 'user', content: [] }
+  for (let round = 1; round <= 4; round++) {
+    const heavy = round <= 2
+    // The two oldest rounds carry huge tool arguments (counted toward the
+    // budget but clipped out of the summary); the two newest are tiny.
+    history.recordMemoryRound(memory, {
+      round,
+      groupMessages: [
+        { role: 'assistant', content: [heavy
+          ? { type: 'tool-call', id: `call-${round}`, name: 'desktop', arguments: 'x'.repeat(4050) }
+          : { type: 'text', text: `round-${round}-` + 'x'.repeat(40) }] },
+        { role: 'tool', toolCallId: `call-${round}`, content: [{ type: 'text', text: `result-${round}` }] },
+      ],
+    })
+  }
+  const messages = []
+  history.prepareMemoryMessages(messages, memory, 5)
+  assert.equal(memory.groups.length, 2, 'budget trimming should keep only the two small rounds')
+  assert.equal(memory.initialOmitted, true)
+  assert.equal(messages[1].content.some((b) => b.type === 'image'), false, 'initial screenshot omitted once the working window shrinks')
+  history.recordMemoryRound(memory, {
+    round: 5,
+    groupMessages: [{ role: 'assistant', content: [{ type: 'text', text: 'round-5-' + 'y'.repeat(40) }] }],
+  })
+  messages.length = 0
+  history.prepareMemoryMessages(messages, memory, 6)
+  assert.equal(messages[1].content.some((b) => b.type === 'image'), false, 'initial screenshot must not return after budget trimming')
+  assert.equal(memory.initialMessage.content.some((b) => b.type === 'image'), false)
+})
+
+test('omitting the initial screenshot drops its stale controls and shortcut hints from the initial message', () => {
+  const history = new RoundHistory({ workingMemoryRounds: 2, memorySummaryEvery: 99 }, () => {})
+  const memory = history.createMemory('do it', { fg, ref: 'img_initial' })
+  memory.baseUserText = 'Goal: do it\n\nNamed controls: stale first controls\n\nApp shortcuts: stale first keys'
+  memory.goalText = 'Goal: do it'
+  memory.systemMessage = { role: 'system', content: [] }
+  memory.initialMessage = { role: 'user', content: [] }
+  for (let round = 1; round <= 2; round++) {
+    history.recordMemoryRound(memory, {
+      round,
+      groupMessages: [{ role: 'assistant', content: [{ type: 'text', text: `round-${round}` }] }],
+    })
+  }
+  const messages = []
+  history.prepareMemoryMessages(messages, memory, 3)
+  assert.equal(memory.initialOmitted, true)
+  assert.equal(messages[1].content[0].text, 'Goal: do it')
+  assert.doesNotMatch(messages[1].content[0].text, /stale first controls|stale first keys/)
+})
+
+test('memory summary footer reflects the working window after the summary triggers another trim', () => {
+  const history = new RoundHistory({ workingMemoryRounds: 4, memorySummaryEvery: 2, memoryMaxChars: 2600 }, () => {})
+  const memory = history.createMemory('Goal', { fg, ref: 'img_initial' })
+  memory.baseUserText = 'Goal'
+  memory.systemMessage = { role: 'system', content: [] }
+  memory.initialMessage = { role: 'user', content: [] }
+  for (let round = 1; round <= 2; round++) {
+    history.recordMemoryRound(memory, {
+      round,
+      groupMessages: [
+        { role: 'assistant', content: [{ type: 'text', text: `round-${round}-` + 'x'.repeat(260) }] },
+        { role: 'tool', toolCallId: `call-${round}`, content: [{ type: 'text', text: `result-${round}` }] },
+      ],
+    })
+  }
+  const messages = []
+  history.prepareMemoryMessages(messages, memory, 3)
+  assert.equal(memory.groups.length, 1, 'the summary itself should push the context over budget and trim one round')
+  assert.match(memory.summary, /Last 1 round\(s\) stay verbatim/)
+  assert.doesNotMatch(memory.summary, /Last 2 round\(s\) stay verbatim/)
 })
 
 

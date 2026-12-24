@@ -17,7 +17,8 @@ public static class AP {
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 }
 '@
-Add-Type -TypeDefinition $cs
+. (Join-Path $PSScriptRoot 'powershell-type-cache.ps1')
+Add-CachedType -Source $cs -Name 'approval'
 [void][AP]::SetProcessDPIAware()
 
 $data = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Payload)) | ConvertFrom-Json
@@ -190,6 +191,7 @@ $form.Controls.Add($btnAllow)
 $form.AcceptButton = $btnCancel
 $form.CancelButton = $btnCancel
 
+$script:shownSeconds = -1
 function Update-Countdown {
   $leftMs = $timeoutMs - ([DateTime]::UtcNow - $started).TotalMilliseconds
   if ($leftMs -le 0) {
@@ -197,7 +199,11 @@ function Update-Countdown {
     try { $form.Close() } catch {}
     return
   }
-  $lblCount.Text = ("{0} 秒后自动取消" -f [Math]::Ceiling($leftMs / 1000))
+  $sec = [Math]::Ceiling($leftMs / 1000)
+  if ($sec -ne $script:shownSeconds) {
+    $script:shownSeconds = $sec
+    $lblCount.Text = ("{0} 秒后自动取消" -f $sec)
+  }
 }
 Update-Countdown
 $timer = New-Object System.Windows.Forms.Timer

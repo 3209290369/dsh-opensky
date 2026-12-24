@@ -2,7 +2,7 @@
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { shortcut, CURSOR_TARGET, markCursorTarget } from './shortcuts.js'
-import { effects } from './cost.js'
+import { effects, isOpenPath } from './cost.js'
 
 export const folders = ['desktop', 'downloads', 'documents', 'pictures', 'videos']
 export const windowsApps = ['edge', 'word', 'excel', 'vscode', 'whatsapp', 'teams', 'doubao']
@@ -393,8 +393,10 @@ export function validate(steps, { allowInternalItem = false } = {}) {
       throw Error(`Invalid item at ${at}: internal control data is not accepted from tool input`)
     const { action: a, x, y, w, h } = s
     if (typeof s.text === 'number') s.text = String(s.text)
-    if (s.text !== undefined && (typeof s.text !== 'string' || s.text.length > 5000))
-      throw Error(`Invalid text at ${at}: "text" must be a string`)
+    if (s.text !== undefined) {
+      if (typeof s.text !== 'string') throw Error(`Invalid text at ${at}: "text" must be a string`)
+      if (s.text.length > 5000) throw Error(`Invalid text at ${at}: "text" is too long`)
+    }
     // `type` with browser_text targets a DOM field; empty text means "clear
     // the field" (the CDP typeRef path selects all and presses Backspace).
     const browserFieldType = a === 'type' && (
@@ -406,7 +408,6 @@ export function validate(steps, { allowInternalItem = false } = {}) {
       throw Error(`Invalid text at ${at}: this action needs a non-empty "text" string`)
     if (a === 'setValue' && typeof s.text !== 'string')
       throw Error(`Invalid text at ${at}: setValue needs a "text" string (empty clears the field)`)
-    if (a === 'type' && s.text.length > 5000) throw Error(`Invalid text at ${at}: too long`)
     if (a === 'open') {
       const raw = s.text.trim()
       if (/^https?:\/\//i.test(raw)) {
@@ -415,7 +416,7 @@ export function validate(steps, { allowInternalItem = false } = {}) {
         if (/[\u0000-\u001f\u007f"]/.test(raw)) throw Error('Invalid URL: quotes and control characters are not allowed')
         s.text = raw
       }
-      else if (/^(?:[a-zA-Z]:[\\/]|\\\\)/.test(raw)) {
+      else if (isOpenPath(raw)) {
         // Non-executable paths are opened through `cmd /c start "" "<path>"`;
         // quotes or control characters could break out of the quoting.
         if (/[\u0000-\u001f\u007f"]/.test(raw)) throw Error('Invalid path: quotes and control characters are not allowed')

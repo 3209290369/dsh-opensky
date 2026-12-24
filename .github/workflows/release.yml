@@ -7,19 +7,34 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm run test:offline
   archive:
+    needs: test
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - name: Build archive packages
         run: |
           VERSION="$(node -p "require('./package.json').version")"
+          if [[ "$GITHUB_REF_TYPE" != tag || "$GITHUB_REF_NAME" != "v${VERSION}" ]]; then
+            echo "::error::Select the v${VERSION} tag when running this workflow."
+            exit 1
+          fi
           PREFIX="dsh-opensky-${VERSION}"
           git archive --format=tar.gz --prefix="${PREFIX}/" -o "${PREFIX}.tar.gz" HEAD
           npm pack
@@ -31,7 +46,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "v${VERSION}" >/dev/null 2>&1 || \
-            gh release create "v${VERSION}" --title "dsh-opensky v${VERSION}" --notes "dsh-opensky v${VERSION}"
+            gh release create "v${VERSION}" --verify-tag --title "dsh-opensky v${VERSION}" --notes "dsh-opensky v${VERSION}"
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}

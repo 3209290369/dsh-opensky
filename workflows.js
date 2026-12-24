@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { local, maxSteps, validate, withoutCommandPrefix } from './commands.js'
 import { CURSOR_TARGET, markCursorTarget } from './shortcuts.js'
-import { isSensitiveControl } from './policy.js'
+import { isSensitiveControl, isSensitiveFocusField } from './policy.js'
 
 const request = (text) => withoutCommandPrefix(String(text).trim())
 export const managesWorkflows = (text) =>
@@ -240,45 +240,64 @@ function reapStaleWorkflowLock(lock) {
   }
 }
 
-export function acquireWorkflowLock(file) {
+function tryAcquireWorkflowLock(file) {
   const lock = file + '.lock'
+  try {
+    const fd = fs.openSync(lock, 'wx', 0o600)
+    const token = `${process.pid} ${Date.now()} ${randomUUID()}`
+    try { fs.writeSync(fd, token) } finally { fs.closeSync(fd) }
+    return () => {
+      try {
+        // Only release the lock we created. If a stale-lock cleanup removed
+        // ours and another process acquired a fresh one, deleting it here
+        // would let a third writer in concurrently.
+        if (fs.readFileSync(lock, 'utf8') !== token) return
+      } catch { return }
+      try { fs.unlinkSync(lock) } catch {}
+    }
+  } catch (e) {
+    if (e?.code !== 'EEXIST') throw e
+  }
+  try {
+    const st = fs.statSync(lock)
+    if (Date.now() - st.mtimeMs > WORKFLOW_LOCK_STALE_MS) reapStaleWorkflowLock(lock)
+  } catch {
+    // Lock disappeared or is inaccessible: let the caller re-check its deadline
+    // and retry without busy-looping.
+  }
+  return null
+}
+
+// Synchronous variant kept for the exported draft/management compatibility API.
+// Runtime paths use withWorkflowLock() so waiting never blocks the event loop.
+export function acquireWorkflowLock(file) {
   const deadline = Date.now() + WORKFLOW_LOCK_WAIT_MS
   for (;;) {
-    try {
-      const fd = fs.openSync(lock, 'wx', 0o600)
-      const token = `${process.pid} ${Date.now()} ${randomUUID()}`
-      try { fs.writeSync(fd, token) } finally { fs.closeSync(fd) }
-      return () => {
-        try {
-          // Only release the lock we created. If a stale-lock cleanup removed
-          // ours and another process acquired a fresh one, deleting it here
-          // would let a third writer in concurrently.
-          if (fs.readFileSync(lock, 'utf8') !== token) return
-        } catch { return }
-        try { fs.unlinkSync(lock) } catch {}
-      }
-    } catch (e) {
-      if (e?.code !== 'EEXIST') throw e
-      try {
-        const st = fs.statSync(lock)
-        if (Date.now() - st.mtimeMs > WORKFLOW_LOCK_STALE_MS) reapStaleWorkflowLock(lock)
-      } catch (e) {
-        if (e?.message === 'workflows.json is being updated by another process; try again.') throw e
-        // stat failed (lock disappeared or is inaccessible): never busy-loop
-        // without checking the deadline.
-        if (Date.now() >= deadline) throw Error('workflows.json is being updated by another process; try again.')
-        sleepSync(20)
-        continue
-      }
-      if (Date.now() >= deadline) throw Error('workflows.json is being updated by another process; try again.')
-      sleepSync(20)
-    }
+    const release = tryAcquireWorkflowLock(file)
+    if (release) return release
+    if (Date.now() >= deadline) throw Error('workflows.json is being updated by another process; try again.')
+    sleepSync(20)
+  }
+}
+
+async function acquireWorkflowLockAsync(file) {
+  const deadline = Date.now() + WORKFLOW_LOCK_WAIT_MS
+  for (;;) {
+    const release = tryAcquireWorkflowLock(file)
+    if (release) return release
+    if (Date.now() >= deadline) throw Error('workflows.json is being updated by another process; try again.')
+    await new Promise((resolve) => setTimeout(resolve, 20))
   }
 }
 
 function withWorkflowLockSync(file, fn) {
   const release = acquireWorkflowLock(file)
   try { return fn() } finally { release() }
+}
+
+async function withWorkflowLock(file, fn) {
+  const release = await acquireWorkflowLockAsync(file)
+  try { return await fn() } finally { release() }
 }
 
 function save(file, workflows) {
@@ -461,13 +480,7 @@ function deriveExpect(action, step, selector, beforeObs, afterObs, titleAllowed 
 
 function focusFieldSensitive(obs) {
   const field = obs?.focus?.field || obs?.focus || null
-  if (!field || typeof field !== 'object') return false
-  if (field.sensitive === true || field.isPassword === true) return true
-  const role = String(field.role || '').toLowerCase()
-  const type = String(field.type || field.inputType || '').toLowerCase()
-  if (role === 'password' || type === 'password') return true
-  const label = `${field.name || ''} ${field.label || ''} ${field.placeholder || ''} ${field.automationId || field.automation_id || ''}`
-  return /password|passwd|passcode|\bpwd\b|\bpin\b|密码|密碼|口令|验证码|校验码|动态码|安全码|otp|one[- ]?time|verification\s*code|security\s*code|cvv|cvc|card\s*number|credit\s*card|银行卡|信用卡|卡号/i.test(label)
+  return isSensitiveFocusField(field)
 }
 
 export class WorkflowRecorder {
@@ -660,30 +673,54 @@ function uniqueName(workflows, base) {
   return `${stem}-${Date.now().toString(36)}`
 }
 
+function buildSavedWorkflow(fresh, record) {
+  const explicit = record.name ? normName(record.name) : ''
+  const wanted = validName(explicit) ? explicit : `draft-${draftSlug(record.goal)}`
+  const name = uniqueName(fresh, wanted)
+  const cloneStep = (s) => {
+    try { return structuredClone(s) } catch { return JSON.parse(JSON.stringify(s)) }
+  }
+  const saved = {
+    version: 2,
+    name,
+    draft: name !== explicit,
+    goal: String(record.goal ?? '').slice(0, 500),
+    createdAt: record.createdAt || new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    windowTitle: String(record.windowTitle ?? '').slice(0, 96),
+    steps: record.steps.map(cloneStep),
+    fields: fieldsOf(record.steps),
+    ...(record.truncated ? { truncated: true } : {}),
+  }
+  fresh[name] = saved
+  return saved
+}
+
+function validateWorkflowDraft(record) {
+  if (!isRecordedWorkflow(record)) throw Error('Check the workflow draft.')
+}
+
 // Persist a recorded draft into <directory>/workflows.json. Never overwrites an
 // existing workflow: collisions get a numeric suffix and stay marked draft.
 export function saveWorkflowDraft(directory, record) {
-  if (!isRecordedWorkflow(record)) throw Error('Check the workflow draft.')
+  validateWorkflowDraft(record)
   fs.mkdirSync(directory, { recursive: true })
   const file = join(directory, 'workflows.json')
   return withWorkflowLockSync(file, () => {
     const fresh = load(file)
-    const explicit = record.name ? normName(record.name) : ''
-    const wanted = validName(explicit) ? explicit : `draft-${draftSlug(record.goal)}`
-    const name = uniqueName(fresh, wanted)
-    const saved = {
-      version: 2,
-      name,
-      draft: name !== explicit,
-      goal: String(record.goal ?? '').slice(0, 500),
-      createdAt: record.createdAt || new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      windowTitle: String(record.windowTitle ?? '').slice(0, 96),
-      steps: record.steps.map((s) => JSON.parse(JSON.stringify(s))),
-      fields: fieldsOf(record.steps),
-      ...(record.truncated ? { truncated: true } : {}),
-    }
-    fresh[name] = saved
+    const saved = buildSavedWorkflow(fresh, record)
+    save(file, fresh)
+    return saved
+  })
+}
+
+export async function saveWorkflowDraftAsync(directory, record) {
+  validateWorkflowDraft(record)
+  fs.mkdirSync(directory, { recursive: true })
+  const file = join(directory, 'workflows.json')
+  return withWorkflowLock(file, () => {
+    const fresh = load(file)
+    const saved = buildSavedWorkflow(fresh, record)
     save(file, fresh)
     return saved
   })
@@ -1272,7 +1309,7 @@ export async function workflow(text, { directory, voice = false, guard, runStep,
     ? request(text).replace(/[.?!。]+$/u, '').trimEnd()
     : request(text)
   let workflows = load(file)
-  const locked = (fn) => withWorkflowLockSync(file, () => {
+  const locked = (fn) => withWorkflowLock(file, () => {
     workflows = load(file)
     return fn()
   })

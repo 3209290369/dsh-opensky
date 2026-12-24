@@ -13,13 +13,15 @@
 // callers fall back to the existing UIA + screenshot lane transparently.
 import net from 'node:net'
 import tls from 'node:tls'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { normalizeShortcut } from './commands.js'
 import { isSafePasswordKey } from './policy.js'
 
 const DEFAULT_ENDPOINT = 'http://127.0.0.1:9222'
 const TITLE_RE = /\b(google chrome|microsoft edge|chromium|brave)\b/i
 const REF_RE = /^[A-Za-z0-9_]+$/
+const MAX_WS_HEADER = 64 * 1024
+const MAX_WS_MESSAGE = 64 * 1024 * 1024
 export const BROWSER_SCROLL_LIMIT = 3000
 
 function normText(value) {
@@ -157,6 +159,7 @@ function tinyWebSocket(rawUrl, timeoutMs) {
     let buffer = Buffer.alloc(0)
     let fragChunks = []
     let fragOpcode = 0
+    let fragBytes = 0
     let upgraded = false
     let settled = false
     const fail = (err) => {
@@ -167,6 +170,11 @@ function tinyWebSocket(rawUrl, timeoutMs) {
       try { socket.destroy() } catch {}
       fail(Error('CDP WebSocket open timeout'))
     }, timeoutMs)
+    const protocolError = (message) => {
+      clearTimeout(timer)
+      fail(Error(message))
+      try { socket.destroy() } catch {}
+    }
 
     const parseFrames = () => {
       for (;;) {
@@ -175,6 +183,11 @@ function tinyWebSocket(rawUrl, timeoutMs) {
         const fin = (b0 & 0x80) !== 0
         const opcode = b0 & 0x0f
         const masked = (b1 & 0x80) !== 0
+        // RFC 6455: servers must never mask frames sent to a client.
+        if (masked) {
+          protocolError('Masked CDP WebSocket frame')
+          return
+        }
         let len = b1 & 0x7f
         let off = 2
         if (len === 126) {
@@ -183,17 +196,40 @@ function tinyWebSocket(rawUrl, timeoutMs) {
         } else if (len === 127) {
           if (buffer.length < 10) return
           const big = buffer.readBigUInt64BE(2)
-          if (big > 64n * 1024n * 1024n) { socket.destroy(); return }
+          if (big > BigInt(MAX_WS_MESSAGE)) { protocolError('CDP WebSocket message too large'); return }
           len = Number(big); off = 10
         }
-        const maskLen = masked ? 4 : 0
-        if (buffer.length < off + maskLen + len) return
-        const payload = Buffer.from(buffer.subarray(off + maskLen, off + maskLen + len))
-        if (masked) {
-          const mask = buffer.subarray(off, off + 4)
-          for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3]
+        if (opcode >= 0x8) {
+          // RFC 6455: control frames must be unfragmented, carry <= 125 bytes,
+          // and only opcodes 0x8/0x9/0xA are defined. Reject instead of
+          // buffering/echoing oversized pings or close/pong payloads.
+          if (opcode > 0xa || !fin || len > 125) {
+            protocolError('Invalid CDP WebSocket control frame')
+            return
+          }
+        } else if (opcode === 0x0 || opcode === 0x1 || opcode === 0x2) {
+          // RFC 6455: continuations need an open fragmented message, and a new
+          // data frame cannot start while another fragmented message is open.
+          if (opcode === 0x0 && !fragOpcode) {
+            protocolError('Unexpected CDP WebSocket continuation frame')
+            return
+          }
+          if (opcode !== 0x0 && fragOpcode) {
+            protocolError('Invalid CDP WebSocket frame: data frame while fragmented')
+            return
+          }
+          const base = opcode === 0x0 ? fragBytes : 0
+          if (len > MAX_WS_MESSAGE || base + len > MAX_WS_MESSAGE) {
+            protocolError('CDP WebSocket message too large')
+            return
+          }
+        } else {
+          protocolError('Invalid CDP WebSocket opcode')
+          return
         }
-        buffer = buffer.subarray(off + maskLen + len)
+        if (buffer.length < off + len) return
+        const payload = Buffer.from(buffer.subarray(off, off + len))
+        buffer = buffer.subarray(off + len)
         if (opcode === 0x8) { // close
           try { socket.end(buildWsFrame(0x8, Buffer.alloc(0))) } catch {}
           socket.destroy()
@@ -205,23 +241,23 @@ function tinyWebSocket(rawUrl, timeoutMs) {
         }
         if (opcode === 0x1 || opcode === 0x2) {
           if (fin) {
-            fragChunks = []
-            fragOpcode = 0
             if (opcode === 0x1) facade.onmessage?.({ data: payload.toString('utf8') })
           } else {
             fragOpcode = opcode
             fragChunks = [payload]
+            fragBytes = payload.length
           }
           continue
         }
         if (opcode === 0x0) {
-          if (!fragOpcode) continue // stray continuation without a start frame
           fragChunks.push(payload)
+          fragBytes += payload.length
           if (fin) {
             const full = Buffer.concat(fragChunks)
             const op = fragOpcode
             fragChunks = []
             fragOpcode = 0
+            fragBytes = 0
             if (op === 0x1) facade.onmessage?.({ data: full.toString('utf8') })
           }
         }
@@ -245,12 +281,36 @@ function tinyWebSocket(rawUrl, timeoutMs) {
       buffer = Buffer.concat([buffer, chunk])
       if (!upgraded) {
         const end = buffer.indexOf('\r\n\r\n')
-        if (end < 0) return
+        if (end < 0) {
+          if (buffer.length > MAX_WS_HEADER) protocolError('CDP WebSocket upgrade header too large')
+          return
+        }
+        if (end > MAX_WS_HEADER) { protocolError('CDP WebSocket upgrade header too large'); return }
         const head = buffer.subarray(0, end).toString('latin1')
         buffer = buffer.subarray(end + 4)
-        if (!/^HTTP\/1\.1 101\b/i.test(head)) {
+        const status = head.split('\r\n')[0]
+        if (!/^HTTP\/1\.1 101\b/i.test(status)) {
           clearTimeout(timer)
-          fail(Error('CDP WebSocket upgrade failed: ' + head.split('\r\n')[0]))
+          fail(Error('CDP WebSocket upgrade failed: ' + status))
+          try { socket.destroy() } catch {}
+          return
+        }
+        // RFC 6455: verify Sec-WebSocket-Accept so a stray local HTTP server
+        // cannot be mistaken for the DevTools WebSocket endpoint.
+        let accept = ''
+        for (const line of head.split('\r\n').slice(1)) {
+          const colon = line.indexOf(':')
+          if (colon > 0 && line.slice(0, colon).trim().toLowerCase() === 'sec-websocket-accept') {
+            accept = line.slice(colon + 1).trim()
+            break
+          }
+        }
+        const expectedAccept = createHash('sha1')
+          .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+          .digest('base64')
+        if (accept !== expectedAccept) {
+          clearTimeout(timer)
+          fail(Error('CDP WebSocket upgrade failed: invalid Sec-WebSocket-Accept'))
           try { socket.destroy() } catch {}
           return
         }
@@ -386,6 +446,251 @@ const DOM_SENSITIVE_HELPER = String.raw`
     return /(?:password|passwd|pwd|passcode|pin(?![a-z0-9_])|pw(?![a-z0-9_])|otp)(?![a-z])|密码|密碼|口令|验证码|校验码|动态码|安全码|cvv|cvc|one[- ]?time|(?:verification|security)[- ]?code|card\s*number|credit\s*card|debit\s*card|银行卡|信用卡|卡号/i.test(hint);
   };
 `
+
+// In-page editing helpers shared by typeActive() and typeRef(). All mutation
+// and the final focus/sensitivity checks run in the same page task.
+// - domInsertSelectionText() preserves the current caret/selection for
+//   typeActive(), refuses non-text input types when execCommand cannot insert,
+//   and enforces maxlength on its manual fallback.
+// - domReplaceEditable() implements typeRef()'s replace semantics after
+//   validating non-text input types without mutating the field.
+const DOM_EDIT_HELPER = String.raw`
+  const domInputType = (el) => String((el && el.type) || 'text').toLowerCase();
+  const domIsTextField = (el) => {
+    const tag = String((el && el.tagName) || '').toLowerCase();
+    if (tag === 'textarea') return true;
+    if (tag !== 'input') return false;
+    return ['text', 'search', 'email', 'url', 'tel', 'password'].includes(domInputType(el));
+  };
+  const domSetNativeValue = (el, value) => {
+    const tag = String((el && el.tagName) || '').toLowerCase();
+    let proto = null;
+    try {
+      if (tag === 'textarea') proto = typeof HTMLTextAreaElement !== 'undefined' ? HTMLTextAreaElement.prototype : null;
+      else if (tag === 'input') proto = typeof HTMLInputElement !== 'undefined' ? HTMLInputElement.prototype : null;
+    } catch (e) {}
+    let done = false;
+    try {
+      const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) { desc.set.call(el, value); done = true; }
+    } catch (e) {}
+    if (!done) {
+      try { el.value = value; done = true; } catch (e) { return false; }
+    }
+    return true;
+  };
+  const domEmitInput = (el, data) => {
+    try { el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: data })); }
+    catch (e) {
+      try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (e2) {}
+    }
+  };
+  const domMaxLength = (el) => {
+    let n = Number(el && el.maxLength);
+    return Number.isFinite(n) && n >= 0 ? n : -1;
+  };
+  const domInsertContent = (el, wanted) => {
+    try {
+      const sel = typeof getSelection === 'function' ? getSelection() : null;
+      if (!sel) return false;
+      let range = sel.rangeCount > 0 ? sel.getRangeAt(0).cloneRange() : null;
+      let inside = false;
+      try {
+        inside = !!(range && typeof el.contains === 'function' &&
+          el.contains(range.startContainer) && el.contains(range.endContainer));
+      } catch (e) {}
+      if (!inside) {
+        range = document.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+      }
+      range.deleteContents();
+      const node = document.createTextNode(wanted);
+      range.insertNode(node);
+      range.setStartAfter(node);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      domEmitInput(el, wanted);
+      return true;
+    } catch (e) { return false; }
+  };
+  const domInsertSelectionText = (el, wanted) => {
+    const tag = String((el && el.tagName) || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea') {
+      // Number/date/time inputs expose no selectionStart; never guess and
+      // overwrite them with a raw value assignment (invalid text clears them).
+      if (!domIsTextField(el) || typeof el.selectionStart !== 'number') return false;
+      const before = String(el.value == null ? '' : el.value);
+      const start = Math.max(0, Math.min(before.length, el.selectionStart));
+      const rawEnd = typeof el.selectionEnd === 'number' ? el.selectionEnd : start;
+      const end = Math.max(start, Math.min(before.length, rawEnd));
+      let data = String(wanted);
+      const max = domMaxLength(el);
+      if (max >= 0) {
+        const room = max - (before.length - (end - start));
+        if (room <= 0) return true;
+        if (data.length > room) data = data.slice(0, room);
+      }
+      const next = before.slice(0, start) + data + before.slice(end);
+      if (!domSetNativeValue(el, next)) return false;
+      const pos = start + data.length;
+      try { el.setSelectionRange(pos, pos); } catch (e) {}
+      domEmitInput(el, data);
+      return true;
+    }
+    if (el && el.isContentEditable) return domInsertContent(el, wanted);
+    return false;
+  };
+  const domReplaceEditable = (el, wanted) => {
+    const tag = String((el && el.tagName) || '').toLowerCase();
+    const text = String(wanted == null ? '' : wanted);
+    if (tag === 'input' || tag === 'textarea') {
+      if (!domIsTextField(el) && text) {
+        // Validate non-text controls on a detached probe before touching the
+        // real field, so an invalid value cannot wipe the existing number/date.
+        let valid = false;
+        try {
+          if (typeof document.createElement === 'function') {
+            const probe = document.createElement('input');
+            probe.type = domInputType(el);
+            probe.value = text;
+            valid = String(probe.value) === text;
+          }
+        } catch (e) { valid = false; }
+        if (!valid) return false;
+      }
+      let final = text;
+      const max = domMaxLength(el);
+      if (domIsTextField(el) && max >= 0 && final.length > max) final = final.slice(0, max);
+      if (!domSetNativeValue(el, final)) return false;
+      const pos = String(el.value == null ? '' : el.value).length;
+      try { el.setSelectionRange(pos, pos); } catch (e) {}
+      domEmitInput(el, final);
+      return true;
+    }
+    if (el && el.isContentEditable) {
+      try {
+        if (typeof document.execCommand === 'function') {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const sel = typeof getSelection === 'function' ? getSelection() : null;
+          if (sel) {
+            sel.removeAllRanges();
+            sel.addRange(range);
+            const cmd = text ? 'insertText' : 'delete';
+            if (document.execCommand(cmd, false, text)) return true;
+          }
+        }
+      } catch (e) {}
+      try {
+        while (el.firstChild) el.removeChild(el.firstChild);
+        if (text) el.appendChild(document.createTextNode(text));
+        const sel = typeof getSelection === 'function' ? getSelection() : null;
+        if (sel && typeof document.createRange === 'function') {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          range.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        domEmitInput(el, text);
+        return true;
+      } catch (e) { return false; }
+    }
+    return false;
+  };
+`
+
+function refInputExpression(ref, value) {
+  return `(() => {
+    ${DOM_SENSITIVE_HELPER}
+    ${DOM_EDIT_HELPER}
+    const wanted = ${JSON.stringify(value == null ? '' : String(value))};
+    const el = document.querySelector('[data-dsh-ref="${ref}"]');
+    if (!el || !el.isConnected) return { missing: true };
+    if (domFieldSensitive(el)) return { sensitive: true };
+    if (el.disabled || el.readOnly) return { readonly: true };
+    const tag = String(el.tagName || '').toLowerCase();
+    const type = (el.type || '').toLowerCase();
+    const editable = !!(el.isContentEditable || tag === 'textarea' ||
+      (tag === 'input' && !['button','submit','reset','checkbox','radio','range','file','image','color','hidden'].includes(type)) ||
+      (el.getAttribute && el.getAttribute('role') === 'textbox'));
+    if (!editable) return { ok: true, editable: false };
+    try { el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }); } catch (e) {}
+    try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
+    const active = deepActiveElement();
+    if (active && active !== el && domFieldSensitive(active)) return { sensitive: true };
+    if (!el.isConnected) return { missing: true };
+    if (active !== el) return { ok: true, editable: true, active: false };
+    if (domFieldSensitive(el)) return { sensitive: true };
+    if (el.disabled || el.readOnly) return { readonly: true };
+    if (!domReplaceEditable(el, wanted)) {
+      return { ok: true, editable: true, active: true, insertFailed: true };
+    }
+    return { ok: true, editable: true, active: true, inserted: true };
+  })()`
+}
+
+function shortcutGuardExpression(id) {
+  return `(() => {
+    ${DOM_SENSITIVE_HELPER}
+    const el = deepActiveElement();
+    if (el && domFieldSensitive(el)) return { sensitive: true };
+    const id = ${JSON.stringify(id)};
+    try {
+      let store = window.__dshOpenskyKeyGuard;
+      if (!store || typeof store !== 'object') {
+        window.__dshOpenskyKeyGuard = {};
+        store = window.__dshOpenskyKeyGuard;
+      }
+      if (store.current && typeof store.current.remove === 'function') {
+        try { store.current.remove(); } catch (e) {}
+      }
+      const approved = el;
+      const state = { blocked: null, timer: null, handler: null, remove: null };
+      state.handler = (ev) => {
+        try {
+          const active = deepActiveElement();
+          if (active && domFieldSensitive(active)) state.blocked = 'sensitive';
+          else if (active !== approved) state.blocked = 'moved';
+          if (state.blocked) {
+            try { ev.preventDefault(); } catch (e) {}
+            try { ev.stopImmediatePropagation(); } catch (e) {}
+          }
+        } catch (e) {}
+      };
+      window.addEventListener('keydown', state.handler, true);
+      state.timer = setTimeout(() => { try { state.remove(); } catch (e) {} }, 5000);
+      state.remove = () => {
+        try { clearTimeout(state.timer); } catch (e) {}
+        try { window.removeEventListener('keydown', state.handler, true); } catch (e) {}
+      };
+      store[id] = state;
+      store.current = state;
+      return { sensitive: false, guardId: id };
+    } catch (e) {
+      return { sensitive: false };
+    }
+  })()`
+}
+
+function shortcutGuardStatusExpression(id) {
+  return `(() => {
+    const store = window.__dshOpenskyKeyGuard;
+    const st = store && typeof store === 'object' ? store[${JSON.stringify(id)}] : null;
+    if (!st || typeof st !== 'object') return null;
+    const blocked = st.blocked ? st.blocked : null;
+    try { if (st && typeof st.remove === 'function') st.remove(); } catch (e) {}
+    try {
+      if (store) {
+        delete store[${JSON.stringify(id)}];
+        if (store.current === st) store.current = null;
+      }
+    } catch (e) {}
+    return { blocked: blocked };
+  })()`
+}
 
 function sensitiveFieldError(detail) {
   const err = Error(`SensitiveFieldRefused: ${detail}`)
@@ -715,20 +1020,21 @@ export class BrowserCDP {
             }
             this.conn = new CDPConnection(socket)
           }
-          // Several tabs/windows can share a title (e.g. two 豆包 tabs in one
-          // Chrome window): pick the visible tab whose window geometry matches
-          // the foreground window. If it cannot be disambiguated, fail closed
-          // instead of attaching to an arbitrary background tab.
+          // Always confirm this target is the visible foreground page. A
+          // single title-substring match can still be a background tab; and
+          // several tabs/windows can share a title (e.g. two 豆包 tabs in one
+          // Chrome window). If it cannot be disambiguated, fail closed instead
+          // of attaching to an arbitrary or hidden tab.
+          let geo = null
+          try {
+            geo = await this.rawEvaluate('({ sx: window.screenX, sy: window.screenY, ow: window.outerWidth, oh: window.outerHeight, ix: window.screenLeft, iy: window.screenTop, vis: document.visibilityState })')
+          } catch {}
+          if (!geo || typeof geo !== 'object' || geo.vis === 'hidden' || geo.vis === 'prerender') { this.closeConnection(); continue }
           if (candidates.length > 1) {
-            let geo = null
-            try {
-              geo = await this.rawEvaluate('({ sx: window.screenX, sy: window.screenY, ow: window.outerWidth, oh: window.outerHeight, ix: window.screenLeft, iy: window.screenTop, vis: document.visibilityState })')
-            } catch {}
-            if (!geo || geo.vis === 'hidden') { this.closeConnection(); continue }
-            // Several targets share this title. A visible tab alone is not enough
-            // to tell two same-title browser windows apart: without the foreground
-            // window geometry we cannot know which one the user is looking at,
-            // so stay unattached instead of acting on the first arbitrary tab.
+            // A visible tab alone is not enough to tell two same-title browser
+            // windows apart: without the foreground window geometry we cannot
+            // know which one the user is looking at, so stay unattached
+            // instead of acting on the first arbitrary tab.
             if (!Array.isArray(fg.rect)) { this.closeConnection(); continue }
             if (!(geo.ow > 80 && geo.oh > 80)) { this.closeConnection(); continue }
             const sx = fg.rect[2] / geo.ow
@@ -984,101 +1290,31 @@ export class BrowserCDP {
     return item
   }
 
-  async _focusRef(ref) {
+  async typeRef(ref, text, { screenObsId = null } = {}) {
     if (!REF_RE.test(ref)) throw Error('StaleObservation: invalid browser ref')
-    const res = await this.rawEvaluate(`(() => {
-      ${DOM_SENSITIVE_HELPER}
-      const el = document.querySelector('[data-dsh-ref="${ref}"]');
-      if (!el || !el.isConnected) return { missing: true };
-      if (domFieldSensitive(el)) return { sensitive: true };
-      if (el.disabled || el.readOnly) return { readonly: true };
-      const tag = el.tagName.toLowerCase();
-      const type = (el.type || '').toLowerCase();
-      const editable = !!(el.isContentEditable || tag === 'textarea' ||
-        (tag === 'input' && !['button', 'submit', 'reset', 'checkbox', 'radio', 'range', 'file', 'image', 'color', 'hidden'].includes(type)) ||
-        el.getAttribute('role') === 'textbox');
-      // Do not scroll, focus, select or clear a non-editable control: clearing
-      // a checkbox/button value or firing an input event before refusing would
-      // mutate the page even though typeRef ends up throwing.
-      if (!editable) return { ok: true, editable: false };
-      try { el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }); } catch (e) {}
-      try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
-      // Confirm focus and sensitivity before selecting or clearing anything:
-      // a hidden/covered field may reject focus, and number/date inputs can
-      // fall through to clearValue(), firing input and wiping the value even
-      // though typeRef later throws "nothing was typed".
-      if (!el.isConnected) return { missing: true };
-      if (document.activeElement !== el) return { ok: true, editable: true, active: false };
-      if (domFieldSensitive(el)) return { sensitive: true };
-      let cleared = false;
-      const clearValue = () => {
-        if (typeof el.value !== 'string' || !el.value.length) return false;
-        // Write through the native prototype setter so React/Vue controlled
-        // inputs notice the change (a direct el.value assignment updates the
-        // framework's value tracker and its synthetic input event is ignored,
-        // leaving the old value in place on the next render).
-        let done = false;
-        try {
-          const proto = (typeof HTMLTextAreaElement !== 'undefined' && el instanceof HTMLTextAreaElement)
-            ? HTMLTextAreaElement.prototype
-            : ((typeof HTMLInputElement !== 'undefined' && el instanceof HTMLInputElement) ? HTMLInputElement.prototype : null);
-          const desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
-          if (desc && desc.set) { desc.set.call(el, ''); done = true; }
-        } catch (e) {}
-        if (!done) { try { el.value = ''; done = true; } catch (e) { return false; } }
-        try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) {}
-        return true;
-      };
-      try { if (typeof el.select === 'function') { el.select(); cleared = true; } } catch (e) {}
-      if (!cleared && el.isContentEditable) {
-        try {
-          const range = document.createRange(); range.selectNodeContents(el);
-          const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range); cleared = true;
-        } catch (e) {}
-      }
-      // Some input types (number/date/...) reject select(): fall back to
-      // clearing the value so the following insertText replaces instead of
-      // appending, and empty text can still clear the field.
-      if (!cleared && !el.isContentEditable) cleared = clearValue();
-      return { ok: true, editable: true, cleared, active: true };
-    })()`)
+    this.resolveRef(ref, { screenObsId })
+    const value = text == null ? '' : String(text)
+    let res
+    try {
+      // Focus, final sensitivity checks, replace/clear and insertion all run
+      // inside one Runtime.evaluate task. A page timer or focus handler cannot
+      // move focus to a password field between a check and a separate
+      // Input.insertText / Backspace CDP command.
+      res = await this.rawEvaluate(refInputExpression(ref, value))
+    } catch (e) {
+      // Focus/clear and insertion were one page task; if evaluate timed out or
+      // the connection dropped, the text may already be in the page. Never let
+      // a caller blindly retype through another lane.
+      const err = e instanceof Error ? e : Error(String(e))
+      err.ambiguousInput = true
+      throw err
+    }
     if (!res || res.missing) throw Error(`StaleObservation: browser ref "${ref}" no longer exists in the page (the UI changed).`)
     if (res.sensitive) throw sensitiveFieldError('password field is protected. Ask the user to type it.')
     if (res.readonly) throw Error(`Browser ref "${ref}" is read-only.`)
-    if (!res.editable) throw Error(`Browser ref "${ref}" is not an editable text field.`)
+    if (res.editable === false) throw Error(`Browser ref "${ref}" is not an editable text field.`)
     if (res.active === false) throw Error(`Browser ref "${ref}" could not be focused (it may be hidden, covered or detached); nothing was typed.`)
-    return res
-  }
-
-  async typeRef(ref, text, { screenObsId = null } = {}) {
-    this.resolveRef(ref, { screenObsId })
-    await this._focusRef(ref)
-    const value = text == null ? '' : String(text)
-    if (value) {
-      try {
-        await this.cdp('Input.insertText', { text: value }, 5000)
-      } catch (e) {
-        // insertText may already have reached the page (or the field was
-        // selected/cleared beforehand); never let a caller blindly retype.
-        const err = e instanceof Error ? e : Error(String(e))
-        err.ambiguousInput = true
-        throw err
-      }
-    } else {
-      // _focusRef selected the whole field; Backspace replaces that selection
-      // with empty text. Input.insertText with '' is a no-op and would leave
-      // the old value behind (breaking setValue clear / empty workflow input).
-      const key = { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 }
-      try {
-        await this.cdp('Input.dispatchKeyEvent', { type: 'keyDown', ...key }, 5000)
-        await this.cdp('Input.dispatchKeyEvent', { type: 'keyUp', ...key }, 5000)
-      } catch (e) {
-        // keyDown may already have cleared the field before keyUp/connection fails.
-        const err = e instanceof Error ? e : Error(String(e))
-        err.ambiguousInput = true
-        throw err
-      }
-    }
+    if (res.insertFailed) throw Error(`Browser ref "${ref}" could not be edited; nothing was typed.`)
     return true
   }
 
@@ -1086,52 +1322,60 @@ export class BrowserCDP {
   // Returns false when focus is not in an editable field (caller falls back to
   // the OS keyboard lane).
   async typeActive(text) {
-    const res = await this.rawEvaluate(`(() => {
+    const value = text == null ? '' : String(text)
+    let res
+    try {
+      res = await this.rawEvaluate(`(() => {
       ${DOM_SENSITIVE_HELPER}
+      ${DOM_EDIT_HELPER}
       const el = deepActiveElement();
       if (!el) return { ok: false };
       if (domFieldSensitive(el)) return { sensitive: true };
       if (el.disabled || el.readOnly) return { ok: false };
-      const tag = el.tagName.toLowerCase();
-      const type = (el.type || '').toLowerCase();
+      const tag = String(el.tagName || '').toLowerCase();
+      const type = String(el.type || '').toLowerCase();
       const editable = !!(el.isContentEditable || tag === 'textarea' || (tag === 'input' && !['button','submit','reset','checkbox','radio','range','file','image','color','hidden'].includes(type)) || el.getAttribute('role') === 'textbox');
       if (!editable) return { ok: false };
-      try {
-        if (typeof el.select === 'function' && tag === 'input') {
-          // Keep existing text: typing into an already-focused field appends at caret.
-          const end = el.value.length; try { el.setSelectionRange(end, end); } catch (e) {}
-        } else if (el.isContentEditable) {
-          const range = document.createRange(); range.selectNodeContents(el); range.collapse(false);
-          const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range);
-        }
-      } catch (e) {}
+      // Preserve the user's current caret/selection: the element is already
+      // active, so typing must replace the selected range or insert at the
+      // caret exactly like OS typing would. Do not jump to the end.
       try { el.focus({ preventScroll: true }); } catch (e) {}
       // focus() can run page handlers that move focus elsewhere (e.g. to a
-      // password field). Re-check the actual active element after focusing so
-      // insertText can never land in a different or sensitive control.
+      // password field). Re-check the actual active element after focusing.
       const active = deepActiveElement();
       if (active && active !== el && domFieldSensitive(active)) return { sensitive: true };
       if (!el.isConnected || active !== el) return { ok: false, focusMoved: true };
       if (domFieldSensitive(el)) return { sensitive: true };
       if (el.disabled || el.readOnly) return { ok: false };
-      return { ok: true };
+      const wanted = ${JSON.stringify(value)};
+      if (!wanted) return { ok: true, inserted: true };
+      // Final focus/sensitivity checks and insertion run in the same page task,
+      // so a page timer or focus handler cannot move focus to another field
+      // between a check and a separate CDP Input.insertText command.
+      const before = tag === 'input' || tag === 'textarea' ? String(el.value ?? '') : null;
+      let inserted = false;
+      try {
+        if (typeof document.execCommand === 'function') {
+          inserted = document.execCommand('insertText', false, wanted) === true;
+        }
+      } catch (e) { inserted = false; }
+      if (!inserted && before !== null && String(el.value ?? '') !== before) inserted = true;
+      if (!inserted) inserted = domInsertSelectionText(el, wanted);
+      if (!inserted) return { ok: false, insertFailed: true };
+      return { ok: true, inserted: true };
     })()`)
+    } catch (e) {
+      const err = e instanceof Error ? e : Error(String(e))
+      // The check and edit are one evaluate. If it timed out or the connection
+      // dropped, the text may already be in the page; never fall back to OS
+      // typing and duplicate it.
+      err.ambiguousInput = true
+      throw err
+    }
     if (res?.sensitive) throw sensitiveFieldError('password field is protected. Ask the user to type it.')
     if (res?.focusMoved) throw Error('Refused: focus moved to another element while focusing the browser input; nothing was typed.')
-    if (!res?.ok) return false
-    if (text) {
-      try {
-        await this.cdp('Input.insertText', { text: String(text) }, 5000)
-      } catch (e) {
-        // The CDP command may have reached the page before the connection
-        // dropped or timed out. Mark it so the caller never re-types the same
-        // text through the OS keyboard lane and duplicates it.
-        const err = e instanceof Error ? e : Error(String(e))
-        err.ambiguousInput = true
-        throw err
-      }
-    }
-    return true
+    if (res?.insertFailed) throw Error('Refused: the browser input could not be edited; nothing was typed.')
+    return !!res?.ok
   }
 
   // Read-only DOM focus probe for get_state. Returns null when focus is only on
@@ -1189,18 +1433,19 @@ export class BrowserCDP {
     // (Escape, Tab, arrows, Home/End, PageUp/PageDown) may reach a password box.
     const chordNorm = normalizeShortcut(chord)
     const needsFieldProbe = !isSafePasswordKey(chordNorm)
+    let guardId = null
     try {
       for (let i = 0; i < times; i++) {
-        // Re-check the active element before every repeated key press: focus
-        // can move into a password/OTP field between repetitions.
+        // Re-check the active element before every repeated key press and, on
+        // real pages, install a capturing keydown guard in the same page task.
+        // The guard re-checks the active element at actual keydown dispatch
+        // time and blocks the event if focus moved to a sensitive/other field
+        // between the CDP probe and Input.dispatchKeyEvent.
         if (needsFieldProbe) {
+          const id = randomBytes(6).toString('hex')
           let probe
           try {
-            probe = await this.rawEvaluate(`(() => {
-              ${DOM_SENSITIVE_HELPER}
-              const el = deepActiveElement();
-              return { sensitive: !!(el && domFieldSensitive(el)) };
-            })()`)
+            probe = await this.rawEvaluate(shortcutGuardExpression(id))
           } catch {
             throw sensitiveFieldError('could not verify the active page field before sending this key. Ask the user to type it.')
           }
@@ -1210,6 +1455,10 @@ export class BrowserCDP {
           if (probe.sensitive) {
             throw sensitiveFieldError('password field is protected. Ask the user to type it.')
           }
+          if (probe.guardId !== id) {
+            throw sensitiveFieldError('could not install the page key guard before sending this key. Ask the user to type it.')
+          }
+          guardId = id
         }
         const base = {
           modifiers: def.modifiers,
@@ -1224,8 +1473,32 @@ export class BrowserCDP {
           ...(sendText ? { text: def.text } : {}),
         })
         await this.cdp('Input.dispatchKeyEvent', { type: 'keyUp', ...base })
+        if (guardId) {
+          const id = guardId
+          let status = null
+          try { status = await this.rawEvaluate(shortcutGuardStatusExpression(id)) } catch {}
+          guardId = null
+          // Without a readable guard status we cannot tell whether page focus
+          // moved to a sensitive field at dispatch time. Treat the dispatch as
+          // ambiguous so the caller never retries it through the OS lane.
+          if (!status || typeof status !== 'object' || Array.isArray(status) || !Object.hasOwn(status, 'blocked')) {
+            const err = Error('Could not verify the page key guard after sending the key; check whether the key took effect before retrying.')
+            err.ambiguousInput = true
+            throw err
+          }
+          if (status.blocked === 'sensitive') {
+            throw sensitiveFieldError('password field is protected. Ask the user to type it.')
+          }
+          if (status.blocked) {
+            throw Error('Refused: the active page field changed before sending the key; check the field and retry.')
+          }
+        }
       }
     } catch (e) {
+      if (guardId) {
+        try { await this.rawEvaluate(shortcutGuardStatusExpression(guardId)) } catch {}
+        guardId = null
+      }
       // The first keyDown may already have reached the page before the CDP
       // call failed/timed out. Mark it so the engine never falls back to the
       // OS keyboard lane and fires the same key/shortcut a second time.

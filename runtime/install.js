@@ -21,7 +21,7 @@ function copyTree(from, to, verify = false) {
   } else throw Error(`插件目录含链接或特殊文件，请检查：${from}`)
 }
 
-export function updateProfile({ root, vendor, link, here, entries, commit, check }) {
+export function updateProfile({ root, vendor, link, here, entries, commit, check, prune = [] }) {
   const lock = join(root, '.dsh-opensky-install')
   try { fs.mkdirSync(lock) } catch (e) {
     if (e.code !== 'EEXIST') throw e
@@ -44,6 +44,13 @@ export function updateProfile({ root, vendor, link, here, entries, commit, check
         if (existing && src.startsWith(canonical(vendor) + sep)) throw Error('请在已安装目录以外解压并安装。')
         if (existing) copyTree(vendor, stage)
         else fs.mkdirSync(stage)
+        // Remove directories that older packages copied but no longer ship
+        // (for example test/), while leaving unrelated custom files untouched.
+        for (const rel of prune) {
+          const target = resolve(stage, rel)
+          if (!target.startsWith(resolve(stage) + sep)) continue
+          fs.rmSync(target, { recursive: true, force: true, maxRetries: 2 })
+        }
         for (const rel of entries) copyTree(join(here, rel), join(stage, rel), true)
         if (existing) {
           fs.renameSync(vendor, old)

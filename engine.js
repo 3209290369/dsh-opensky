@@ -7,23 +7,25 @@ import { basename, join } from 'node:path'
 import { local, LocalCommands, programs, validate } from './commands.js'
 import { workflow, isWorkflow } from './workflows.js'
 import { showOverlay } from './ui.js'
-import { normalizeLabel } from './guard.js'
-import { isSensitiveControl } from './policy.js'
+import { isSensitiveControl, isSafePasswordKey } from './policy.js'
+import { NUMBERS_TTL } from './guard.js'
 import { BROWSER_SCROLL_LIMIT } from './browser-cdp.js'
 
 const SHOW_NUMBERS_RE = /^(?:show numbers|显示编号|顯示編號)[。.!！]?$/i
-const CLICK_NUMBER_RE = /^(?:click|点击|點擊)\s*(\d{1,2})[。.!！]?$/i
+export const CLICK_NUMBER_RE = /^(?:click|点击|點擊)\s*(\d{1,2})[。.!！]?$/i
 
 // Cheap, side-effect-free check used before cold-starting the desktop helper:
 // anything not recognized here is guaranteed to return matched:false from
-// Engine.runCommand without touching the driver.
+// Engine.runCommand without touching the driver, unless the plugin carries a
+// LocalCommands from the previous scroll (follow-ups like "a little more" are
+// recognized through prior.local.peek() in index.js).
 export function isBuiltinCommand(text, { language = 'auto' } = {}) {
   const input = String(text ?? '').trim()
   if (!input) return false
   if (SHOW_NUMBERS_RE.test(input)) return true
   if (CLICK_NUMBER_RE.test(input)) return true
   if (isWorkflow(input)) return true
-  return Boolean(local(input, language))
+  return Boolean(local(String(text), language))
 }
 
 const appLabels = {
@@ -45,6 +47,11 @@ export class Engine {
     this.mode = m === 'borrow' || m === 'low-disruption' ? 'borrow' : 'local'
     this.local = new LocalCommands(guard.now ?? (() => performance.now()))
     this.lock = Promise.resolve()
+    this._lastTypeBrowser = false
+    // Set once any step reaches perform(); callers use it to tell a pre-action
+    // rejection (approval denied, stale/unknown target) apart from a failure
+    // after input may already have reached the desktop.
+    this.actionStarted = false
   }
 
   // Borrow mode: physical input briefly takes the target window and cursor,
@@ -52,7 +59,9 @@ export class Engine {
   // the step opened a menu/dialog/new window. UIA InvokePattern/ValuePattern
   // paths stay background and do not call this.
   async withBorrow(targetHwnd, fn) {
-    if (this.mode !== 'borrow' || typeof this.driver?.borrowBegin !== 'function') return fn()
+    if (this.mode !== 'borrow' || typeof this.driver?.borrowBegin !== 'function') {
+      return fn({ borrowed: false, targetHwnd })
+    }
     let state = null
     try {
       state = await this.driver.borrowBegin(targetHwnd ?? null)
@@ -69,7 +78,7 @@ export class Engine {
       throw Error(`Low-disruption mode could not activate the target window (foreground=${state.foreground ?? 'unknown'}). Nothing was clicked or typed; close the covering window or set DSH_OPENSKY_MODE=local.`)
     }
     try {
-      return await fn()
+      return await fn({ borrowed: true, state, targetHwnd })
     } finally {
       try { await this.driver.borrowEnd?.() } catch {}
     }
@@ -282,6 +291,7 @@ export class Engine {
       return Number(cap.x) === req.x && Number(cap.y) === req.y &&
         Number(cap.w) === req.width && Number(cap.h) === req.height
     }
+    const jpegBytes = (jpeg) => Buffer.isBuffer(jpeg) ? jpeg : Buffer.from(jpeg)
     let mark = null
     let changeBase = null
     let changeBaseRect = null
@@ -310,7 +320,7 @@ export class Engine {
             } else {
               const shot = await this.driver.snap({ maxEdge: 360, quality: 25, monitor: snapMonitor(), rect })
               if (shot?.jpeg?.length && matchesRegionCapture(shot, rect)) {
-                changeBase = Buffer.from(shot.jpeg)
+                changeBase = jpegBytes(shot.jpeg)
                 changeBaseRect = rect
               } else {
                 changeRegionError = 'region snapshot unavailable'
@@ -318,7 +328,7 @@ export class Engine {
             }
           } else {
             const shot = await this.driver.snap({ maxEdge: 360, quality: 25, monitor: snapMonitor() })
-            if (shot?.jpeg?.length) changeBase = Buffer.from(shot.jpeg)
+            if (shot?.jpeg?.length) changeBase = jpegBytes(shot.jpeg)
           }
         } catch {
           if (regionReady) changeRegionError = 'region snapshot unavailable'
@@ -376,7 +386,7 @@ export class Engine {
                 if (!shot?.jpeg?.length || !matchesRegionCapture(shot, changeBaseRect)) {
                   details.push('region snapshot unavailable')
                 } else {
-                  const buf = Buffer.from(shot.jpeg)
+                  const buf = jpegBytes(shot.jpeg)
                   changed = buf.length !== changeBase.length || !buf.equals(changeBase)
                   details.push(changed ? 'screen changed' : 'no change yet')
                 }
@@ -388,7 +398,7 @@ export class Engine {
             try {
               const shot = await this.driver.snap({ maxEdge: 360, quality: 25, monitor: snapMonitor() })
               if (!shot?.jpeg?.length) throw Error('Empty change sample')
-              const buf = Buffer.from(shot.jpeg)
+              const buf = jpegBytes(shot.jpeg)
               changed = buf.length !== changeBase.length || !buf.equals(changeBase)
               details.push(changed ? 'screen changed' : 'no change yet')
             } catch { details.push('snapshot unavailable') }
@@ -417,7 +427,7 @@ export class Engine {
         if (!sampleLight && typeof this.driver?.snap === 'function') {
           try {
             const shot = await this.driver.snap({ maxEdge: 360, quality: 25, monitor })
-            if (shot?.jpeg?.length) sample = Buffer.from(shot.jpeg)
+            if (shot?.jpeg?.length) sample = jpegBytes(shot.jpeg)
           } catch {}
         }
         check()
@@ -702,6 +712,14 @@ export class Engine {
     const staleSuffix = () => (lines.length > 0 || mutated
       ? ' Earlier steps in this batch already executed — inspect the fresh screenshot and do not repeat them.'
       : ' Nothing was executed for this call.')
+    const isRecoverableHostBlock = (e) => e?.code === 'SENSITIVE_WINDOW_BLOCKED' && e?.recoverable === true
+    const blockedNote = (e, i) => {
+      const remaining = steps.length - i
+      const extra = isRecoverableHostBlock(e)
+        ? ' Use open alone to switch to the target application; do not click or type in the host UI.'
+        : ''
+      return `${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped.${staleSuffix()}${extra}`
+    }
     this.guard.lastCrop = null
     this.guard.lastZoom = null
     let justTyped = false
@@ -1048,9 +1066,8 @@ export class Engine {
               aborted = 'stale'
               break
             }
-            if (e?.code === 'APP_POLICY_BLOCKED') {
-              const remaining = steps.length - i
-              notes.push(`${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped.${staleSuffix()}`)
+            if (e?.code === 'APP_POLICY_BLOCKED' || isRecoverableHostBlock(e)) {
+              notes.push(blockedNote(e, i))
               aborted = 'blocked'
               break
             }
@@ -1136,13 +1153,22 @@ export class Engine {
           if (needsApproval) {
             const savedReview = this.guard.review
             this.guard.review = beforeReview
-            try { before = await this.guard.before(current, { check, light: true, verify: false }) }
+            try { before = await this.guard.before(current, { check, light: true, verify: false, allowTitleChange: mutated }) }
             finally { this.guard.review = savedReview }
           } else {
             before = { frame: null, item: current.item || null, kind: null, app: pre?.fg || null }
           }
         } else {
-          before = await this.guard.before(current, { check, light: !verify, verify })
+          try {
+            before = await this.guard.before(current, { check, light: !verify, verify, allowTitleChange: mutated })
+          } catch (e) {
+            if (isRecoverableHostBlock(e)) {
+              notes.push(blockedNote(e, i))
+              aborted = 'blocked'
+              break
+            }
+            throw e
+          }
         }
         check()
         let resolvedTarget = windowTarget
@@ -1162,6 +1188,7 @@ export class Engine {
         const targetHwnd = resolvedTarget?.hwnd || current.item?.target?.window || roundObs?.window || this.guard.observation?.window || null
         const actedAt = performance.now()
         this._lastTraceItem = null
+        this.actionStarted = true
         let result
         try {
           result = await this.perform(current, check, {
@@ -1186,18 +1213,19 @@ export class Engine {
             aborted = 'stale'
             break
           }
-          if (e?.code === 'APP_POLICY_BLOCKED') {
-            const remaining = steps.length - i
-            notes.push(`${e.message} Stopped before step ${i + 1}; ${remaining} action(s) were skipped.${staleSuffix()}`)
+          if (e?.code === 'APP_POLICY_BLOCKED' || isRecoverableHostBlock(e)) {
+            notes.push(blockedNote(e, i))
             aborted = 'blocked'
             break
           }
           throw e
         }
-        // Only real keyboard typing should turn a following Send/发送 click
-        // into Enter. Background setValue never focuses the edited field, so
-        // Enter could land on the previously focused control or window.
-        justTyped = current.action === 'type'
+        // Browser/CDP typing (including browserRef/browserText/typeActive) must keep
+        // a following Send click on the browser lane instead of turning it into
+        // an OS Enter that would land on whatever has native focus. Only real
+        // OS keyboard typing qualifies; background setValue never focuses the
+        // edited field either.
+        justTyped = current.action === 'type' && this._lastTypeBrowser !== true
         const mutatingActions = ['click', 'double_click', 'right_click', 'drag', 'press', 'open', 'scroll', 'type', 'setValue']
         const mutatedThisStep = this.isMutating(current)
         if (mutatingActions.includes(current.action)) mutated = true
@@ -1635,18 +1663,27 @@ export class Engine {
           pressFocus = this.guard.sanitizeFocus?.(pressFocus) || pressFocus
           this.guard.assertSensitiveInput?.(step, pressFocus)
           const field = pressFocus?.field
-          if (field?.sensitive || field?.isPassword) {
+          if ((field?.sensitive || field?.isPassword) && !isSafePasswordKey(step.text)) {
             const err = Error('SensitiveFieldRefused: Refusing to send this key into a password or sensitive field. Ask the user to press it or type it.')
             err.code = 'SENSITIVE_FIELD_REFUSED'
             throw err
           }
           this.guard.focusBefore = pressFocus
         }
-        await this.withBorrow(target, () => driver.press(step.text, { repeat, hold }))
+        await this.withBorrow(target, async ({ borrowed = false } = {}) => {
+          // Re-probe after markScreen/peekFrame and borrowBegin, immediately
+          // before the first key leaves. guard.before()'s cached focus may be
+          // stale if focus moved while the before-frame was captured.
+          if (typeof this.guard.recheckBeforeInput === 'function') {
+            await this.guard.recheckBeforeInput(step, { borrowed, targetHwnd: target })
+          }
+          await driver.press(step.text, { repeat, hold })
+        })
         await this.guard.ownInput()
         return 'Pressed ' + step.text + (repeat > 1 ? ' ×' + repeat : '')
       }
       case 'type': {
+        this._lastTypeBrowser = false
         const bref = step.browserRef || step.browser_ref || null
         const btext = (step.browser_text !== undefined ? step.browser_text : step.browserText) || null
         const text = step.text == null ? '' : String(step.text)
@@ -1676,6 +1713,7 @@ export class Engine {
             ...((hit.isPassword === true || String(hit.type || '').toLowerCase() === 'password') ? { isPassword: true } : {}),
           }
           this.guard.noteLastInput({ kind: 'type', name: hit.name || btext, role: hit.role || 'browser', window: target })
+          this._lastTypeBrowser = true
           return `Typed ${text.length} characters into browser field "${hit.name || btext}"`
         }
         if (bref && this.browser) {
@@ -1695,6 +1733,7 @@ export class Engine {
             }
           }
           this.guard.noteLastInput({ kind: 'type', name: step.browserName || refName || 'browser field', role: 'browser', window: target })
+          this._lastTypeBrowser = true
           return `Typed ${text.length} characters into browser field`
         }
         let usedBrowserLane = false
@@ -1717,6 +1756,7 @@ export class Engine {
                   sensitive: bf?.sensitive === true,
                   isPassword: bf?.isPassword === true || String(bf?.type || bf?.inputType || '').toLowerCase() === 'password',
                 })
+                this._lastTypeBrowser = true
                 return `Typed ${text.length} characters (browser page)`
               }
             } catch (e) {
@@ -1758,9 +1798,20 @@ export class Engine {
           err.code = 'SENSITIVE_FIELD_REFUSED'
           throw err
         }
-        await this.withBorrow(target, async () => {
+        await this.withBorrow(target, async ({ borrowed = false } = {}) => {
+          let firstChunk = true
           for (let i = 0; i < text.length;) {
             check()
+            if (firstChunk) {
+              firstChunk = false
+              // guard.before() ran before markScreen/peekFrame and before the
+              // borrow switch. Verify the focused field again right before
+              // the first chunk so a late focus change to a password/OTP box
+              // cannot receive even the first 40 characters.
+              if (typeof this.guard.recheckBeforeInput === 'function') {
+                await this.guard.recheckBeforeInput(step, { borrowed, targetHwnd: target })
+              }
+            }
             let end = Math.min(i + 40, text.length)
             // Never cut a UTF-16 surrogate pair (emoji / rare CJK) between two
             // driver.type calls: a lone half becomes a replacement character.
@@ -1776,21 +1827,32 @@ export class Engine {
           }
         })
         {
+          // Re-probes inside withBorrow()/stays() replace guard.focusBefore with
+          // the focus that actually received the input. Record that final focus,
+          // not the pre-borrow snapshot; a final `field: null` must not fall back
+          // to the old field's name/coordinates.
+          const finalFocus = this.guard.focusBefore && typeof this.guard.focusBefore === 'object'
+            ? this.guard.focusBefore
+            : null
+          const finalField = finalFocus ? finalFocus.field : field
+          const finalSafeFocus = finalField
+            ? (this.guard.sanitizeFocus?.({ field: finalField })?.field || finalField)
+            : null
           let lx = step.x, ly = step.y
-          const fr = field?.rect
+          const fr = finalField?.rect
           if (Array.isArray(fr) && fr.length >= 4 && fr[2] > 0 && fr[3] > 0) {
             const c = this.guard.toStep(fr[0] + fr[2] / 2, fr[1] + fr[3] / 2)
             if (!c.clamped) { lx = c.x; ly = c.y }
           }
-          let liName = String(field?.name || step.item?.name || '').trim()
+          let liName = String(finalField?.name || step.item?.name || '').trim()
           const fgTitle = String(this.guard.observation?.title || '').trim()
-          if (!liName || (String(field?.role || '') === 'document' && fgTitle && liName === fgTitle)) liName = 'focused input'
+          if (!liName || (String(finalField?.role || '') === 'document' && fgTitle && liName === fgTitle)) liName = 'focused input'
           this.guard.noteLastInput({
-            kind: 'type', name: liName, role: field?.role || 'input',
-            x: lx, y: ly, window: this.guard.focusBefore?.hwnd || target,
-            automationId: field?.automationId || field?.automation_id || '',
-            sensitive: safeFocus?.sensitive === true || field?.sensitive === true,
-            isPassword: safeFocus?.isPassword === true || field?.isPassword === true,
+            kind: 'type', name: liName, role: finalField?.role || 'input',
+            x: lx, y: ly, window: finalFocus?.hwnd || target,
+            automationId: finalField?.automationId || finalField?.automation_id || '',
+            sensitive: finalSafeFocus?.sensitive === true || finalField?.sensitive === true,
+            isPassword: finalSafeFocus?.isPassword === true || finalField?.isPassword === true,
           })
         }
         return 'Typed ' + text.length + ' characters'
@@ -1936,7 +1998,10 @@ export class Engine {
       // stale coordinates in whatever app is now in front.
       if (this.guard.observation && typeof this.guard.verifyObservation === 'function') {
         try {
-          await this.guard.verifyObservation(this.guard.observation, { check })
+          // Numbered controls live for NUMBERS_TTL (20 s), not the shorter
+          // default observation TTL; the window/rect/DPI/title checks below
+          // still apply in full.
+          await this.guard.verifyObservation(this.guard.observation, { check, ttlMs: NUMBERS_TTL })
         } catch (e) {
           this.guard.numbers = null
           throw Error(`The screen changed. Say "show numbers" again. (${e?.message || 'window mismatch'})`)
@@ -1966,7 +2031,8 @@ export class Engine {
       })
       return { matched: true, result: String(out), notes: [], marks: [] }
     }
-    const step = this.local.match(input, language)
+    // Keep trailing whitespace in the payload of a literal type command.
+    const step = this.local.match(String(text), language)
     if (!step) return { matched: false }
     validate([step])
     // Keep the local fast path, but honor an explicitly configured review mode

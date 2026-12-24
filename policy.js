@@ -6,6 +6,7 @@
 // the target application.
 // Optional config: allowedApps, denyApps, appPolicies (readonly | ask | auto).
 import { programs, appName } from './commands.js'
+import { isOpenPath } from './cost.js'
 
 export const APP_MODES = ['readonly', 'ask', 'auto']
 // Actions that do not change the target application. A readonly app policy
@@ -18,7 +19,14 @@ const SECURE_EXES = new Set([
 ])
 const HOST_EXES = new Set(['deepseek harness.exe', 'deepseek-harness.exe', 'dsh.exe', 'dsh-desktop.exe'])
 const HOST_STEMS = new Set(['deepseek harness', 'deepseek-harness', 'dsh', 'dsh-desktop'])
-const URL_BROWSERS = ['browser', 'chrome', 'edge', 'firefox', 'chromium', 'msedge']
+// Candidate browser targets used only when the system default browser cannot
+// be resolved. URL opens match the real default browser when known; when it is
+// unknown, denyApps fails closed while specific-browser allowlists stay strict.
+const URL_BROWSERS = [
+  'browser', 'chrome', 'chrome.exe', 'edge', 'msedge', 'msedge.exe',
+  'firefox', 'firefox.exe', 'chromium', 'chromium.exe', 'brave', 'brave.exe',
+  'opera', 'opera.exe', 'vivaldi', 'vivaldi.exe', 'arc', 'arc.exe',
+]
 
 // Exact labels whose raw Name is safe to echo for a sensitive field.
 const KNOWN_PASSWORD_LABEL = /^(?:password|passwd|pwd|密码|密碼|口令|passcode|pin|text input)$/i
@@ -38,7 +46,7 @@ function strList(value) {
 }
 
 function strMap(value) {
-  const out = {}
+  const out = Object.create(null)
   if (!value || typeof value !== 'object') return out
   for (const [rawKey, rawMode] of Object.entries(value)) {
     const key = String(rawKey ?? '').trim()
@@ -48,20 +56,28 @@ function strMap(value) {
   return out
 }
 
+const normalizedPolicies = new WeakSet()
+const wildcardCache = new Map()
+const patternTokenCache = new Map()
+const CACHE_LIMIT = 256
+
 // Accept { security: {...}, allowedApps, denyApps, appPolicies } or an already
 // normalized policy object. Nested security overrides top-level keys.
 export function normalizeSecurityConfig(raw = {}) {
+  if (raw && typeof raw === 'object' && normalizedPolicies.has(raw)) return raw
   const base = raw && typeof raw === 'object' ? raw : {}
   const nested = base.security && typeof base.security === 'object' && !Array.isArray(base.security)
     ? base.security
     : {}
   const merged = { ...base, ...nested }
   const appPolicies = { ...strMap(base.appPolicies), ...strMap(nested.appPolicies) }
-  return {
+  const policy = {
     allowedApps: strList(merged.allowedApps),
     denyApps: strList(merged.denyApps),
     appPolicies,
   }
+  normalizedPolicies.add(policy)
+  return policy
 }
 
 function baseName(p) {
@@ -92,14 +108,14 @@ function details(app) {
 }
 
 function wildcardRegExp(pattern) {
-  const escaped = String(pattern).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')
-  return new RegExp(`^${escaped}$`, 'i')
-}
-
-function matchValue(pattern, value) {
-  if (!pattern || !value) return false
-  if (pattern.includes('*') || pattern.includes('?')) return wildcardRegExp(pattern).test(value)
-  return String(value).toLowerCase() === pattern.toLowerCase()
+  const key = String(pattern)
+  const cached = wildcardCache.get(key)
+  if (cached) return cached
+  const escaped = key.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')
+  const re = new RegExp(`^${escaped}$`, 'i')
+  if (wildcardCache.size >= CACHE_LIMIT) wildcardCache.clear()
+  wildcardCache.set(key, re)
+  return re
 }
 
 // Exact token/wildcard match against a security-relevant identity field.
@@ -111,23 +127,32 @@ function matchToken(pattern, value) {
   return String(value).toLowerCase() === pattern.toLowerCase()
 }
 
+function programAliases(alias) {
+  return Object.hasOwn(programs, alias) && Array.isArray(programs[alias]) ? programs[alias] : []
+}
+
 // Expand a configured pattern through the built-in friendly alias table
 // (e.g. "豆包" -> doubao -> Doubao.exe), so friendly names still work without
 // trusting whatever text happens to be in the foreground window title.
 function patternTokens(patternRaw) {
   const pattern = String(patternRaw || '').trim()
   if (!pattern) return []
+  const cached = patternTokenCache.get(pattern)
+  if (cached) return cached
   const out = new Set([pattern])
   const alias = appName(pattern)
   if (alias) out.add(alias)
-  for (const value of programs[alias] || []) {
+  for (const value of programAliases(alias)) {
     const s = String(value || '').trim()
     if (!s) continue
     out.add(s)
     // Let an alias/pattern entry like "notepad" match "notepad.exe" too.
     if (!/\.exe$/i.test(s) && !/[\\/:]/.test(s)) out.add(`${s}.exe`)
   }
-  return [...out]
+  const tokens = [...out]
+  if (patternTokenCache.size >= CACHE_LIMIT) patternTokenCache.clear()
+  patternTokenCache.set(pattern, tokens)
+  return tokens
 }
 
 export function appDisplayName(app) {
@@ -195,6 +220,20 @@ export function isSensitiveControl(obj) {
   return false
 }
 
+// Broader check for the focused-field metadata recorded in a workflow
+// observation (name/label/placeholder/automationId + DOM type). Kept here next
+// to isSensitiveControl so the two sensitive-field rules stay in sync.
+export function isSensitiveFocusField(field) {
+  if (!field || typeof field !== 'object') return false
+  if (field.sensitive === true || field.isPassword === true) return true
+  const role = String(field.role || '').toLowerCase()
+  const type = String(field.type || field.inputType || '').toLowerCase()
+  if (role === 'password' || type === 'password' || /securetext|axsecure/.test(role)) return true
+  const label = `${field.name || ''} ${field.label || ''} ${field.placeholder || ''}`.replace(/\s+/g, ' ')
+  const aid = String(field.automationId || field.automation_id || '')
+  return PASSWORD_LABEL.test(label) || PASSWORD_LABEL.test(aid) || PASSWORD_AID.test(aid)
+}
+
 // Never echo a sensitive field's raw UIA Name (it could hold a typed value in a
 // custom control). Keep a known label word when it is safe, otherwise use a
 // generic placeholder. Always append the "input blocked" marker.
@@ -212,27 +251,34 @@ export function normalizeChord(text) {
 
 // If the focused control is a password field, only harmless navigation keys
 // are allowed; text entry, paste and submit keys are refused.
+const SAFE_PASSWORD_KEYS = new Set([
+  'escape', 'tab', 'shift+tab', 'left', 'right', 'up', 'down',
+  'home', 'end', 'pageup', 'pagedown', 'alt+tab', 'meta+tab', 'win+tab',
+])
 export function isSafePasswordKey(text) {
-  const chord = normalizeChord(text)
-  return new Set([
-    'escape', 'tab', 'shift+tab', 'left', 'right', 'up', 'down',
-    'home', 'end', 'pageup', 'pagedown', 'alt+tab', 'meta+tab', 'win+tab',
-  ]).has(chord)
+  return SAFE_PASSWORD_KEYS.has(normalizeChord(text))
 }
 
-function block(code, message) {
-  return { allowed: false, code, message, ask: false, mode: 'blocked' }
+function block(code, message, extra = {}) {
+  return { allowed: false, code, message, ask: false, mode: 'blocked', ...extra }
 }
 
-function openTargets(step) {
+function openTargets(step, defaultBrowser = '') {
   const raw = String(step?.text ?? '').trim()
   if (!raw) return []
   const isUrl = /^https?:\/\//i.test(raw)
   const alias = appName(raw)
-  const mapped = programs[alias] || []
-  // A URL's last path segment is not the application that will open it: only
-  // match URL opens against URL-capable browser names, never `baseName(raw)`.
-  const values = isUrl ? [raw, alias, ...URL_BROWSERS] : [raw, alias, baseName(raw), ...mapped]
+  const mapped = programAliases(alias)
+  // A URL's last path segment is not the application that will open it. Match
+  // URL opens against the generic browser alias plus the real default browser
+  // when the host knows it; never infer a browser from the URL text itself.
+  const browserTokens = []
+  const browserExe = baseName(String(defaultBrowser || '').trim())
+  if (browserExe) {
+    browserTokens.push(browserExe)
+    browserTokens.push(/\.exe$/i.test(browserExe) ? browserExe.replace(/\.exe$/i, '') : `${browserExe}.exe`)
+  }
+  const values = isUrl ? [raw, 'browser', ...browserTokens] : [raw, alias, baseName(raw), ...mapped]
   const out = []
   for (const v of values) {
     const s = String(v || '').trim()
@@ -247,9 +293,17 @@ function openTargets(step) {
 function evaluateOpen(policy, step, currentApp) {
   const raw = String(step?.text ?? '').trim()
   if (!raw) return block('APP_POLICY_BLOCKED', 'AppPolicyBlocked: open requires a target application or URL.')
-  const targets = openTargets(step)
+  const isUrl = /^https?:\/\//i.test(raw)
+  const defaultBrowser = String(currentApp?.defaultBrowser ?? '').trim()
+  const targets = openTargets(step, defaultBrowser)
   const targetMatches = (pat) => patternTokens(pat).some((token) => targets.some((v) => matchToken(token, v)))
-  const denied = policy.denyApps.find((pat) => targetMatches(pat))
+  // When the system default browser could not be detected, fail closed for URL
+  // opens that deny any URL-capable browser. Specific-browser allowlists stay
+  // strict because `targets` only contains the generic `browser` token.
+  const unknownBrowserDenied = isUrl && !defaultBrowser
+  const denied = policy.denyApps.find((pat) => targetMatches(pat) || (
+    unknownBrowserDenied && patternTokens(pat).some((token) => URL_BROWSERS.some((v) => matchToken(token, v)))
+  ))
   if (denied) {
     return block('APP_POLICY_BLOCKED', `AppPolicyBlocked: open target "${raw.slice(0, 80)}" is blocked by denyApps ("${denied}").`)
   }
@@ -259,8 +313,9 @@ function evaluateOpen(policy, step, currentApp) {
       return block('APP_POLICY_BLOCKED', `AppPolicyBlocked: open target "${raw.slice(0, 80)}" is not in allowedApps (${policy.allowedApps.join(', ')}).`)
     }
   }
+  const ask = isOpenPath(raw)
   return {
-    allowed: true, ask: false, mode: 'auto', host: isHostApp(currentApp), app: appDisplayName(currentApp), target: raw,
+    allowed: true, ask, mode: ask ? 'ask' : 'auto', host: isHostApp(currentApp), app: appDisplayName(currentApp), target: raw,
   }
 }
 
@@ -290,6 +345,7 @@ export function evaluatePolicy(policyRaw, app, step = {}) {
     return block(
       'SENSITIVE_WINDOW_BLOCKED',
       `SensitiveWindowBlocked: "${appNameShown}" is DeepSeek Harness itself. Interacting with the host UI is blocked to protect its approval/chat controls; use open to switch to another application.`,
+      { recoverable: true },
     )
   }
 

@@ -1,7 +1,10 @@
 // Ported from Opensky 0.9.2 app/controls/cost.js (MIT).
 // Decides whether a mistake would cost something. Local facts come first: the
 // control's own name, the app in front and the key. A model can say that a step
-// pays, sends or deletes, and that only ever adds a question. It can't remove one.
+// pays, sends or deletes, and that only ever adds a question. It cannot remove a
+// locally detected risk; the single deliberate exception is Enter/Space in an
+// unclassified app, where an explicit effect:'none' means ordinary text/newline
+// entry. Leaving effect unset (or unknown) still asks for those keys.
 const declared = ['pay', 'delete', 'run', 'send', 'move', 'agree']
 // The first match wins, so the most expensive reading is the one we ask about.
 const order = ['pay', 'delete', 'run', 'send', 'record', 'move', 'agree']
@@ -96,10 +99,16 @@ function key(step, app, platform) {
   return editing.test(chord) || commands.test(chord) ? null : 'unknown'
 }
 
+// Shell associations and shortcuts can also launch programs.
+export function isOpenPath(text) {
+  return /^(?:[a-z]:[\\/]|\\\\)/i.test(String(text ?? '').trim())
+}
+
 // Returns why this step could cost something, or null if it couldn't.
 export function cost(step, { item, app, platform = process.platform } = {}) {
   const found = []
   const { action } = step
+  if (action === 'open' && isOpenPath(step.text)) found.push('run')
   if (action === 'record') found.push('record')
   if (declared.includes(step.effect)) found.push(step.effect)
   if (action === 'click' || action === 'double_click' || action === 'right_click' || action === 'drag') {

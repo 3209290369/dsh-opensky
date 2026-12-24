@@ -13,7 +13,7 @@ import {
 } from './policy.js'
 
 const CHANGED_PIXELS = 3
-const NUMBERS_TTL = 20000
+export const NUMBERS_TTL = 20000
 const MAP_TTL = 5000
 const TREE_TTL = 4000
 const OCR_TTL = 2500
@@ -143,6 +143,7 @@ export class Guard {
       ...(denyApps !== undefined ? { denyApps } : {}),
       ...(appPolicies !== undefined ? { appPolicies } : {}),
     })
+    this.defaultBrowser = ''
     this.obsSeq = 0
     this.reflectSeq = 0
     this.reflection = { noChangeStreak: 0, lastNoChangeAt: 0 }
@@ -823,8 +824,12 @@ export class Guard {
     }
   }
 
-  async verifyObservation(obs = this.observation, { id = null, check = () => {}, allowTitleChange = false, step = null } = {}) {
+  async verifyObservation(obs = this.observation, { id = null, check = () => {}, allowTitleChange = false, step = null, ttlMs = null } = {}) {
     const stale = (reason) => staleObsError(reason)
+    // Numbered controls ("show numbers" → "click N") are promised for
+    // NUMBERS_TTL; callers may pass that budget explicitly so the shorter
+    // default observation TTL does not cut the numbered map short.
+    const ttl = Number.isFinite(ttlMs) && ttlMs > this.obsTtl ? ttlMs : this.obsTtl
     check()
     if (!obs) throw stale('no active observation')
     if (id && obs.id !== id) throw stale(`observation ${id} does not match the current observation ${obs.id}`)
@@ -834,7 +839,7 @@ export class Guard {
     if (!Number.isFinite(at)) throw stale('observation timestamp is invalid')
     const now = this.now()
     const age = now - at
-    if (age < 0 || age > this.obsTtl) throw stale(`observation expired (${Math.round(age)} ms > ${this.obsTtl} ms TTL)`)
+    if (age < 0 || age > ttl) throw stale(`observation expired (${Math.round(age)} ms > ${ttl} ms TTL)`)
     // Fail closed when the observation itself lacks identity fields: a legacy
     // or partial foreground response must not silently disable process/class/
     // bounds/DPI verification for every later input step.
@@ -856,7 +861,7 @@ export class Guard {
     let fg
     try { fg = await this.driver.foreground() } catch { throw stale('the foreground window could not be verified') }
     check()
-    if (this.now() - at > this.obsTtl) throw stale('observation expired during foreground verification')
+    if (this.now() - at > ttl) throw stale('observation expired during foreground verification')
     if (obs.screen && !sameSurface(obs.screen, this.view())) throw stale('the captured screen area changed')
     if (fg?.hwnd == null || String(fg.hwnd) !== String(obs.window)) {
       throw stale(`foreground window changed (${obs.window} -> ${fg?.hwnd ?? 'none'})`)
@@ -1548,10 +1553,17 @@ export class Guard {
 
   // ---- app-level security policy (password fields / secure desktops / allowlist) ----
   policyFor(fg, step) {
-    const result = evaluatePolicy(this.security, fg, step)
+    if (fg && typeof fg === 'object' && Object.hasOwn(fg, 'defaultBrowser')) {
+      this.defaultBrowser = String(fg.defaultBrowser || '').trim()
+    }
+    const appForPolicy = fg && typeof fg === 'object'
+      ? { ...fg, ...(this.defaultBrowser ? { defaultBrowser: this.defaultBrowser } : {}) }
+      : (this.defaultBrowser ? { defaultBrowser: this.defaultBrowser } : fg)
+    const result = evaluatePolicy(this.security, appForPolicy, step)
     if (!result.allowed) {
       const err = Error(result.message)
       err.code = result.code
+      if (result.recoverable === true) err.recoverable = true
       throw err
     }
     return { ...result, fg }
@@ -1614,7 +1626,7 @@ export class Guard {
     return { ...result, fg }
   }
 
-  async before(step, { check = () => {}, typed = false, light = false, verify = true } = {}) {
+  async before(step, { check = () => {}, typed = false, light = false, verify = true, allowTitleChange = false } = {}) {
     check()
     await this.checkTakeover(light ? 120 : 0)
     let fg = await this.driver.foreground()
@@ -1657,11 +1669,20 @@ export class Guard {
     const { item, kind } = this.kindFor({ ...step, item: mappedItem }, fg)
     const { ask, mutating } = this.approvalDecision(step, { item, kind, policy })
     if (ask) {
+      const reviewedFg = {
+        ...fg,
+        rect: Array.isArray(fg.rect) ? [...fg.rect] : fg.rect,
+      }
+      const reviewedFocus = focusInfo
+      const reviewedFocusHwnd = focusInfo?.hwnd
+      const reviewedFocusField = focusInfo?.field
+        ? { ...focusInfo.field, ...(Array.isArray(focusInfo.field.rect) ? { rect: [...focusInfo.field.rect] } : {}) }
+        : null
       const outcome = await this.approve({
         step,
         item,
         kind: kind || (policy.ask ? 'app-policy' : null) || step.effect || 'action',
-        app: { title: fg.title, process: fg.process, exe: fg.exe, exePath: fg.exePath, pid: fg.pid },
+        app: { title: reviewedFg.title, process: reviewedFg.process, exe: reviewedFg.exe, exePath: reviewedFg.exePath, pid: reviewedFg.pid },
         policy: policy.mode,
         policyAsk: policy.ask === true,
         mutating,
@@ -1672,7 +1693,7 @@ export class Guard {
         throw Error('Approval unavailable, so the action was skipped.')
       // The person just used the panel: that input is not a takeover, and the
       // panel may have taken focus. Hand focus back before the step runs.
-      await this.driver.activate?.(fg.hwnd)
+      await this.driver.activate?.(reviewedFg.hwnd)
       await delay(120)
       this.lastOwnAt = this.now()
       this.ownCursor = null
@@ -1680,9 +1701,10 @@ export class Guard {
       try {
         const back = await this.driver.foreground()
         // The approval window just closed. If focus did not return to the exact
-        // window that was reviewed, stale coordinates/controls must not hit
+        // window that was reviewed (same handle is not enough: handles can be
+        // reused after a close), stale coordinates/controls must not hit
         // whatever window is now active (e.g. the host app or another dialog).
-        if (!back || String(back.hwnd ?? '') !== String(fg.hwnd ?? '')) {
+        if (!this.sameApprovedWindow(reviewedFg, back)) {
           throw Error('The active window changed while the approval panel was open; nothing was executed. Ask for a fresh screenshot.')
         }
         fg = back
@@ -1690,16 +1712,48 @@ export class Guard {
         if (/active window changed while the approval panel/.test(String(e?.message || ''))) throw e
         throw Error('Could not verify the active window after the approval panel closed; nothing was executed. Ask for a fresh screenshot.')
       }
-    }
-    if (['type', 'press'].includes(step.action) && !browserTyped) {
-      if (ask && typeof this.driver.focus === 'function') {
-        // The approval panel may have moved focus; re-check before sending input.
-        try { focusInfo = await this.driver.focus() } catch { focusInfo = null }
-        if (focusInfo) {
-          focusInfo = this.sanitizeFocus(focusInfo)
-          this.assertSensitiveInput(step, focusInfo)
+      if (this.observation && step.action !== 'open') {
+        // The panel can stay open longer than the observation TTL, and the
+        // window under the pointer can change while it is up. Re-verify the
+        // bound observation (identity, bounds, DPI, TTL, hit target) before
+        // executing anything approved against its coordinates.
+        // `open` acts on an app/path/URL, not on screenshot coordinates; the
+        // approved foreground window was already checked above, so time spent
+        // in the approval panel must not expire it via the screenshot TTL.
+        // Clicks on the "show numbers" map keep the 20 s budget promised by
+        // the badges (NUMBERS_TTL); approval-panel time counts against that
+        // budget too. Screenshot-id clicks (`click id=N`) also carry
+        // step.number for labels, but their item has no badge number and
+        // stay bound to the normal observation TTL.
+        const ttlMs = step.number != null && step.item?.number === step.number ? NUMBERS_TTL : null
+        const verified = await this.verifyObservation(this.observation, { step, check, allowTitleChange, ttlMs })
+        if (verified?.fg) fg = verified.fg
+      }
+      if (['type', 'press'].includes(step.action) && !browserTyped && typeof this.driver.focus === 'function') {
+        // The approval panel may have moved focus within the same window.
+        // Re-probe and compare against the field whose approval was requested
+        // instead of letting the post-panel probe silently replace it.
+        let afterFocus = null
+        try { afterFocus = await this.driver.focus() } catch { afterFocus = null }
+        if (afterFocus) {
+          afterFocus = this.sanitizeFocus(afterFocus)
+          this.assertSensitiveInput(step, afterFocus)
+          if (reviewedFocus) {
+            const sameHwnd = reviewedFocusHwnd == null || String(afterFocus.hwnd ?? '') === String(reviewedFocusHwnd)
+            const safeKey = step.action === 'press' && isSafePasswordKey(step.text || '')
+            if (!sameHwnd || (!safeKey && !this.sameFocusField(reviewedFocusField, afterFocus.field))) {
+              throw Error('Paused · The focused field changed while the approval panel was open. Check the field and retry.')
+            }
+          }
+          focusInfo = afterFocus
+        } else if (reviewedFocus) {
+          throw Error('Could not verify the focused field after the approval panel closed; nothing was executed. Ask for a fresh screenshot.')
+        } else {
+          focusInfo = null
         }
       }
+    }
+    if (['type', 'press'].includes(step.action) && !browserTyped) {
       this.focusBefore = focusInfo
     }
     let frame = null
@@ -1726,11 +1780,139 @@ export class Guard {
     return { frame, mark, item, kind, app: fg, focus: focusInfo, policy }
   }
 
-  // Called between typing chunks; stops if focus left the window we reviewed.
+  // Called inside engine.withBorrow() immediately before the first OS
+  // keystroke. guard.before() runs earlier (before approval and before
+  // markScreen/peekFrame or borrowBegin), so its focus probe can be stale by
+  // the time the first chunk or key actually leaves. Re-probe here and fail
+  // closed before anything is sent.
+  async recheckBeforeInput(step, { before = this.focusBefore, borrowed = false, targetHwnd = null } = {}) {
+    if (typeof this.driver?.focus !== 'function') return before || null
+    let probed = null
+    try { probed = await this.driver.focus() } catch {}
+    if (!probed) {
+      const action = step?.action === 'press' ? 'pressing a key' : 'typing'
+      const err = Error(`SensitiveFieldRefused: Could not verify the focused field before ${action}. Nothing was sent; take a fresh screenshot and retry.`)
+      err.code = 'SENSITIVE_FIELD_REFUSED'
+      throw err
+    }
+    const current = this.sanitizeFocus(probed)
+    this.assertSensitiveInput(step, current)
+    const beforeText = before?.hwnd == null ? '' : String(before.hwnd).trim()
+    const currentText = current?.hwnd == null ? '' : String(current.hwnd).trim()
+    if (!beforeText || !currentText) {
+      const action = step?.action === 'press' ? 'pressing a key' : 'typing'
+      const err = Error(`SensitiveFieldRefused: Could not verify the target window before ${action}. Nothing was sent; take a fresh screenshot and retry.`)
+      err.code = 'SENSITIVE_FIELD_REFUSED'
+      throw err
+    }
+    const target = targetHwnd == null ? '' : String(targetHwnd).trim()
+    const windowChanged = beforeText !== currentText
+    if (borrowed && target && currentText !== target) throw Error('Paused · The target changed. Ask again.')
+    if (windowChanged) {
+      if (!borrowed || !target || currentText !== target) throw Error('Paused · The target changed. Ask again.')
+    } else {
+      const safeKey = step?.action === 'press' && isSafePasswordKey(step.text || '')
+      if (!safeKey && !this.sameFocusField(before.field, current.field)) {
+        const action = step?.action === 'press' ? 'pressing a key' : 'typing'
+        throw Error(`Paused · The focused field changed before ${action}. Check the field and retry.`)
+      }
+    }
+    this.focusBefore = current
+    return current
+  }
+
+  // Called between typing chunks; stops if the window or focused field changed.
   async stays() {
     if (!this.focusBefore) return
+    const before = this.focusBefore
+    const beforeText = before?.hwnd == null ? '' : String(before.hwnd).trim()
+    if (!beforeText) {
+      const err = Error('SensitiveFieldRefused: Could not verify the target window while typing. Stopped typing to protect sensitive input.')
+      err.code = 'SENSITIVE_FIELD_REFUSED'
+      throw err
+    }
     const fg = await this.driver.foreground()
-    if (String(fg.hwnd ?? '') !== String(this.focusBefore.hwnd ?? '')) throw Error('Paused · The target changed. Ask again.')
+    const fgText = fg?.hwnd == null ? '' : String(fg.hwnd).trim()
+    if (!fgText) {
+      const err = Error('SensitiveFieldRefused: Could not verify the target window while typing. Stopped typing to protect sensitive input.')
+      err.code = 'SENSITIVE_FIELD_REFUSED'
+      throw err
+    }
+    if (fgText !== beforeText) throw Error('Paused · The target changed. Ask again.')
+    if (typeof this.driver.focus !== 'function') return
+    let probed = null
+    try { probed = await this.driver.focus() } catch {}
+    if (!probed) {
+      const err = Error('SensitiveFieldRefused: Could not verify the focused field while typing. Stopped typing to protect sensitive input.')
+      err.code = 'SENSITIVE_FIELD_REFUSED'
+      throw err
+    }
+    const current = this.sanitizeFocus(probed)
+    const currentText = current?.hwnd == null ? '' : String(current.hwnd).trim()
+    if (!currentText) {
+      const err = Error('SensitiveFieldRefused: Could not verify the target window while typing. Stopped typing to protect sensitive input.')
+      err.code = 'SENSITIVE_FIELD_REFUSED'
+      throw err
+    }
+    if (currentText !== beforeText) {
+      throw Error('Paused · The target changed. Ask again.')
+    }
+    if (current.field?.sensitive || current.field?.isPassword) {
+      const err = Error(SENSITIVE_FIELD_MESSAGE)
+      err.code = 'SENSITIVE_FIELD_REFUSED'
+      throw err
+    }
+    if (!this.sameFocusField(before.field, current.field)) {
+      throw Error('Paused · The focused field changed while typing. Check the field and retry.')
+    }
+    this.focusBefore = current
+  }
+
+  // Compare the reviewed foreground window with the window active after the
+  // approval panel closes. Same HWND alone is insufficient because Windows can
+  // reuse a handle after the reviewed window was closed; verify process,
+  // class, title, executable, bounds and DPI too. Optional fields missing from
+  // both legacy responses compare equal, while one-sided changes fail closed.
+  sameApprovedWindow(a, b) {
+    if (!a || !b) return false
+    const text = (v) => (v == null ? '' : String(v))
+    const hwnd = text(a.hwnd).trim()
+    if (!hwnd || hwnd !== text(b.hwnd).trim()) return false
+    for (const key of ['pid', 'process', 'className', 'title', 'exe', 'exePath']) {
+      if (text(a[key]) !== text(b[key])) return false
+    }
+    if (text(a.dpi) !== text(b.dpi)) return false
+    if (Array.isArray(a.rect) || Array.isArray(b.rect)) {
+      if (!Array.isArray(a.rect) || !Array.isArray(b.rect) || !sameRect(a.rect, b.rect)) return false
+    }
+    return true
+  }
+
+  // Compare the focused control across UIA probes without relying on a short
+  // label alone. Runtime/native ids are authoritative when both probes have one;
+  // otherwise fall back to role + geometry (or role + name for legacy hosts).
+  sameFocusField(a, b) {
+    if (!a || !b) return !a && !b
+    const idOf = (field) => {
+      for (const key of ['id', 'nativeHwnd', 'automationId']) {
+        const value = field[key]
+        const text = value == null ? '' : String(value).trim()
+        if (text && text !== '0') return `${key}:${text}`
+      }
+      return ''
+    }
+    const ai = idOf(a)
+    const bi = idOf(b)
+    if (ai && bi) return ai === bi
+    const rectOf = (field) => {
+      if (!Array.isArray(field.rect) || field.rect.length < 4) return ''
+      const nums = field.rect.slice(0, 4).map(Number)
+      return nums.every(Number.isFinite) ? nums.join(',') : ''
+    }
+    const ar = rectOf(a)
+    const br = rectOf(b)
+    if (ar && br) return String(a.role || '') === String(b.role || '') && ar === br
+    return String(a.role || '') === String(b.role || '') && String(a.name || '') === String(b.name || '')
   }
 
   // Should this step visibly change the screen?
@@ -1875,31 +2057,11 @@ export class Guard {
       }
     }
     if (lost) {
+      // before() only returns a mark when the in-memory mark path succeeded
+      // (frame stays null), so there is no before frame to fall back to here.
+      // The action already executed, so mark it unverified instead of claiming
+      // success or diffing against a missing frame.
       this.focusBefore = null
-      // The in-memory mark was lost (helper restarted or diff unavailable), but
-      // the step already executed. Prefer a real before/after frame diff over
-      // silently reporting "skipped"; if no before frame exists, mark the step
-      // unverified so callers (e.g. workflow replay) do not claim success.
-      if (before.frame) {
-        try {
-          const afterFrame = await this.freshFrame()
-          const fgAfter = await this.driver.foreground()
-          let fallbackRect = this.regionPx(step, afterFrame)
-          if (['type', 'press'].includes(step.action) && before?.focus?.field?.rect) {
-            const [fx, fy, fw, fh] = before.focus.field.rect
-            const pad = 10
-            fallbackRect = {
-              x: Math.max(0, fx - before.frame.left - pad),
-              y: Math.max(0, fy - before.frame.top - pad),
-              w: fw + pad * 2,
-              h: fh + pad * 2,
-            }
-          }
-          const diff = await this.driver.compare(before.frame.png, afterFrame.png, fallbackRect)
-          const windowChanged = before.app && String(before.app.hwnd ?? '') !== String(fgAfter?.hwnd ?? '')
-          return this.outcome(step, before, diff.mismatch || windowChanged || diff.changed >= CHANGED_PIXELS, more, { windowChanged })
-        } catch {}
-      }
       this.unverified = true
       return { changed: false, status: 'skipped', message: '', stop: false }
     }

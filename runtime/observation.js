@@ -65,8 +65,8 @@ export function mapControls(rawItems, fg, view, numbered = false) {
       role: it.role,
       ...(it.automationId && !sec.sensitive ? { automationId: String(it.automationId).slice(0, 96) } : {}),
       focused: it.focused === true,
-      x: Math.max(0, Math.min(1000, Math.round(tl.x + Math.max(1, br.x - tl.x) / 2))),
-      y: Math.max(0, Math.min(1000, Math.round(tl.y + Math.max(1, br.y - tl.y) / 2))),
+      x: Math.max(0, Math.min(1000, a.x)),
+      y: Math.max(0, Math.min(1000, a.y)),
       w: Math.max(1, br.x - tl.x),
       h: Math.max(1, br.y - tl.y),
       target: {

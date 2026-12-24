@@ -23,7 +23,8 @@ public static class OV {
   }
 }
 '@
-Add-Type -TypeDefinition $cs
+. (Join-Path $PSScriptRoot 'powershell-type-cache.ps1')
+Add-CachedType -Source $cs -Name 'overlay'
 [void][OV]::SetProcessDPIAware()
 
 $data = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Payload)) | ConvertFrom-Json

@@ -42,7 +42,6 @@ const activeHelpers = new Map() // dataDir -> latest TakeoverHelper
 
 function readJson(file) {
   try {
-    if (!existsSync(file)) return null
     const raw = readFileSync(file, 'utf8').trim()
     if (!raw) return null
     return JSON.parse(raw)

@@ -18,8 +18,10 @@ import { LiveSession } from './runtime/session.js'
 import { readReply, parseArgs, planRound, dispatchRound } from './live-round.js'
 import { maxSteps, appNames } from './commands.js'
 import { effects } from './cost.js'
-import { WorkflowRecorder, saveWorkflowDraft } from './workflows.js'
+import { WorkflowRecorder, saveWorkflowDraftAsync } from './workflows.js'
 import { isSensitiveControl, safeControlName } from './policy.js'
+
+const jpegBase64 = (buf) => (Buffer.isBuffer(buf) ? buf : Buffer.from(buf)).toString('base64')
 
 export const desktopParameters = {
   type: 'object',
@@ -95,7 +97,7 @@ export const liveInstructions = `Operate Windows only for the user's Goal and co
 Return one desktop call per turn, or a short answer in the user's language when done or blocked. Verify success from a result or fresh image. Don't invent progress or repeat a possibly completed submission.
 Use open with text notepad, calculator or "resume notepad" (return without relaunch) alone. Avoid Alt+Tab and taskbar guesses. Inspect the document after switching; for a new task use Ctrl+N if not blank, then verify before typing. Enter multiline text in one type action. Never use Win+R on the host or repeat a failed launch. waitFor requires text, title, change:true or stable:true; role alone is invalid. Batch known steps (1–8), one UI transition per batch. Never click inside an unseen menu/dialog/page; inspect the next frame first. Use reliable shortcuts (e.g. ctrl+l for browser address) or open directly. Click an unfocused field and type in one batch. Type directly only for a verified editable focus (已聚焦 or high-confidence UIA/CDP, not last-action); use get_state to check focus/window. Enter submits only where appropriate; shift+enter often inserts a newline. Prefer waitFor over blind waits. Do not append a fixed sleep by default.
 Use the latest Observation ID as observation_id. Only the latest full screenshot defines the 0–1000 grid on both axes. Prefer current browser_ref for DOM actions, click token e3_2 (omit braces), blue id, exact text, then visible center x,y. setValue replaces a numbered editable field. Invoked means clicked. Scroll over the intended pane; omit x,y for DOM page scrolling. For small/unclear targets use zoomTo (id/text), zoom or ocr once. Zoom crops do not change the grid. Annotations are not app controls.
-Multiple monitors / window binding: switch monitor via get_state first; the new grid applies to the NEXT call. Bind physical actions to window when needed. On WindowTargetLost, WindowTargetChanged or StaleObservation discard old ids, refs and coordinates. Verify which steps already ran before replanning. On BlockedByDialog inspect it first; on NoVisibleChange or SwitchStrategy change approach. Use memory milestones to avoid repeating work; respect original constraints. Stop on refusal or user takeover.`
+Multiple monitors / window binding: switch monitor via get_state first; the new grid applies to the NEXT call. Bind physical actions to window when needed. On WindowTargetLost, WindowTargetChanged or StaleObservation discard old ids, refs and coordinates. Verify which steps already ran before replanning. On BlockedByDialog inspect it first; on NoVisibleChange or SwitchStrategy change approach. Use memory milestones to avoid repeating work; respect original constraints. If SensitiveWindowBlocked says the foreground is DeepSeek Harness itself, nothing was executed: do not click or type in the host window; call open alone to switch back to the target app (or stop if there is no target). Stop on other refusals or user takeover.`
 
 const norm = (s) => String(s ?? '').trim()
 const MAX_GOAL = 2000
@@ -192,6 +194,9 @@ export class LiveRunner {
     this.frameDetails = new WeakMap()
     this.zoomBlocks = new WeakSet()
     this.lastSnap = null
+    // Set when waitScreenSettled ended on two matching lightweight samples;
+    // the next snapshot may adopt that host-side frame instead of recapturing.
+    this._settleSampleReuse = false
     // Multi-monitor preference: "auto" follows the foreground window's monitor,
     // "primary", "all" (whole virtual desktop) or a 1-based monitor index.
     this.monitor = 'auto'
@@ -207,7 +212,7 @@ export class LiveRunner {
     const img = await this.driver.snap({ maxEdge: this.snapMaxEdge, quality: this.snapQuality, monitor: this.monitor || 'auto' })
     const refs = await this.attachments.saveImages([{ data: img.jpeg, mediaType: 'image/jpeg' }])
     if (!refs?.[0]) throw Error('Snapshots are not available in this session.')
-    try { if (this.fastStream) this.imageData.set(refs[0], Buffer.from(img.jpeg).toString('base64')) } catch {}
+    try { if (this.fastStream) this.imageData.set(refs[0], img.jpegBase64 || jpegBase64(img.jpeg)) } catch {}
     return refs[0]
   }
 
@@ -255,12 +260,14 @@ export class LiveRunner {
     // Guard.adoptSnapshot() so the printed #N cannot collide with/swallow an
     // id that appears later in the item list.
     const reservedIds = new Set()
-    for (const it of items) {
-      const rawId = it?.id
+    const parsedIds = new Array(items.length)
+    for (let i = 0; i < items.length; i++) {
+      const rawId = items[i]?.id
       const idNum = typeof rawId === 'number'
         ? rawId
-        : (typeof rawId === 'string' && /^[1-9]\d*$/.test(rawId.trim()) ? Number(rawId) : NaN)
+        : (typeof rawId === 'string' && /^[1-9]\d*$/.test(rawId) ? Number(rawId) : NaN)
       const raw = Number.isInteger(idNum) && idNum > 0 ? idNum : null
+      parsedIds[i] = raw
       if (raw != null) reservedIds.add(raw)
     }
     const usedIds = new Set()
@@ -298,11 +305,8 @@ export class LiveRunner {
       const key = `${name.toLowerCase()}@${Math.round(x / 15)},${Math.round(y / 15)}`
       if (seen.has(key)) continue
       seen.add(key)
-      const rawId = it?.id
-      const idNum2 = typeof rawId === 'number'
-        ? rawId
-        : (typeof rawId === 'string' && /^[1-9]\d*$/.test(rawId.trim()) ? Number(rawId) : NaN)
-      let id = Number.isInteger(idNum2) && idNum2 > 0 && !usedIds.has(idNum2) ? idNum2 : null
+      const idNum2 = parsedIds[i]
+      let id = idNum2 != null && !usedIds.has(idNum2) ? idNum2 : null
       if (id == null) {
         id = 1
         while (reservedIds.has(id) || usedIds.has(id)) id++
@@ -407,7 +411,7 @@ export class LiveRunner {
     }
   }
 
-  async saveFrame(jpeg, signal) {
+  async saveFrame(jpeg, signal, preEncodedBase64 = null) {
     // A transient storage failure needs the same bytes, not another UIA scan.
     let refs
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -425,7 +429,7 @@ export class LiveRunner {
     }
     if (!refs?.[0]) throw Object.assign(new Error(captureAdvice.storage), { code: 'SNAP_STORAGE' })
     const ref = refs[0]
-    try { if (this.fastStream) this.imageData.set(ref, Buffer.from(jpeg).toString('base64')) } catch {}
+    try { if (this.fastStream) this.imageData.set(ref, preEncodedBase64 || jpegBase64(jpeg)) } catch {}
     return ref
   }
 
@@ -442,9 +446,14 @@ export class LiveRunner {
     const monPref = monitor != null && String(monitor).trim() ? String(monitor).trim() : (this.monitor || 'auto')
     const opts = { maxEdge: this.snapMaxEdge, quality: this.snapQuality, monitor: monPref }
     const prev = this.lastSnap
+    // Consume the settle sample once: only this post-settle snapshot may crop
+    // from the host's last sampled frame; a failed snap retries without it.
+    const reuseSample = this._settleSampleReuse === true
+    this._settleSampleReuse = false
     let request = opts
     if (this.som && typeof this.driver?.snap === 'function') {
       request = { ...opts, numbers: true, crop: this.snapCrop }
+      if (reuseSample) request.reuseSample = true
       if (prev?.fullItems?.length || prev?.items?.length) request.prevItems = (prev?.fullItems?.length ? prev.fullItems : prev.items)
       if (prev?.ref && prev?.capture && prev?.visualHash && prev?.pixelHash && prev?.itemsSig) {
         request.reuse = {
@@ -471,7 +480,7 @@ export class LiveRunner {
     if (reused || sameBytes) {
       ref = prev.ref
     } else {
-      ref = await this.saveFrame(img.jpeg, signal)
+      ref = await this.saveFrame(img.jpeg, signal, img.jpegBase64 || null)
     }
     const num = (v) => (v == null || typeof v === 'boolean' || (typeof v === 'string' && v.trim() === '') ? NaN : Number(v))
     const capX = num(img.capture?.x), capY = num(img.capture?.y), capW = num(img.capture?.w), capH = num(img.capture?.h)
@@ -542,9 +551,14 @@ export class LiveRunner {
     // may carry last round's monitor forward.
     const monInfo = img.monitor || (reused ? prev?.monitor : null) || null
     const monCount = Array.isArray(img.monitors) ? img.monitors.length : (reused ? (prev?.monitorCount ?? null) : null)
+    // Keep a private copy: callers/drivers may reuse or mutate their JPEG buffer
+    // after the snapshot returns, while sameBytes comparisons need stable bytes.
+    const frameJpeg = reused || sameBytes
+      ? prev.jpeg
+      : img.jpeg instanceof Uint8Array ? Buffer.from(img.jpeg) : null
     this.lastSnap = {
       key: Symbol(), ref, meta, fg, capture, repeatImage: reused || sameBytes,
-      jpeg: reused || sameBytes ? prev.jpeg : img.jpeg instanceof Uint8Array ? Buffer.from(img.jpeg) : null,
+      jpeg: frameJpeg,
       monitor: monInfo ? { ...monInfo, ...(monCount ? { count: monCount } : {}) } : null,
       monitorCount: monCount,
       visualHash: img.visualHash || (reused ? prev?.visualHash || null : null),
@@ -659,6 +673,7 @@ export class LiveRunner {
   // screenshot could be captured mid-animation (menu fading in, page loading)
   // and the model would aim at a stale screen and click the wrong thing.
   async waitScreenSettled({ skip = false, signal } = {}) {
+    this._settleSampleReuse = false
     // If the batch already ended with a wait of 150 ms or more, the screen is
     // settled; don't stack another settle delay. live.settleMs sets the minimum
     // wait (default 90; clamped 0–2000); DSH_OPENSKY_LIVE_SETTLE (ms) overrides
@@ -677,12 +692,17 @@ export class LiveRunner {
     let prev = null
     let lightweight = typeof this.driver.settleSample === 'function'
     const monitor = this.monitor || 'auto'
+    // Sample the same rect the following snapshot will use (auto crop -> the
+    // foreground window when snapshots are numbered), so windowed apps do not
+    // pay two full-monitor captures and the final sample can be reused as-is.
+    const sampleCrop = this.som && typeof this.driver.settleSample === 'function' ? (this.snapCrop || 'auto') : null
+    let stableSample = false
     while (performance.now() - t0 < maxMs) {
       signal?.throwIfAborted()
       const sampleStart = performance.now()
       let sample
       if (lightweight) {
-        try { sample = await this.driver.settleSample(monitor) } catch {
+        try { sample = await this.driver.settleSample(monitor, sampleCrop ?? undefined) } catch {
           signal?.throwIfAborted()
           lightweight = false
           prev = null
@@ -694,7 +714,10 @@ export class LiveRunner {
           if (img?.jpeg) sample = Buffer.from(img.jpeg)
         } catch { signal?.throwIfAborted() }
       }
-      if (!sample || (lightweight ? prev === sample : prev && sample.equals(prev))) break
+      if (!sample || (lightweight ? prev === sample : prev && sample.equals(prev))) {
+        stableSample = lightweight && !!sample && prev === sample
+        break
+      }
       prev = sample
       const remaining = maxMs - (performance.now() - t0)
       if (remaining <= 0) break
@@ -702,6 +725,7 @@ export class LiveRunner {
       const pause = Math.min(next - performance.now(), remaining)
       if (pause > 0) await delay(pause, undefined, { signal })
     }
+    this._settleSampleReuse = stableSample
   }
   async takeBaseline() {
     try {
@@ -1172,6 +1196,7 @@ export class LiveRunner {
         memory.systemMessage = messages[0]
         memory.initialMessage = userMessage
         memory.baseUserText = baseUserText
+        memory.goalText = this.goalText
         this.memory = memory
       }
       // Start the one bounded shortcut scan after the initial snapshot is
@@ -1444,7 +1469,7 @@ export class LiveRunner {
         if (draft) {
           const dir = this.dataDir || this.engine?.guard?.dataDir || this.engine?.dataDir || null
           if (dir) {
-            const saved = saveWorkflowDraft(dir, draft)
+            const saved = await saveWorkflowDraftAsync(dir, draft)
             workflowDraft = {
               name: saved.name, draft: saved.draft === true, steps: saved.steps.length,
               fields: saved.fields || [], goal: saved.goal || '',
@@ -1470,7 +1495,6 @@ export class LiveRunner {
 
     this.runStats = null
     this.diag({ type: 'run-end', ...stats, reason, error, rounds, elapsedMs: Math.round(performance.now() - started) })
-    this.runStats = null
     return {
       say, reason, error, notes, rounds, log, lastImage, stats,
       elapsedMs: Math.round(performance.now() - started),

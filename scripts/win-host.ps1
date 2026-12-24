@@ -15,11 +15,119 @@ Add-Type -AssemblyName UIAutomationTypes
 $cs = @'
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Globalization;
+using System.Management.Automation;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Automation;
+
+public class UiaOutItem {
+  public string name { get; set; }
+  public string role { get; set; }
+  public bool focused { get; set; }
+  public int x { get; set; }
+  public int y { get; set; }
+  public int w { get; set; }
+  public int h { get; set; }
+  public bool invoke { get; set; }
+  public bool settable { get; set; }
+  public bool sensitive { get; set; }
+  public bool isPassword { get; set; }
+  public string iid { get; set; }
+  public string automationId { get; set; }
+  private object elementHandle;
+  private long targetWindow;
+  private bool hasTargetWindow;
+  public void SetElement(object el) { elementHandle = el; }
+  public object GetElement() { return elementHandle; }
+  public void SetTargetWindow(long hwnd) { targetWindow = hwnd; hasTargetWindow = true; }
+  public long TargetWindowOr(long fallback) { return hasTargetWindow ? targetWindow : fallback; }
+}
+public class UiaScanResult {
+  public List<UiaOutItem> items = new List<UiaOutItem>();
+  public bool cacheAvailable;
+}
+public class UiaHandleEntry {
+  public object el { get; set; }
+  public DateTime at { get; set; }
+  public bool sensitive { get; set; }
+}
+public class NumberedOutItem {
+  public int id { get; set; }
+  public string name { get; set; }
+  public string role { get; set; }
+  public bool focused { get; set; }
+  public int x { get; set; }
+  public int y { get; set; }
+  public int w { get; set; }
+  public int h { get; set; }
+  public bool invoke { get; set; }
+  public bool settable { get; set; }
+  public bool sensitive { get; set; }
+  public bool isPassword { get; set; }
+  public string automationId { get; set; }
+  public string iid { get; set; }
+  public string source { get; set; }
+  public long window { get; set; }
+}
+public class ForegroundInfo {
+  public string hwnd { get; set; }
+  public string title { get; set; }
+  public string process { get; set; }
+  public string exe { get; set; }
+  public string exePath { get; set; }
+  public int pid { get; set; }
+  public int[] rect { get; set; }
+  public int dpi { get; set; }
+  public string desktopName { get; set; }
+  public bool secureDesktop { get; set; }
+  public string defaultBrowser { get; set; }
+}
+public class MonitorRect {
+  public int left { get; set; }
+  public int top { get; set; }
+  public int width { get; set; }
+  public int height { get; set; }
+}
+public class MonitorInfo {
+  public int index { get; set; }
+  public string name { get; set; }
+  public bool primary { get; set; }
+  public MonitorRect bounds { get; set; }
+  public MonitorRect workArea { get; set; }
+}
+public class MonitorSelection {
+  public int left { get; set; }
+  public int top { get; set; }
+  public int width { get; set; }
+  public int height { get; set; }
+  public int index { get; set; }
+  public string name { get; set; }
+  public bool primary { get; set; }
+  public string mode { get; set; }
+  public List<MonitorInfo> monitors { get; set; }
+}
+public class CaptureRectInfo {
+  public int x { get; set; }
+  public int y { get; set; }
+  public int w { get; set; }
+  public int h { get; set; }
+  public string mode { get; set; }
+}
+public class SnapJpegResult {
+  public int width { get; set; }
+  public int height { get; set; }
+  public string jpeg { get; set; }
+  public int bytes { get; set; }
+  public string error { get; set; }
+}
 
 public static class OSK {
   [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
@@ -44,6 +152,8 @@ public static class OSK {
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
+  [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
   public static int Dpi(long h) { try { return (int)GetDpiForWindow(new IntPtr(h)); } catch { return 0; } }
   [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint mapType);
   [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
@@ -74,13 +184,35 @@ public static class OSK {
   [DllImport("user32.dll")] static extern bool GetLayeredWindowAttributes(IntPtr hwnd, out uint key, out byte alpha, out uint flags);
   [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int value, int size);
   delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+  [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hdc);
+  [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+  [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+  [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr dest, int x, int y, int w, int h, IntPtr src, int sx, int sy, uint rop);
+  [StructLayout(LayoutKind.Sequential)] struct BITMAPINFOHEADER { public uint biSize; public int biWidth, biHeight; public ushort biPlanes, biBitCount; public uint biCompression, biSizeImage; public int biXPelsPerMeter, biYPelsPerMeter; public uint biClrUsed, biClrImportant; }
+  [StructLayout(LayoutKind.Sequential)] struct BITMAPINFO { public BITMAPINFOHEADER bmiHeader; public uint bmiColors; }
+  [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFO bmi, uint usage, out IntPtr bits, IntPtr hSection, uint offset);
 
   // Per-monitor DPI aware (v2) so coordinates and UIA rects stay in physical
   // pixels on every monitor even when displays use different scaling factors.
   public static void Init() {
-    try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
-    try { if (SetProcessDpiAwareness(2) == 0) return; } catch {}
-    try { SetProcessDPIAware(); } catch {}
+    try {
+      bool ok = false;
+      try { ok = SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
+      if (!ok) {
+        try { ok = SetProcessDpiAwareness(2) == 0; } catch {}
+        if (!ok) { try { SetProcessDPIAware(); } catch {} }
+      }
+    } catch {}
+    // Warm the thread pool / Parallel machinery during host startup so the
+    // first diff or downscale does not pay a multi-hundred-ms cold-start.
+    try {
+      int n = Math.Min(Environment.ProcessorCount, 8);
+      if (n < 2) n = 2;
+      System.Threading.ThreadPool.SetMinThreads(n, n);
+      Parallel.For(0, n, i => { try { System.Threading.Thread.Sleep(2); } catch {} });
+    } catch {}
   }
 
   public static bool WindowExists(long h) { return h != 0 && IsWindow(new IntPtr(h)); }
@@ -367,14 +499,9 @@ public static class OSK {
       long due = (long)(i * 1000.0 / fps);
       int wait = (int)(due - sw.ElapsedMilliseconds);
       if (wait > 0) System.Threading.Thread.Sleep(wait);
-      using (var full = new Bitmap(b.Width, b.Height, PixelFormat.Format24bppRgb)) {
-        using (var g = Graphics.FromImage(full)) g.CopyFromScreen(b.Location, Point.Empty, b.Size);
-        var small = new Bitmap(nw, nh, PixelFormat.Format24bppRgb);
-        using (var g2 = Graphics.FromImage(small)) {
-          g2.InterpolationMode = InterpolationMode.HighQualityBicubic;
-          g2.DrawImage(full, 0, 0, nw, nh);
-        }
-        images.Add(small);
+      using (var full = CaptureRect(new Rectangle(b.X, b.Y, b.Width, b.Height))) {
+        using (var small = MakeScaled(full, nw, nh))
+          images.Add(small.Clone(new Rectangle(0, 0, nw, nh), PixelFormat.Format24bppRgb));
       }
     }
     // Self-contained GIF89a writer (216-colour cube + 40-step grey ramp, LZW):
@@ -489,7 +616,9 @@ public static class OSK {
   }
 
   // In-memory before/after frames for fast verification: no PNG encode, no disk.
-  static byte[] markBuf; static int markW, markH, markStride;
+  // The before reference is kept as a DIB capture: no full-frame Marshal.Copy
+  // on mark; diff chunks copy the mark rows they need in parallel.
+  static DibFrame markFrame; static int markW, markH;
 
   static Rectangle ClampToVirtual(int x, int y, int w, int h) {
     var v = System.Windows.Forms.SystemInformation.VirtualScreen;
@@ -505,27 +634,508 @@ public static class OSK {
     return new int[] { r.X, r.Y, r.Width, r.Height };
   }
 
-  static Bitmap CapturePrimary(out Rectangle r) {
-    var b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
-    r = new Rectangle(b.X, b.Y, b.Width, b.Height);
-    return CaptureRect(r);
+  // Optional DXGI Desktop Duplication path for the primary display and any
+  // crop fully inside it. The duplication frame stays on the GPU until
+  // CopyResource into a reusable primary-sized staging texture; CPU reads only
+  // the requested rows of the latest desktop frame. Any init or acquire
+  // failure falls back to the GDI BitBlt path in DibFrame.Refresh.
+  static class DxgiGrabber {
+    [StructLayout(LayoutKind.Sequential)] struct D3D11_TEXTURE2D_DESC {
+      public uint Width, Height, MipLevels, ArraySize, Format, SampleCount, SampleQuality, Usage, BindFlags, CPUAccessFlags, MiscFlags;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct D3D11_MAPPED_SUBRESOURCE {
+      public IntPtr pData;
+      public uint RowPitch, DepthPitch;
+    }
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int ReleaseFn(IntPtr p);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int QIFn(IntPtr p, ref Guid riid, out IntPtr ppv);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GetAdapterFn(IntPtr p, out IntPtr adapter);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int EnumOutputsFn(IntPtr p, uint index, out IntPtr output);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int OutputDescFn(IntPtr p, IntPtr desc);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int DuplicateOutputFn(IntPtr p, IntPtr device, out IntPtr dup);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int AcquireNextFrameFn(IntPtr p, uint timeout, IntPtr frameInfo, out IntPtr resource);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int ReleaseFrameFn(IntPtr p);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CreateTexture2DFn(IntPtr p, ref D3D11_TEXTURE2D_DESC desc, IntPtr init, out IntPtr tex);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int MapFn(IntPtr p, IntPtr res, uint sub, uint mapType, uint flags, out D3D11_MAPPED_SUBRESOURCE mapped);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void UnmapFn(IntPtr p, IntPtr res, uint sub);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void CopyResourceFn(IntPtr p, IntPtr dst, IntPtr src);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void TexDescFn(IntPtr p, out D3D11_TEXTURE2D_DESC desc);
+    [DllImport("d3d11.dll")] static extern int D3D11CreateDevice(IntPtr adapter, int driverType, IntPtr software, uint flags, IntPtr featureLevels, uint featureLevelsCount, uint sdkVersion, out IntPtr device, out int featureLevel, out IntPtr context);
+
+    static readonly object dxSync = new object();
+    static IntPtr dxDevice = IntPtr.Zero, dxContext = IntPtr.Zero, dxDup = IntPtr.Zero, dxStaging = IntPtr.Zero, dxInfo = IntPtr.Zero;
+    static bool dxHasFrame = false;
+    static long dxNextTry = 0;
+    static int dxW = 0, dxH = 0;
+    // Cache the last staging frame copied into a read-only capture buffer.
+    // AcquireNextFrame returning WAIT_TIMEOUT means the desktop did not change,
+    // so a repeated read-only capture into the same DIB can skip Map/Copy.
+    static long dxStagingSeq = 0;
+    static DibFrame dxCopiedDst = null;
+    static long dxCopiedSeq = -1;
+    static int dxCopiedX = 0, dxCopiedY = 0, dxCopiedW = 0, dxCopiedH = 0;
+    static int[] dxSrcWords = null, dxDstWords = null;
+    static byte[] dxTailBuf = null;
+    static readonly Guid IID_IDXGIDevice = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
+    static readonly Guid IID_IDXGIOutput1 = new Guid("00cddea8-939b-4b83-a340-a685226666cc");
+    static readonly Guid IID_ID3D11Texture2D = new Guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
+    const int DXGI_ERROR_WAIT_TIMEOUT = unchecked((int)0x887A0027);
+    const int DXGI_ERROR_ACCESS_LOST = unchecked((int)0x887A0026);
+    const int DXGI_FORMAT_B8G8R8A8_UNORM = 87;
+
+    // COM vtable entries live for the process lifetime, so cache the marshalled
+// delegates by function pointer instead of allocating new delegates on every
+// capture (Acquire/Release/Copy/Map/Unmap all run through Fn<T>).
+    static class VtCache<T> where T : class {
+      static readonly Dictionary<IntPtr, T> map = new Dictionary<IntPtr, T>();
+      public static T Get(IntPtr fp) {
+        T d;
+        if (!map.TryGetValue(fp, out d)) {
+          d = (T)(object)Marshal.GetDelegateForFunctionPointer(fp, typeof(T));
+          map[fp] = d;
+        }
+        return d;
+      }
+    }
+    // All callers run under dxSync, so the vtable cache needs no extra lock.
+    static T Fn<T>(IntPtr p, int slot) where T : class {
+      IntPtr vt = Marshal.ReadIntPtr(p);
+      return VtCache<T>.Get(Marshal.ReadIntPtr(vt, slot * IntPtr.Size));
+    }
+    static int Rel(IntPtr p) {
+      if (p == IntPtr.Zero) return 0;
+      try { return Fn<ReleaseFn>(p, 2)(p); } catch { return -1; }
+    }
+    static void ResetLocked() {
+      dxHasFrame = false;
+      dxCopiedDst = null; dxCopiedSeq = -1;
+      try { if (dxStaging != IntPtr.Zero) Rel(dxStaging); } catch {}
+      dxStaging = IntPtr.Zero;
+      try { if (dxDup != IntPtr.Zero) Rel(dxDup); } catch {}
+      dxDup = IntPtr.Zero;
+      try { if (dxContext != IntPtr.Zero) Rel(dxContext); } catch {}
+      dxContext = IntPtr.Zero;
+      try { if (dxDevice != IntPtr.Zero) Rel(dxDevice); } catch {}
+      dxDevice = IntPtr.Zero;
+      if (dxInfo != IntPtr.Zero) { try { Marshal.FreeHGlobal(dxInfo); } catch {} dxInfo = IntPtr.Zero; }
+      dxW = 0; dxH = 0;
+    }
+    static bool InitLocked(Rectangle primary) {
+      ResetLocked();
+      IntPtr dxgiDev = IntPtr.Zero, adapter = IntPtr.Zero, out1 = IntPtr.Zero, outDesc = IntPtr.Zero;
+      bool ok = false;
+      try {
+        int level;
+        int hr = D3D11CreateDevice(IntPtr.Zero, 1, IntPtr.Zero, 0x20, IntPtr.Zero, 0, 7, out dxDevice, out level, out dxContext);
+        if (hr != 0 || dxDevice == IntPtr.Zero || dxContext == IntPtr.Zero) return false;
+        Guid iid = IID_IDXGIDevice;
+        hr = Fn<QIFn>(dxDevice, 0)(dxDevice, ref iid, out dxgiDev);
+        if (hr != 0 || dxgiDev == IntPtr.Zero) return false;
+        hr = Fn<GetAdapterFn>(dxgiDev, 7)(dxgiDev, out adapter);
+        if (hr != 0 || adapter == IntPtr.Zero) return false;
+        outDesc = Marshal.AllocHGlobal(96);
+        for (uint i = 0; i < 16; i++) {
+          IntPtr output = IntPtr.Zero;
+          hr = Fn<EnumOutputsFn>(adapter, 7)(adapter, i, out output);
+          if (hr != 0 || output == IntPtr.Zero) break;
+          for (int z = 0; z < 96; z++) Marshal.WriteByte(outDesc, z, 0);
+          int hd = Fn<OutputDescFn>(output, 7)(output, outDesc);
+          // DXGI_OUTPUT_DESC is read from a raw buffer: marshalling its
+          // inline WCHAR[32] DeviceName through a delegate leaves zeroed
+          // fields on some .NET Framework builds. Offsets: RECT at 64,
+          // AttachedToDesktop at 80.
+          int dl = Marshal.ReadInt32(outDesc, 64), dt = Marshal.ReadInt32(outDesc, 68);
+          int dr = Marshal.ReadInt32(outDesc, 72), db = Marshal.ReadInt32(outDesc, 76);
+          int att = Marshal.ReadInt32(outDesc, 80);
+          bool match = hd == 0 && att != 0 && dl == primary.X && dt == primary.Y && dr == primary.X + primary.Width && db == primary.Y + primary.Height;
+          if (!match) { Rel(output); continue; }
+          Guid iidOut = IID_IDXGIOutput1;
+          hr = Fn<QIFn>(output, 0)(output, ref iidOut, out out1);
+          Rel(output);
+          if (hr == 0 && out1 != IntPtr.Zero) break;
+          out1 = IntPtr.Zero;
+        }
+        if (out1 == IntPtr.Zero) return false;
+        IntPtr dup = IntPtr.Zero;
+        // IDXGIOutput1::DuplicateOutput is vtable slot 22 (after GetDisplayModeList1,
+        // FindClosestMatchingMode1 and GetDisplaySurfaceData1).
+        hr = Fn<DuplicateOutputFn>(out1, 22)(out1, dxDevice, out dup);
+        if (hr != 0 || dup == IntPtr.Zero) return false;
+        dxDup = dup;
+        D3D11_TEXTURE2D_DESC sd = new D3D11_TEXTURE2D_DESC();
+        sd.Width = (uint)primary.Width; sd.Height = (uint)primary.Height; sd.MipLevels = 1; sd.ArraySize = 1;
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleCount = 1; sd.Usage = 3; sd.CPUAccessFlags = 0x20000;
+        hr = Fn<CreateTexture2DFn>(dxDevice, 5)(dxDevice, ref sd, IntPtr.Zero, out dxStaging);
+        if (hr != 0 || dxStaging == IntPtr.Zero) return false;
+        dxInfo = Marshal.AllocHGlobal(64);
+        if (dxInfo == IntPtr.Zero) return false;
+        dxW = primary.Width; dxH = primary.Height; dxHasFrame = false;
+        ok = true;
+        return true;
+      } catch { return false; }
+      finally {
+        try { if (out1 != IntPtr.Zero) Rel(out1); } catch {}
+        try { if (outDesc != IntPtr.Zero) Marshal.FreeHGlobal(outDesc); } catch {}
+        try { if (adapter != IntPtr.Zero) Rel(adapter); } catch {}
+        try { if (dxgiDev != IntPtr.Zero) Rel(dxgiDev); } catch {}
+        if (!ok) ResetLocked();
+      }
+    }
+    // Returns true when dxStaging holds a desktop frame (fresh or cached).
+    static bool AcquireIntoStagingLocked(out bool reset) {
+      reset = false;
+      int attempts = dxHasFrame ? 2 : 3;
+      for (int attempt = 0; attempt < attempts; attempt++) {
+        uint timeout = dxHasFrame ? 0u : 20u;
+        IntPtr res = IntPtr.Zero;
+        int hr = Fn<AcquireNextFrameFn>(dxDup, 8)(dxDup, timeout, dxInfo, out res);
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) break;
+        if (hr != 0) {
+          if (res != IntPtr.Zero) { try { Rel(res); } catch {} }
+          reset = true;
+          return false;
+        }
+        bool got = false;
+        try {
+          long lastPresent = Marshal.ReadInt64(dxInfo, 0);
+          // Pointer-only updates report LastPresentTime == 0 and may leave the
+          // desktop surface empty; release and look for a desktop frame.
+          if (lastPresent != 0) {
+            IntPtr frameTex = IntPtr.Zero;
+            Guid iidTex = IID_ID3D11Texture2D;
+            int qhr = Fn<QIFn>(res, 0)(res, ref iidTex, out frameTex);
+            if (qhr == 0 && frameTex != IntPtr.Zero) {
+              D3D11_TEXTURE2D_DESC fd;
+              Fn<TexDescFn>(frameTex, 10)(frameTex, out fd);
+              if (fd.Width == (uint)dxW && fd.Height == (uint)dxH && fd.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+                Fn<CopyResourceFn>(dxContext, 47)(dxContext, dxStaging, frameTex);
+                got = true;
+              }
+              Rel(frameTex);
+            }
+          }
+        } finally {
+          try { if (Fn<ReleaseFrameFn>(dxDup, 14)(dxDup) != 0) reset = true; } catch { reset = true; }
+          if (res != IntPtr.Zero) { try { Rel(res); } catch {} }
+        }
+        if (reset) return false;
+        if (got) { dxHasFrame = true; dxStagingSeq++; return true; }
+      }
+      return dxHasFrame;
+    }
+    #if UNSAFE
+    static unsafe void CopyStagingTo(DibFrame dst, D3D11_MAPPED_SUBRESOURCE mapped, int offX, int offY) {
+      int w = dst.Width, h = dst.Height;
+      IntPtr pData = mapped.pData;
+      int pitch = (int)mapped.RowPitch;
+      // Large frames are converted in parallel row bands; each band writes
+      // disjoint destination rows while reading the immutable mapped staging
+      // texture. Small crops stay on the current thread to avoid Parallel.For
+      // overhead dominating short captures.
+      if ((long)w * h >= 262144 && h >= 64) {
+        int chunks = Math.Min(8, Math.Max(2, Environment.ProcessorCount / 2));
+        Parallel.For(0, chunks, c => {
+          int y0 = (c * h) / chunks, y1 = ((c + 1) * h) / chunks;
+          if (y1 > y0) CopyStagingRows(pData, pitch, dst, offX, offY, y0, y1);
+        });
+      } else {
+        CopyStagingRows(pData, pitch, dst, offX, offY, 0, h);
+      }
+    }
+    static unsafe void CopyStagingRows(IntPtr pData, int pitch, DibFrame dst, int offX, int offY, int y0, int y1) {
+      int w = dst.Width;
+      int groups = w >> 2, rem = w - (groups << 2), end = groups << 2;
+      byte* sb = (byte*)pData.ToPointer();
+      byte* db = (byte*)dst.Bits.ToPointer();
+      int dstride = dst.Stride;
+      for (int y = y0; y < y1; y++) {
+        byte* sp = sb + (offY + y) * pitch + offX * 4;
+        byte* dp = db + y * dstride;
+        for (int x = 0; x < end; x += 4) {
+          uint s0 = *(uint*)(sp + x * 4);
+          uint s1 = *(uint*)(sp + x * 4 + 4);
+          uint s2 = *(uint*)(sp + x * 4 + 8);
+          uint s3 = *(uint*)(sp + x * 4 + 12);
+          uint* o = (uint*)(dp + (x >> 2) * 12);
+          o[0] = (s0 & 0x00FFFFFFu) | ((s1 & 0xFFu) << 24);
+          o[1] = ((s1 >> 8) & 0xFFFFu) | ((s2 & 0xFFFFu) << 16);
+          o[2] = ((s2 >> 16) & 0xFFu) | ((s3 & 0xFFFFFFu) << 8);
+        }
+        if (rem > 0) {
+          byte* tp = dp + groups * 12;
+          for (int x = end; x < w; x++) {
+            uint s = *(uint*)(sp + x * 4);
+            *tp++ = (byte)s; *tp++ = (byte)(s >> 8); *tp++ = (byte)(s >> 16);
+          }
+        }
+      }
+    }
+#else
+    static void CopyStagingTo(DibFrame dst, D3D11_MAPPED_SUBRESOURCE mapped, int offX, int offY) {
+      int w = dst.Width, h = dst.Height;
+      int groups = w >> 2, rem = w - (groups << 2), end = groups << 2;
+      int fullWords = groups * 3;
+      if (dxSrcWords == null || dxSrcWords.Length < w) dxSrcWords = new int[w];
+      int wordCap = fullWords + 3;
+      if (dxDstWords == null || dxDstWords.Length < wordCap) dxDstWords = new int[wordCap];
+      if (rem > 0 && (dxTailBuf == null || dxTailBuf.Length < 12)) dxTailBuf = new byte[12];
+      int[] src = dxSrcWords, outw = dxDstWords;
+      byte[] tail = dxTailBuf;
+      IntPtr bits = dst.Bits;
+      int pitch = (int)mapped.RowPitch, dstride = dst.Stride;
+      for (int y = 0; y < h; y++) {
+        // One row of BGRA pixels into managed ints, then pack four pixels
+        // (16 bytes) into three BGR words (12 bytes) so the inner loop does
+        // 3 writes per 4 pixels instead of 12 per-pixel byte accesses.
+        Marshal.Copy(IntPtr.Add(mapped.pData, (offY + y) * pitch + offX * 4), src, 0, w);
+        int di = 0;
+        for (int x = 0; x < end; x += 4) {
+          uint s0 = (uint)src[x], s1 = (uint)src[x + 1], s2 = (uint)src[x + 2], s3 = (uint)src[x + 3];
+          outw[di++] = (int)((s0 & 0x00FFFFFFu) | ((s1 & 0xFFu) << 24));
+          outw[di++] = (int)(((s1 >> 8) & 0xFFFFu) | ((s2 & 0xFFFFu) << 16));
+          outw[di++] = (int)(((s2 >> 16) & 0xFFu) | ((s3 & 0xFFFFFFu) << 8));
+        }
+        IntPtr dstRow = IntPtr.Add(bits, y * dstride);
+        if (fullWords > 0) Marshal.Copy(outw, 0, dstRow, fullWords);
+        if (rem > 0) {
+          int ti = 0;
+          for (int x = end; x < w; x++) {
+            uint s = (uint)src[x];
+            tail[ti++] = (byte)s; tail[ti++] = (byte)(s >> 8); tail[ti++] = (byte)(s >> 16);
+          }
+          Marshal.Copy(tail, 0, IntPtr.Add(dstRow, fullWords * 4), ti);
+        }
+      }
+    }
+#endif
+    // Read-only downscale straight from the mapped staging frame into a
+    // caller-provided 24bpp buffer; avoids copying the full frame into a DIB
+    // for snap/zoom paths that only encode a scaled JPEG. Returns false so
+    // callers fall back to the existing DIB/GDI path when DXGI cannot serve
+    // the rect or the build has no unsafe scaler.
+    public static bool TryCaptureScaled(Rectangle r, int nw, int nh, byte[] dst, int dstride) {
+#if UNSAFE
+      if (dst == null || r.Width <= 0 || r.Height <= 0 || nw < 2 || nh < 2) return false;
+      if (nw >= r.Width && nh >= r.Height) return false;
+      int pw = GetSystemMetrics(0), ph = GetSystemMetrics(1);
+      if (pw < 64 || ph < 64) return false;
+      if (r.X < 0 || r.Y < 0 || r.Width < 1 || r.Height < 1 || r.X > pw - r.Width || r.Y > ph - r.Height) return false;
+      lock (dxSync) {
+        long now = DateTime.UtcNow.Ticks;
+        if (dxDup != IntPtr.Zero && (pw != dxW || ph != dxH)) ResetLocked();
+        if (dxDup == IntPtr.Zero) {
+          if (now < dxNextTry) return false;
+          if (!InitLocked(new Rectangle(0, 0, pw, ph))) { dxNextTry = now + 50L * 1000L * 1000L; return false; }
+        }
+        if (dxW != pw || dxH != ph) return false;
+        bool reset = false;
+        if (!AcquireIntoStagingLocked(out reset)) {
+          if (reset) { ResetLocked(); dxNextTry = DateTime.UtcNow.Ticks + 50L * 1000L * 1000L; }
+          return false;
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        int hr = Fn<MapFn>(dxContext, 14)(dxContext, dxStaging, 0, 1, 0, out mapped);
+        if (hr != 0) { ResetLocked(); dxNextTry = DateTime.UtcNow.Ticks + 50L * 1000L * 1000L; return false; }
+        bool ok = mapped.pData != IntPtr.Zero;
+        try {
+          if (ok) {
+            int pitch = (int)mapped.RowPitch;
+            IntPtr sbase = IntPtr.Add(mapped.pData, (int)((long)r.Y * pitch + (long)r.X * 4));
+            BoxScaleBgra24(sbase, pitch, r.Width, r.Height, dst, dstride, nw, nh);
+          }
+        } catch { ok = false; }
+        finally { try { Fn<UnmapFn>(dxContext, 15)(dxContext, dxStaging, 0); } catch { ok = false; } }
+        if (!ok) { ResetLocked(); dxNextTry = DateTime.UtcNow.Ticks + 50L * 1000L * 1000L; return false; }
+        return true;
+      }
+#else
+      return false;
+#endif
+    }
+    public static void ForgetCopied(DibFrame dst) {
+      lock (dxSync) {
+        if (ReferenceEquals(dxCopiedDst, dst)) { dxCopiedDst = null; dxCopiedSeq = -1; }
+      }
+    }
+    public static bool TryRefresh(DibFrame dst, Rectangle r, bool allowCachedFrame, out bool reused) {
+      reused = false;
+      if (dst == null || dst.Width < 64 || dst.Height < 64) return false;
+      if (dst.Width != r.Width || dst.Height != r.Height) return false;
+      int pw = GetSystemMetrics(0), ph = GetSystemMetrics(1);
+      if (pw < 64 || ph < 64) return false;
+      // Any crop fully inside the primary display can be sliced out of the
+      // duplicated primary frame; multi-monitor/off-primary rects use GDI.
+      if (r.X < 0 || r.Y < 0 || r.Width < 1 || r.Height < 1 || r.X > pw - r.Width || r.Y > ph - r.Height) return false;
+      lock (dxSync) {
+        long now = DateTime.UtcNow.Ticks;
+        // Primary resolution changes invalidate the duplication/staging pair.
+        if (dxDup != IntPtr.Zero && (pw != dxW || ph != dxH)) ResetLocked();
+        if (dxDup == IntPtr.Zero) {
+          if (now < dxNextTry) return false;
+          if (!InitLocked(new Rectangle(0, 0, pw, ph))) { dxNextTry = now + 50L * 1000L * 1000L; return false; }
+        }
+        if (dxW != pw || dxH != ph) return false;
+        bool reset = false;
+        if (!AcquireIntoStagingLocked(out reset)) {
+          if (reset) { ResetLocked(); dxNextTry = DateTime.UtcNow.Ticks + 50L * 1000L * 1000L; }
+          return false;
+        }
+        if (allowCachedFrame && ReferenceEquals(dxCopiedDst, dst) && dxCopiedSeq == dxStagingSeq &&
+            dxCopiedX == r.X && dxCopiedY == r.Y && dxCopiedW == r.Width && dxCopiedH == r.Height) { reused = true; return true; }
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        int hr = Fn<MapFn>(dxContext, 14)(dxContext, dxStaging, 0, 1, 0, out mapped);
+        if (hr != 0) { ResetLocked(); dxNextTry = DateTime.UtcNow.Ticks + 50L * 1000L * 1000L; return false; }
+        bool ok = true;
+        try { CopyStagingTo(dst, mapped, r.X, r.Y); }
+        catch { ok = false; }
+        finally { try { Fn<UnmapFn>(dxContext, 15)(dxContext, dxStaging, 0); } catch { ok = false; } }
+        if (!ok) { ResetLocked(); dxNextTry = DateTime.UtcNow.Ticks + 50L * 1000L * 1000L; return false; }
+        if (allowCachedFrame) {
+          dxCopiedDst = dst; dxCopiedSeq = dxStagingSeq;
+          dxCopiedX = r.X; dxCopiedY = r.Y; dxCopiedW = r.Width; dxCopiedH = r.Height;
+        } else if (ReferenceEquals(dxCopiedDst, dst)) {
+          dxCopiedDst = null; dxCopiedSeq = -1;
+        }
+        return true;
+      }
+    }
   }
 
+  // Direct 24bpp DIB screen capture: BitBlt straight into a top-down DIB
+  // section (no GDI+ CopyFromScreen overhead and no intermediate bitmap).
+  // The Bitmap wrapper is created lazily only for paths that need GDI+
+  // drawing/JPEG encoding; hashing and diffing read Bits directly.
+  sealed class DibFrame : IDisposable {
+    public readonly int Width, Height, Stride;
+    public readonly IntPtr Bits;
+    Bitmap bmp;
+    IntPtr hbmp;
+    bool disposed;
+    public Bitmap Bmp {
+      get {
+        if (bmp == null) bmp = new Bitmap(Width, Height, Stride, PixelFormat.Format24bppRgb, Bits);
+        return bmp;
+      }
+    }
+    public DibFrame(Rectangle r) : this(r.Width, r.Height) {
+      try { Refresh(r); }
+      catch {
+        if (hbmp != IntPtr.Zero) { try { DeleteObject(hbmp); } catch {} hbmp = IntPtr.Zero; }
+        throw;
+      }
+    }
+    public DibFrame(int width, int height) {
+      if (width < 1) width = 1;
+      if (height < 1) height = 1;
+      Width = width; Height = height;
+      Stride = ((Width * 24 + 31) / 32) * 4;
+      var bi = new BITMAPINFO();
+      bi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+      bi.bmiHeader.biWidth = Width;
+      bi.bmiHeader.biHeight = -Height;
+      bi.bmiHeader.biPlanes = 1;
+      bi.bmiHeader.biBitCount = 24;
+      bi.bmiHeader.biCompression = 0;
+      IntPtr sdc = GetDC(IntPtr.Zero);
+      if (sdc == IntPtr.Zero) throw new InvalidOperationException("Display unavailable");
+      try {
+        IntPtr bits;
+        hbmp = CreateDIBSection(sdc, ref bi, 0, out bits, IntPtr.Zero, 0);
+        if (hbmp == IntPtr.Zero || bits == IntPtr.Zero) throw new InvalidOperationException("Screen buffer unavailable");
+        Bits = bits;
+      } catch {
+        if (hbmp != IntPtr.Zero) { try { DeleteObject(hbmp); } catch {} hbmp = IntPtr.Zero; }
+        throw;
+      } finally {
+        try { ReleaseDC(IntPtr.Zero, sdc); } catch {}
+      }
+    }
+    public bool Disposed { get { return disposed; } }
+    // Reuse the existing DIB allocation for a new capture of the same size
+    // (skips CreateDIBSection / 16 MB kernel allocation churn).
+    public void Refresh(Rectangle r, bool allowCachedFrame = false) {
+      bool reused;
+      Refresh(r, allowCachedFrame, out reused);
+    }
+    public void Refresh(Rectangle r, bool allowCachedFrame, out bool reused) {
+      reused = false;
+      if (disposed) throw new ObjectDisposedException("DibFrame");
+      try { if (DxgiGrabber.TryRefresh(this, r, allowCachedFrame, out reused)) return; } catch { reused = false; }
+      DxgiGrabber.ForgetCopied(this);
+      IntPtr sdc = GetDC(IntPtr.Zero);
+      if (sdc == IntPtr.Zero) throw new InvalidOperationException("Display unavailable");
+      IntPtr mdc = IntPtr.Zero, old = IntPtr.Zero;
+      try {
+        mdc = CreateCompatibleDC(sdc);
+        if (mdc == IntPtr.Zero) throw new InvalidOperationException("Display capture unavailable");
+        old = SelectObject(mdc, hbmp);
+        if (!BitBlt(mdc, 0, 0, Width, Height, sdc, r.X, r.Y, 0x40CC0020))
+          throw new InvalidOperationException("Screen capture failed");
+      } finally {
+        if (mdc != IntPtr.Zero) {
+          if (old != IntPtr.Zero) { try { SelectObject(mdc, old); } catch {} }
+          try { DeleteDC(mdc); } catch {}
+        }
+        try { ReleaseDC(IntPtr.Zero, sdc); } catch {}
+      }
+    }
+    // Copy a same-size sub-rectangle from another DIB (memory-to-memory, no
+    // screen read). Lets a settled-screen sample double as the next snapshot.
+    public void CopyFrom(DibFrame src, int sx, int sy) {
+      if (disposed) throw new ObjectDisposedException("DibFrame");
+      if (src == null || src.disposed) throw new ArgumentException("source frame unavailable");
+      if (sx < 0 || sy < 0 || sx + Width > src.Width || sy + Height > src.Height) throw new ArgumentOutOfRangeException("sx");
+      DxgiGrabber.ForgetCopied(this);
+      IntPtr sdc = GetDC(IntPtr.Zero);
+      if (sdc == IntPtr.Zero) throw new InvalidOperationException("Display unavailable");
+      IntPtr ddc = IntPtr.Zero, cdc = IntPtr.Zero, oldD = IntPtr.Zero, oldS = IntPtr.Zero;
+      try {
+        ddc = CreateCompatibleDC(sdc);
+        cdc = CreateCompatibleDC(sdc);
+        if (ddc == IntPtr.Zero || cdc == IntPtr.Zero) throw new InvalidOperationException("Screen buffer unavailable");
+        oldD = SelectObject(ddc, hbmp);
+        oldS = SelectObject(cdc, src.hbmp);
+        if (!BitBlt(ddc, 0, 0, Width, Height, cdc, sx, sy, 0x00CC0020))
+          throw new InvalidOperationException("Screen buffer copy failed");
+      } finally {
+        if (ddc != IntPtr.Zero) {
+          if (oldD != IntPtr.Zero) { try { SelectObject(ddc, oldD); } catch {} }
+          try { DeleteDC(ddc); } catch {}
+        }
+        if (cdc != IntPtr.Zero) {
+          if (oldS != IntPtr.Zero) { try { SelectObject(cdc, oldS); } catch {} }
+          try { DeleteDC(cdc); } catch {}
+        }
+        try { ReleaseDC(IntPtr.Zero, sdc); } catch {}
+      }
+    }
+    public void Dispose() {
+      if (disposed) return;
+      disposed = true;
+      DxgiGrabber.ForgetCopied(this);
+      if (bmp != null) { try { bmp.Dispose(); } catch {} bmp = null; }
+      if (hbmp != IntPtr.Zero) { try { DeleteObject(hbmp); } catch {} hbmp = IntPtr.Zero; }
+    }
+  }
+
+  
   static int markX = 0, markY = 0;
 
   // Capture a desktop rectangle into the reusable in-memory buffer (before reference).
   public static int[] MarkScreenRect(int x, int y, int w, int h) {
     Rectangle r = ClampToVirtual(x, y, w, h);
-    using (var bmp = CaptureRect(r)) {
-      var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-      try {
-        markStride = data.Stride; markW = bmp.Width; markH = bmp.Height;
-        markX = r.X; markY = r.Y;
-        markBuf = new byte[markStride * markH];
-        Marshal.Copy(data.Scan0, markBuf, 0, markBuf.Length);
-      } finally { bmp.UnlockBits(data); }
-      return new int[] { r.X, r.Y, bmp.Width, bmp.Height };
+    var prev = markFrame;
+    if (prev != null && !prev.Disposed && prev.Width == r.Width && prev.Height == r.Height) {
+      prev.Refresh(r);
+      markX = r.X; markY = r.Y;
+      return new int[] { r.X, r.Y, prev.Width, prev.Height };
     }
+    var frame = CaptureRect(r);
+    markW = frame.Width; markH = frame.Height;
+    markX = r.X; markY = r.Y;
+    markFrame = frame;
+    if (prev != null) { try { prev.Dispose(); } catch {} }
+    return new int[] { r.X, r.Y, frame.Width, frame.Height };
   }
 
   public static int[] MarkScreen() {
@@ -534,130 +1144,242 @@ public static class OSK {
   }
 
   // Async mark capture: the worker captures while the host scans focus/UIA,
-  // then MarkFinish() publishes the buffer used by DiffMark* and returns the rect.
-  static byte[] amBuf = null; static int amStride = 0, amW = 0, amH = 0, amX = 0, amY = 0;
-  static string amErr = null; static System.Threading.Thread amThread = null;
-  static System.Threading.ManualResetEvent amDone = null; static int amGen = 0;
+  // then MarkFinish() publishes the frame used by DiffMark* and returns the rect.
+  static DibFrame amFrame = null; static int amW = 0, amH = 0, amX = 0, amY = 0;
+  static string amErr = null;
+  static readonly object amSync = new object();
+  static bool amFinished = true;
+  static int amGen = 0;
   public static void MarkStart(int x, int y, int w, int h) {
-    int gen = ++amGen;
-    amBuf = null; amErr = null;
-    // Each capture keeps its own completion event: a delayed worker from an
-    // earlier call must never signal (or overwrite) the newer capture.
-    var done = new System.Threading.ManualResetEvent(false);
-    var prev = amDone;
-    amDone = done;
-    if (prev != null) { try { prev.Close(); } catch {} }
-    try {
-      Rectangle r = ClampToVirtual(x, y, w, h);
-      int rx = r.X, ry = r.Y, rw = r.Width, rh = r.Height;
-      amThread = new System.Threading.Thread(() => {
-        try {
-          using (var bmp = CaptureRect(new Rectangle(rx, ry, rw, rh))) {
-            var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-            try {
-              byte[] buf = new byte[data.Stride * bmp.Height];
-              Marshal.Copy(data.Scan0, buf, 0, buf.Length);
-              // Drop the result when a newer MarkStart has superseded this capture.
-              if (gen == amGen) { amStride = data.Stride; amW = bmp.Width; amH = bmp.Height; amX = rx; amY = ry; amBuf = buf; }
-            } finally { bmp.UnlockBits(data); }
+    lock (amSync) {
+      int gen = ++amGen;
+      var staleAm = amFrame; amFrame = null; if (staleAm != null) { try { staleAm.Dispose(); } catch {} }
+      amErr = null;
+      amFinished = false;
+      try {
+        Rectangle r = ClampToVirtual(x, y, w, h);
+        int rx = r.X, ry = r.Y, rw = r.Width, rh = r.Height;
+        bool queued = System.Threading.ThreadPool.QueueUserWorkItem(delegate(object state) {
+          try {
+            var frame = CaptureRect(new Rectangle(rx, ry, rw, rh));
+            // Drop the result when a newer MarkStart has superseded this capture.
+            lock (amSync) {
+              if (gen == amGen) { amW = frame.Width; amH = frame.Height; amX = rx; amY = ry; amFrame = frame; }
+              else { try { frame.Dispose(); } catch {} }
+            }
+          } catch (Exception e) {
+            lock (amSync) { if (gen == amGen) amErr = e.Message; }
+          } finally {
+            lock (amSync) {
+              if (gen == amGen) { amFinished = true; Monitor.PulseAll(amSync); }
+            }
           }
-        } catch (Exception e) { if (gen == amGen) amErr = e.Message; }
-        finally { try { done.Set(); } catch {} }
-      });
-      amThread.IsBackground = true;
-      amThread.Start();
-    } catch (Exception e) {
-      if (gen == amGen) amErr = e.Message;
-      try { done.Set(); } catch {}
+        });
+        if (!queued && gen == amGen) {
+          amErr = "screen capture worker queue unavailable";
+          amFinished = true;
+          Monitor.PulseAll(amSync);
+        }
+      } catch (Exception e) {
+        if (gen == amGen) { amErr = e.Message; amFinished = true; Monitor.PulseAll(amSync); }
+      }
     }
   }
   public static int[] MarkFinish() {
+    DibFrame frame = null;
     bool ok = false;
-    try { ok = amDone != null && amDone.WaitOne(8000); } catch {}
-    if (!ok || amBuf == null || amErr != null) return null;
-    markBuf = amBuf; markStride = amStride; markW = amW; markH = amH; markX = amX; markY = amY;
+    lock (amSync) {
+      DateTime deadline = DateTime.UtcNow.AddMilliseconds(8000);
+      while (!amFinished) {
+        int left = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+        if (left <= 0) break;
+        Monitor.Wait(amSync, left);
+      }
+      bool timedOut = !amFinished;
+      if (timedOut) { amGen++; amFinished = true; }
+      frame = amFrame; amFrame = null;
+      ok = !timedOut && frame != null && amErr == null;
+    }
+    if (!ok || frame == null) {
+      if (frame != null) { try { frame.Dispose(); } catch {} }
+      return null;
+    }
+    var prev = markFrame;
+    markFrame = frame; markW = frame.Width; markH = frame.Height; markX = amX; markY = amY;
+    if (prev != null) { try { prev.Dispose(); } catch {} }
     return new int[] { markX, markY, markW, markH };
   }
 
-  // Diff one locked mark-sized capture against the mark inside (rx,ry,rw,rh).
-  static string DiffBmpRegion(Bitmap bmp, int rx, int ry, int rw, int rh) {
+  // Diff one raw 24bpp capture against the mark inside (rx,ry,rw,rh).
+  // Rows are independent: large regions are split into chunks across cores.
+  // Row scratch buffers are thread-local so repeated change polls keep GC quiet.
+  [ThreadStatic] static byte[] diffRowBuf = null;
+  [ThreadStatic] static byte[] diffMarkRowBuf = null;
+  static long DiffRows(IntPtr bits, int stride, IntPtr mbits, int mstride, int rx, int baseY, int y0, int y1, int rowBytes) {
+    byte[] row = diffRowBuf;
+    if (row == null || row.Length < rowBytes) { row = new byte[rowBytes]; diffRowBuf = row; }
+    byte[] mrow = diffMarkRowBuf;
+    if (mrow == null || mrow.Length < rowBytes) { mrow = new byte[rowBytes]; diffMarkRowBuf = mrow; }
+    long local = 0;
+    for (int y = y0; y < y1; y++) {
+      Marshal.Copy(IntPtr.Add(bits, (baseY + y) * stride + rx * 3), row, 0, rowBytes);
+      Marshal.Copy(IntPtr.Add(mbits, (baseY + y) * mstride + rx * 3), mrow, 0, rowBytes);
+      for (int i = 0; i < rowBytes; i += 3) {
+        int d0 = row[i] - mrow[i]; if (d0 < 0) d0 = -d0; if (d0 > 12) { local++; continue; }
+        int d1 = row[i + 1] - mrow[i + 1]; if (d1 < 0) d1 = -d1; if (d1 > 12) { local++; continue; }
+        int d2 = row[i + 2] - mrow[i + 2]; if (d2 < 0) d2 = -d2; if (d2 > 12) local++;
+      }
+    }
+    return local;
+  }
+  static string DiffBmpRegion(IntPtr bits, int stride, int rx, int ry, int rw, int rh) {
+    var mark = markFrame;
+    if (mark == null) return "0,0";
     if (rw <= 0 || rh <= 0) { rx = 0; ry = 0; rw = markW; rh = markH; }
     rx = Math.Max(0, Math.Min(rx, markW)); ry = Math.Max(0, Math.Min(ry, markH));
     rw = Math.Min(rw, markW - rx); rh = Math.Min(rh, markH - ry);
     if (rw <= 0 || rh <= 0) return "0,0";
-    var rect = new Rectangle(rx, ry, rw, rh);
-    var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
-    try {
-      int stride = data.Stride;
-      byte[] row = new byte[stride];
-      long changed = 0, total = (long)rw * rh;
-      for (int y = 0; y < rh; y++) {
-        Marshal.Copy(IntPtr.Add(data.Scan0, y * stride), row, 0, stride);
-        int rowStart = (ry + y) * markStride + rx * 3;
-        for (int x = 0; x < rw; x++) {
-          int i = x * 3;
-          int d0 = Math.Abs(row[i] - markBuf[rowStart + i]);
-          int d1 = Math.Abs(row[i + 1] - markBuf[rowStart + i + 1]);
-          int d2 = Math.Abs(row[i + 2] - markBuf[rowStart + i + 2]);
-          if (Math.Max(d0, Math.Max(d1, d2)) > 12) changed++;
-        }
-      }
-      return changed + "," + total;
-    } finally { bmp.UnlockBits(data); }
+    int rowBytes = rw * 3;
+    long total = (long)rw * rh;
+    long changed = 0;
+    IntPtr mbits = mark.Bits;
+    int mstride = mark.Stride;
+    if (total <= 200000) {
+      changed = DiffRows(bits, stride, mbits, mstride, rx, ry, 0, rh, rowBytes);
+    } else {
+      const int CHUNK = 48;
+      int chunks = (rh + CHUNK - 1) / CHUNK;
+      Parallel.For(0, chunks, c => {
+        int y0 = c * CHUNK, y1 = Math.Min(rh, y0 + CHUNK);
+        long local = DiffRows(bits, stride, mbits, mstride, rx, ry, y0, y1, rowBytes);
+        if (local > 0) Interlocked.Add(ref changed, local);
+      });
+    }
+    return changed + "," + total;
   }
 
   // Capture the same rectangle again and diff it against the mark inside (rx,ry,rw,rh).
+  // Reusable scratch frame for diff captures (same size reuses the DIB).
+  static DibFrame diffFrame = null;
   public static string DiffMarkRegion(int rx, int ry, int rw, int rh) {
-    if (markBuf == null) return "nomark";
-    using (var bmp = CaptureRect(new Rectangle(markX, markY, markW, markH))) {
-      if (bmp.Width != markW || bmp.Height != markH) return "size-mismatch";
-      return DiffBmpRegion(bmp, rx, ry, rw, rh);
+    if (markFrame == null) return "nomark";
+    Rectangle r = new Rectangle(markX, markY, markW, markH);
+    if (diffFrame == null || diffFrame.Disposed || diffFrame.Width != r.Width || diffFrame.Height != r.Height) {
+      if (diffFrame != null) { try { diffFrame.Dispose(); } catch {} }
+      diffFrame = new DibFrame(r);
+    } else {
+      diffFrame.Refresh(r);
     }
+    if (diffFrame.Width != markW || diffFrame.Height != markH) return "size-mismatch";
+    return DiffBmpRegion(diffFrame.Bits, diffFrame.Stride, rx, ry, rw, rh);
   }
 
   // Whole view + target region from ONE capture: "changed,total,regionChanged,regionTotal".
   public static string DiffMarkBoth(int rx, int ry, int rw, int rh) {
-    if (markBuf == null) return "nomark";
-    using (var bmp = CaptureRect(new Rectangle(markX, markY, markW, markH))) {
-      if (bmp.Width != markW || bmp.Height != markH) return "size-mismatch";
-      string whole = DiffBmpRegion(bmp, 0, 0, 0, 0);
-      string region = (rw <= 0 || rh <= 0) ? "0,0" : DiffBmpRegion(bmp, rx, ry, rw, rh);
-      return whole + "," + region;
+    if (markFrame == null) return "nomark";
+    Rectangle r = new Rectangle(markX, markY, markW, markH);
+    if (diffFrame == null || diffFrame.Disposed || diffFrame.Width != r.Width || diffFrame.Height != r.Height) {
+      if (diffFrame != null) { try { diffFrame.Dispose(); } catch {} }
+      diffFrame = new DibFrame(r);
+    } else {
+      diffFrame.Refresh(r);
     }
+    if (diffFrame.Width != markW || diffFrame.Height != markH) return "size-mismatch";
+    string whole = DiffBmpRegion(diffFrame.Bits, diffFrame.Stride, 0, 0, 0, 0);
+    string region = (rw <= 0 || rh <= 0) ? "0,0" : DiffBmpRegion(diffFrame.Bits, diffFrame.Stride, rx, ry, rw, rh);
+    return whole + "," + region;
   }
 
   // Live-mode snapshot: capture a desktop rectangle and return a downscaled JPEG in memory.
   // Cache the JPEG encoder lookup (GetImageEncoders is a GDI+ enumeration).
   static ImageCodecInfo jpegCodec = null;
+  static float markerCachePx = -1f;
+  static Dictionary<string, int> markerWidths = new Dictionary<string, int>();
+  static Font markerFont = null; static float markerFontPx = -1f;
+  static Pen markerBoxPen = null, markerBorderPen = null;
+  static SolidBrush markerBadgeBrush = null, markerLabelBrush = null;
+  static StringFormat markerFormat = null;
+  static void EnsureMarkerStyle(float px) {
+    if (markerFont == null || markerFontPx != px) {
+      if (markerFont != null) { try { markerFont.Dispose(); } catch {} }
+      markerFont = new Font("Segoe UI", px, FontStyle.Bold, GraphicsUnit.Pixel);
+      markerFontPx = px;
+    }
+    if (markerBoxPen == null) {
+      markerBoxPen = new Pen(Color.FromArgb(235, 23, 99, 230), 2f);
+      markerBorderPen = new Pen(Color.White, 1f);
+      markerBadgeBrush = new SolidBrush(Color.FromArgb(250, 23, 99, 230));
+      markerLabelBrush = new SolidBrush(Color.White);
+      markerFormat = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+    }
+  }
+  static int MarkerBadgeWidth(Graphics g2, Font font, float px, string txt) {
+    if (px != markerCachePx) { markerWidths.Clear(); markerCachePx = px; }
+    int bw;
+    if (!markerWidths.TryGetValue(txt, out bw)) {
+      bw = (int)Math.Ceiling(g2.MeasureString(txt, font).Width) + 6;
+      if (markerWidths.Count > 512) markerWidths.Clear();
+      markerWidths[txt] = bw;
+    }
+    return bw;
+  }
   public static ImageCodecInfo JpegCodec() {
     if (jpegCodec == null) {
       foreach (var c in ImageCodecInfo.GetImageEncoders()) if (c.MimeType == "image/jpeg") { jpegCodec = c; break; }
     }
     return jpegCodec;
   }
+  static Dictionary<long, EncoderParameters> jpegParamCache = new Dictionary<long, EncoderParameters>();
+  static EncoderParameters JpegParams(long quality) {
+    EncoderParameters ep;
+    if (!jpegParamCache.TryGetValue(quality, out ep)) {
+      if (jpegParamCache.Count >= 16) jpegParamCache.Clear();
+      ep = new EncoderParameters(1);
+      ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+      jpegParamCache[quality] = ep;
+    }
+    return ep;
+  }
+  static System.IO.MemoryStream jpegStreamBuf = null;
+  static System.IO.MemoryStream JpegStream(int w, int h) {
+    long est = ((long)w * h) / 8;
+    int cap = est < 16384 ? 16384 : (est > 1048576 ? 1048576 : (int)est);
+    // Reuse one encode stream across snapshots to avoid a ~87 KB LOH stream
+    // allocation (and occasional growth copy) on every JPEG render.
+    if (jpegStreamBuf == null) jpegStreamBuf = new System.IO.MemoryStream(cap);
+    else {
+      jpegStreamBuf.SetLength(0);
+      jpegStreamBuf.Position = 0;
+      if (jpegStreamBuf.Capacity < cap) jpegStreamBuf.Capacity = cap;
+    }
+    return jpegStreamBuf;
+  }
 
   // No PNG, no disk write - one call ~130-160 ms at 2880x1920 -> 1024 wide.
   public static byte[] SnapJpegRect(int rx, int ry, int rw, int rh, int maxEdge, int quality) {
     Rectangle b = ClampToVirtual(rx, ry, rw, rh);
-    using (var full = CaptureRect(b)) {
-      int nw = b.Width, nh = b.Height;
-      if (Math.Max(nw, nh) > maxEdge) {
-        double s = (double)maxEdge / Math.Max(nw, nh);
-        nw = Math.Max(2, (int)Math.Round(b.Width * s)); nh = Math.Max(2, (int)Math.Round(b.Height * s));
-      }
-      using (var small = new Bitmap(nw, nh, PixelFormat.Format24bppRgb)) {
-        using (var g2 = Graphics.FromImage(small)) {
-          g2.InterpolationMode = InterpolationMode.Bilinear;
-          g2.DrawImage(full, 0, 0, nw, nh);
-        }
-        ImageCodecInfo jpg = JpegCodec();
-        using (var ms = new System.IO.MemoryStream()) {
-          var ep = new EncoderParameters(1);
-          ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
-          small.Save(ms, jpg, ep);
+    int nw = b.Width, nh = b.Height;
+    if (Math.Max(nw, nh) > maxEdge) {
+      double s = (double)maxEdge / Math.Max(nw, nh);
+      nw = Math.Max(2, (int)Math.Round(b.Width * s)); nh = Math.Max(2, (int)Math.Round(b.Height * s));
+    }
+    if (nw != b.Width || nh != b.Height) {
+      int dstride = ((nw * 24 + 31) / 32) * 4;
+      EnsureScaleDst(dstride * nh);
+      if (DxgiGrabber.TryCaptureScaled(b, nw, nh, scaleDstBuf, dstride)) {
+        using (var small = WrapScaled(nw, nh)) {
+          var ms = JpegStream(nw, nh);
+          small.Save(ms, JpegCodec(), JpegParams(quality));
           return ms.ToArray();
         }
       }
+    }
+    var full = CaptureSync(b, true);
+    using (var small = MakeScaled(full, nw, nh)) {
+      ImageCodecInfo jpg = JpegCodec();
+      var ms = JpegStream(nw, nh);
+      small.Save(ms, jpg, JpegParams(quality));
+      return ms.ToArray();
     }
   }
 
@@ -676,31 +1398,48 @@ public static class OSK {
     Rectangle src = ClampToVirtual(ax, ay, aw, ah);
     int w0 = src.Width, h0 = src.Height;
     if (maxEdge < 64) maxEdge = 64;
-    using (var full = CaptureRect(src)) {
-      int maxDim = Math.Max(w0, h0);
-      double scale = (double)maxEdge / maxDim;
-      if (scale > 4.0) scale = 4.0;
-      int nw = Math.Max(2, (int)Math.Round(w0 * scale));
-      int nh = Math.Max(2, (int)Math.Round(h0 * scale));
-      if (Math.Max(nw, nh) > maxEdge) {
-        double s2 = (double)maxEdge / Math.Max(nw, nh);
-        nw = Math.Max(2, (int)Math.Round(nw * s2));
-        nh = Math.Max(2, (int)Math.Round(nh * s2));
-      }
-      using (var crop = new Bitmap(nw, nh, PixelFormat.Format24bppRgb)) {
-        using (var g2 = Graphics.FromImage(crop)) {
-          g2.InterpolationMode = InterpolationMode.HighQualityBicubic;
-          g2.PixelOffsetMode = PixelOffsetMode.HighQuality;
-          g2.DrawImage(full, new Rectangle(0, 0, nw, nh), new Rectangle(0, 0, w0, h0), GraphicsUnit.Pixel);
-        }
-        ImageCodecInfo jpg = JpegCodec();
-        using (var ms = new System.IO.MemoryStream()) {
-          var ep = new EncoderParameters(1);
-          ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
-          crop.Save(ms, jpg, ep);
-          return nw + "," + nh + "," + Convert.ToBase64String(ms.ToArray());
+    int maxDim = Math.Max(w0, h0);
+    double scale = (double)maxEdge / maxDim;
+    if (scale > 4.0) scale = 4.0;
+    int nw = Math.Max(2, (int)Math.Round(w0 * scale));
+    int nh = Math.Max(2, (int)Math.Round(h0 * scale));
+    if (Math.Max(nw, nh) > maxEdge) {
+      double s2 = (double)maxEdge / Math.Max(nw, nh);
+      nw = Math.Max(2, (int)Math.Round(nw * s2));
+      nh = Math.Max(2, (int)Math.Round(nh * s2));
+    }
+    bool downscale = w0 >= nw && h0 >= nh;
+    if (downscale && (nw != w0 || nh != h0)) {
+      int dstride = ((nw * 24 + 31) / 32) * 4;
+      EnsureScaleDst(dstride * nh);
+      if (DxgiGrabber.TryCaptureScaled(src, nw, nh, scaleDstBuf, dstride)) {
+        using (var scaled = WrapScaled(nw, nh)) {
+          var ms = JpegStream(nw, nh);
+          scaled.Save(ms, JpegCodec(), JpegParams(quality));
+          return nw + "," + nh + "," + Convert.ToBase64String(ms.GetBuffer(), 0, (int)ms.Length);
         }
       }
+    }
+    var full = CaptureSync(src, true);
+    if (downscale) {
+      // Downscale or 1:1: reusable DIB area-average path avoids GDI+
+      // HighQualityBicubic cost on large zoom regions.
+      using (var scaled = MakeScaled(full, nw, nh)) {
+        var ms = JpegStream(nw, nh);
+        scaled.Save(ms, JpegCodec(), JpegParams(quality));
+        return nw + "," + nh + "," + Convert.ToBase64String(ms.GetBuffer(), 0, (int)ms.Length);
+      }
+    }
+    using (var crop = new Bitmap(nw, nh, PixelFormat.Format24bppRgb)) {
+      using (var g2 = Graphics.FromImage(crop)) {
+        g2.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g2.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g2.DrawImage(full.Bmp, new Rectangle(0, 0, nw, nh), new Rectangle(0, 0, w0, h0), GraphicsUnit.Pixel);
+      }
+      ImageCodecInfo jpg = JpegCodec();
+      var ms = JpegStream(nw, nh);
+      crop.Save(ms, jpg, JpegParams(quality));
+      return nw + "," + nh + "," + Convert.ToBase64String(ms.GetBuffer(), 0, (int)ms.Length);
     }
   }
 
@@ -1063,6 +1802,184 @@ public static class OSK {
       return sb.ToString();
     } catch { return ""; } finally { CloseHandle(h); }
   }
+  public static ForegroundInfo GetForegroundInfo(string defaultBrowser) {
+    long hwnd = ForegroundLong();
+    string title = "", cls = "", exePath = "", exe = "", desk = "";
+    int pid = 0, dpi = 0;
+    int[] rect = new int[] { 0, 0, 0, 0 };
+    try { title = WindowTitle(hwnd) ?? ""; } catch {}
+    try { cls = WindowClass(hwnd) ?? ""; } catch {}
+    try { pid = WindowPid(hwnd); } catch {}
+    try { exePath = ProcessPath(pid) ?? ""; } catch {}
+    if (exePath.Length > 0) { try { exe = System.IO.Path.GetFileName(exePath) ?? ""; } catch {} }
+    try { desk = InputDesktopName() ?? ""; } catch {}
+    try { rect = WindowRect(hwnd) ?? new int[] { 0, 0, 0, 0 }; } catch {}
+    try { dpi = Dpi(hwnd); } catch {}
+    bool secure = desk.Length > 0 && !string.Equals(desk, "Default", StringComparison.OrdinalIgnoreCase);
+    return new ForegroundInfo {
+      hwnd = hwnd.ToString(CultureInfo.InvariantCulture), title = title, process = cls,
+      exe = exe, exePath = exePath, pid = pid, rect = rect, dpi = dpi,
+      desktopName = desk, secureDesktop = secure, defaultBrowser = defaultBrowser ?? ""
+    };
+  }
+  public static List<MonitorInfo> MonitorList() {
+    var res = new List<MonitorInfo>();
+    var screens = System.Windows.Forms.Screen.AllScreens;
+    int i = 0;
+    foreach (var s in screens) {
+      i++;
+      var b = s.Bounds;
+      var w = s.WorkingArea;
+      res.Add(new MonitorInfo {
+        index = i, name = s.DeviceName ?? "", primary = s.Primary,
+        bounds = new MonitorRect { left = b.X, top = b.Y, width = b.Width, height = b.Height },
+        workArea = new MonitorRect { left = w.X, top = w.Y, width = w.Width, height = w.Height }
+      });
+    }
+    return res;
+  }
+  public static MonitorSelection ResolveMonitorSpec(object specArg, object fgArg) {
+    List<MonitorInfo> mons = MonitorList();
+    string raw = "";
+    if (specArg != null) {
+      object sv = specArg;
+      PSObject pso = specArg as PSObject;
+      if (pso != null) sv = pso.BaseObject;
+      raw = (sv == null ? "" : (Convert.ToString(sv, CultureInfo.InvariantCulture) ?? "")).Trim().ToLowerInvariant();
+    }
+    if (raw == "all" || raw == "virtual" || raw == "desktop") {
+      Rectangle v = System.Windows.Forms.SystemInformation.VirtualScreen;
+      return new MonitorSelection {
+        left = v.X, top = v.Y, width = v.Width, height = v.Height,
+        index = 0, name = "virtual", primary = false, mode = "all", monitors = mons
+      };
+    }
+    bool isAuto = raw == "" || raw == "auto" || raw == "foreground" || raw == "fg";
+    MonitorInfo picked = null;
+    if (!isAuto) {
+      if (raw == "primary" || raw == "main") {
+        for (int i = 0; i < mons.Count; i++) { if (mons[i].primary) { picked = mons[i]; break; } }
+      } else {
+        int n;
+        if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out n)) {
+          for (int i = 0; i < mons.Count; i++) { if (mons[i].index == n) { picked = mons[i]; break; } }
+        } else {
+          for (int i = 0; i < mons.Count; i++) {
+            if ((mons[i].name ?? "").ToLowerInvariant() == raw) { picked = mons[i]; break; }
+          }
+          if (picked == null) {
+            Match md = Regex.Match(raw, "^display(\\d+)$");
+            if (md.Success) {
+              int dn;
+              int.TryParse(md.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out dn);
+              string pat = "\\\\display" + dn.ToString(CultureInfo.InvariantCulture) + "$";
+              for (int i = 0; i < mons.Count; i++) {
+                if (Regex.IsMatch((mons[i].name ?? "").ToLowerInvariant(), pat)) { picked = mons[i]; break; }
+              }
+              if (picked == null) {
+                for (int i = 0; i < mons.Count; i++) { if (mons[i].index == dn) { picked = mons[i]; break; } }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!isAuto && picked == null) {
+      int cnt = mons.Count;
+      string word = cnt == 1 ? "monitor" : "monitors";
+      throw new Exception("Invalid monitor '" + raw + "': this PC has " + cnt + " " + word + "; use 1-" + cnt + ", 'primary', 'all' or 'auto'.");
+    }
+    if (picked == null && isAuto && fgArg != null) {
+      try {
+        int[] rect = null;
+        ForegroundInfo fi = fgArg as ForegroundInfo;
+        if (fi != null) rect = fi.rect;
+        else {
+          object rv = StableProp(fgArg, "rect");
+          if (rv is int[]) rect = (int[])rv;
+          else if (rv != null && !(rv is string)) {
+            System.Collections.IEnumerable seq = rv as System.Collections.IEnumerable;
+            if (seq != null) {
+              var vals = new List<int>();
+              foreach (object o in seq) { try { vals.Add(Convert.ToInt32(o, CultureInfo.CurrentCulture)); } catch { vals.Add(0); } }
+              rect = vals.ToArray();
+            }
+          }
+        }
+        if (rect != null && rect.Length >= 4) {
+          int fx = rect[0], fy = rect[1], fw = rect[2], fh = rect[3];
+          int cx = fx + (int)Math.Round(fw / 2.0);
+          int cy = fy + (int)Math.Round(fh / 2.0);
+          double bestScore = -1.0;
+          for (int i = 0; i < mons.Count; i++) {
+            MonitorInfo m = mons[i];
+            MonitorRect mb = m.bounds;
+            int ix0 = Math.Max(fx, mb.left), iy0 = Math.Max(fy, mb.top);
+            int ix1 = Math.Min(fx + fw, mb.left + mb.width), iy1 = Math.Min(fy + fh, mb.top + mb.height);
+            double score = 0.0;
+            if (ix1 > ix0 && iy1 > iy0) score = (double)(ix1 - ix0) * (double)(iy1 - iy0);
+            if (cx >= mb.left && cx < mb.left + mb.width && cy >= mb.top && cy < mb.top + mb.height) score += 1e15;
+            if (score > bestScore) { bestScore = score; picked = m; }
+          }
+        }
+      } catch {}
+    }
+    if (picked == null) { for (int i = 0; i < mons.Count; i++) { if (mons[i].primary) { picked = mons[i]; break; } } }
+    if (picked == null && mons.Count > 0) picked = mons[0];
+    if (picked == null) {
+      Rectangle b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
+      return new MonitorSelection {
+        left = b.X, top = b.Y, width = b.Width, height = b.Height,
+        index = 1, name = System.Windows.Forms.Screen.PrimaryScreen.DeviceName ?? "", primary = true, mode = "monitor", monitors = mons
+      };
+    }
+    MonitorRect pb = picked.bounds;
+    return new MonitorSelection {
+      left = pb.left, top = pb.top, width = pb.width, height = pb.height,
+      index = picked.index, name = picked.name ?? "", primary = picked.primary, mode = "monitor", monitors = mons
+    };
+  }
+  public static CaptureRectInfo GetCaptureRect(object fgArg, string mode, object areaArg) {
+    int ax, ay, aw, ah;
+    if (areaArg != null) {
+      MonitorSelection ms = areaArg as MonitorSelection;
+      if (ms != null) { ax = ms.left; ay = ms.top; aw = ms.width; ah = ms.height; }
+      else {
+        MonitorInfo mi = areaArg as MonitorInfo;
+        if (mi != null && mi.bounds != null) { ax = mi.bounds.left; ay = mi.bounds.top; aw = mi.bounds.width; ah = mi.bounds.height; }
+        else { ax = StableInt(areaArg, "left"); ay = StableInt(areaArg, "top"); aw = StableInt(areaArg, "width"); ah = StableInt(areaArg, "height"); }
+      }
+    } else {
+      Rectangle b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
+      ax = b.X; ay = b.Y; aw = b.Width; ah = b.Height;
+    }
+    if (aw < 1) aw = 1;
+    if (ah < 1) ah = 1;
+    var full = new CaptureRectInfo { x = ax, y = ay, w = aw, h = ah, mode = "full" };
+    string md = (mode ?? "").ToLowerInvariant();
+    if (md != "window" && md != "auto") return full;
+    if (fgArg == null) return full;
+    string hstr = "";
+    ForegroundInfo fi = fgArg as ForegroundInfo;
+    if (fi != null) hstr = fi.hwnd ?? "";
+    else {
+      object hv = StableProp(fgArg, "hwnd");
+      if (hv != null) hstr = Convert.ToString(hv, CultureInfo.InvariantCulture) ?? "";
+    }
+    if (hstr.Length == 0) return full;
+    long hw;
+    if (!long.TryParse(hstr, NumberStyles.Integer, CultureInfo.InvariantCulture, out hw)) return full;
+    if (hw == 0) return full;
+    int[] fr = null;
+    try { fr = FrameRect(hw); } catch { return full; }
+    if (fr == null || fr.Length < 4) return full;
+    int x0 = Math.Max(ax, fr[0]), y0 = Math.Max(ay, fr[1]);
+    int x1 = Math.Min(ax + aw, fr[0] + fr[2]), y1 = Math.Min(ay + ah, fr[1] + fr[3]);
+    if ((x1 - x0) < 64 || (y1 - y0) < 64) return full;
+    double ratio = ((double)(x1 - x0) * (double)(y1 - y0)) / ((double)aw * (double)ah);
+    if (md == "auto" && (ratio >= 0.78 || ratio < 0.06)) return full;
+    return new CaptureRectInfo { x = x0, y = y0, w = (x1 - x0), h = (y1 - y0), mode = "window" };
+  }
 
   public static string DiffPng(string a, string b, int rx, int ry, int rw, int rh) {
     using (var A = new Bitmap(a))
@@ -1105,9 +2022,7 @@ public static class OSK {
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         g.DrawImage(src, 0, 0, nw, nh);
         ImageCodecInfo jpg = JpegCodec();
-        var ep = new EncoderParameters(1);
-        ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
-        dst.Save(outp, jpg, ep);
+        dst.Save(outp, jpg, JpegParams(quality));
         return nw + "x" + nh;
       }
     }
@@ -1127,99 +2042,327 @@ public static class OSK {
 
   // Background screen capture for the live snapshot pipeline: the capture
   // thread starts CopyFromScreen while PowerShell scans UIA on the main thread.
-  static Bitmap pBmp = null;
+  static DibFrame pBmp = null;
+  static string pHash = null; static int pHashGen = -1;
   static string pErr = null;
-  static System.Threading.Thread pThread = null;
-  static System.Threading.ManualResetEvent pDone = null;
+  static readonly object pSync = new object();
+  static bool pFinished = true;
+  static bool pTimedOut = false;
+  static bool pWorkerBusy = false;
   static Rectangle pRect = Rectangle.Empty;
   static int snapGen = 0;
+  // Reuse one DIB section across snapshots of the same size. Creating and
+  // deleting a multi-MB DIBSection on every capture adds kernel churn and
+  // latency even when the window/monitor size never changes.
+  static DibFrame snapBuf = null;
 
-  static Bitmap CaptureRect(Rectangle r) {
-    var bmp = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb);
-    try {
-      using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(r.X, r.Y, 0, 0, new Size(r.Width, r.Height), CopyPixelOperation.SourceCopy);
-      return bmp;
-    } catch { bmp.Dispose(); throw; }
+  static DibFrame CaptureRect(Rectangle r) {
+    return new DibFrame(r);
   }
 
-  // Timing hint only: never used for image reuse or authorization. Sample
-  // the display locally, avoiding full-size 24-bit conversion and JPEG / IPC.
-  [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
-  [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
-  [DllImport("gdi32.dll")] static extern bool StretchBlt(IntPtr dest, int x, int y, int w, int h, IntPtr src, int sx, int sy, int sw, int sh, uint mode);
+  // Reusable capture frame for synchronous RPC paths (plain snap, zoom, OCR
+  // capture, fallback marked capture). Host RPCs are serialized, so one frame
+  // is safe and avoids allocating/deleting a multi-MB DIB per call.
+  static DibFrame syncCapBuf = null;
+  static DibFrame CaptureSync(Rectangle r, bool allowCachedFrame = false) {
+    if (syncCapBuf != null && !syncCapBuf.Disposed && syncCapBuf.Width == r.Width && syncCapBuf.Height == r.Height) {
+      if (allowCachedFrame) syncCapBuf.Refresh(r, true); else syncCapBuf.Refresh(r);
+      return syncCapBuf;
+    }
+    if (syncCapBuf != null) { try { syncCapBuf.Dispose(); } catch {} }
+    syncCapBuf = null;
+    syncCapBuf = new DibFrame(r);
+    return syncCapBuf;
+  }
+
+  // Settle timing hint only: never used for image reuse/authorization. Keep
+  // the full-resolution monitor frame so the following snapshot can crop its
+  // capture straight out of it instead of paying a second full-screen BitBlt.
+  static DibFrame settleFrame = null;
+  static byte[] settleRow = null;
+  static int[] settleCols = null;
+  static int settleColsW = 0;
+  static int settleX = 0, settleY = 0;
+  static long settleAt = 0;
+  static bool settleValid = false;
+  static bool settleHashValid = false;
+  static string settleHashLine = null;
+  static int settleHashX = 0, settleHashY = 0, settleHashW = 0, settleHashH = 0;
   public static string SettleSample(int x, int y, int w, int h) {
     var rect = ClampToVirtual(x, y, w, h);
-    int width = Math.Min(480, rect.Width), height = Math.Min(320, rect.Height);
-    using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppRgb)) {
-      using (var g = Graphics.FromImage(bmp)) {
-        IntPtr src = GetDC(IntPtr.Zero);
-        if (src == IntPtr.Zero) throw new InvalidOperationException("Display unavailable");
-        try {
-          IntPtr dest = g.GetHdc();
-          try {
-            if (!StretchBlt(dest, 0, 0, width, height, src, rect.X, rect.Y, rect.Width, rect.Height, 0x00CC0020))
-              throw new InvalidOperationException("Display sampling failed");
-          } finally { g.ReleaseHdc(dest); }
-        } finally { ReleaseDC(IntPtr.Zero, src); }
+    // Invalidate before touching the frame: if allocation or Refresh throws,
+    // a previous sample must not remain adoptable for the rest of its 5 s TTL.
+    settleValid = false;
+    if (settleFrame == null || settleFrame.Disposed || settleFrame.Width != rect.Width || settleFrame.Height != rect.Height) {
+      try { if (settleFrame != null && !settleFrame.Disposed) settleFrame.Dispose(); } catch {}
+      settleFrame = null;
+      settleHashValid = false;
+      settleFrame = new DibFrame(rect.Width, rect.Height);
+    }
+    bool reused;
+    try { settleFrame.Refresh(rect, true, out reused); } catch { settleHashValid = false; throw; }
+    if (reused && settleHashValid && settleHashX == rect.X && settleHashY == rect.Y &&
+        settleHashW == rect.Width && settleHashH == rect.Height) {
+      settleX = rect.X; settleY = rect.Y;
+      settleAt = DateTime.UtcNow.Ticks;
+      settleValid = true;
+      return settleHashLine;
+    }
+    int W = rect.Width, H = rect.Height, stride = settleFrame.Stride;
+    int gw = Math.Min(480, W), gh = Math.Min(320, H);
+    if (settleCols == null || settleColsW != W || settleCols.Length < gw) {
+      settleColsW = W;
+      settleCols = new int[gw];
+      for (int i = 0; i < gw; i++) settleCols[i] = (int)((long)i * W / gw) * 3;
+    }
+    int[] cols = settleCols;
+    ulong v = 1469598103934665603UL;
+    const ulong P = 1099511628211UL;
+#if UNSAFE
+    // Read the sampled pixels straight from the DIB pointer. The previous path
+    // copied every sampled row into a managed byte buffer first, which copied
+    // ~2.7 MB per full-screen sample just to touch 153k pixels.
+    unsafe {
+      byte* basePtr = (byte*)settleFrame.Bits.ToPointer();
+      for (int j = 0; j < gh; j++) {
+        int sy = (int)((long)j * H / gh);
+        byte* rp = basePtr + sy * stride;
+        for (int i = 0; i < gw; i++) {
+          int off = cols[i];
+          v ^= rp[off]; v *= P;
+          v ^= rp[off + 1]; v *= P;
+          v ^= rp[off + 2]; v *= P;
+        }
       }
-      var bits = bmp.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, bmp.PixelFormat);
+    }
+#else
+    int rowBytes = W * 3;
+    if (settleRow == null || settleRow.Length < rowBytes) settleRow = new byte[rowBytes];
+    byte[] row = settleRow;
+    for (int j = 0; j < gh; j++) {
+      int sy = (int)((long)j * H / gh);
+      Marshal.Copy(IntPtr.Add(settleFrame.Bits, sy * stride), row, 0, rowBytes);
+      for (int i = 0; i < gw; i++) {
+        int off = cols[i];
+        v ^= row[off]; v *= P;
+        v ^= row[off + 1]; v *= P;
+        v ^= row[off + 2]; v *= P;
+      }
+    }
+#endif
+    string line = rect.ToString() + ":" + v.ToString("x16");
+    settleHashLine = line;
+    settleHashValid = true;
+    settleHashX = rect.X; settleHashY = rect.Y; settleHashW = rect.Width; settleHashH = rect.Height;
+    settleX = rect.X; settleY = rect.Y;
+    settleAt = DateTime.UtcNow.Ticks;
+    settleValid = true;
+    return line;
+  }
+
+  // Background warm-up for the settle path: allocate the DIB/grid buffers and
+  // JIT the sampling loops on the foreground crop that the first live action
+  // will most likely use, then invalidate the sample so it can never be adopted
+  // as a real post-action frame.
+  public static void WarmSettleSample(int x, int y, int w, int h) {
+    try { SettleSample(x, y, w, h); } catch {} finally { settleValid = false; }
+  }
+
+  public static void SnapStart(int x, int y, int w, int h, int maxEdge = 0) {
+    int gen;
+    lock (pSync) {
+      gen = ++snapGen;
       try {
-        int[] row = new int[width];
-        ulong v = 1469598103934665603UL;
-        for (int j = 0; j < height; j++) {
-          Marshal.Copy(IntPtr.Add(bits.Scan0, j * bits.Stride), row, 0, row.Length);
-          for (int i = 0; i < row.Length; i++) {
-            v ^= (uint)(row[i] & 0x00ffffff); v *= 1099511628211UL;
+        Rectangle b = ClampToVirtual(x, y, w, h);
+        pRect = new Rectangle(b.X, b.Y, b.Width, b.Height);
+        try { if (pBmp != null && !ReferenceEquals(pBmp, snapBuf) && !ReferenceEquals(pBmp, settleFrame)) pBmp.Dispose(); } catch {}
+        pBmp = null; pErr = null; pHash = null; pHashGen = -1;
+        preScaledGen = -1; preScaledW = 0; preScaledH = 0;
+        pFinished = false;
+        pTimedOut = false;
+        if (pWorkerBusy) {
+          // The previous capture worker is still blocked inside GDI. Never
+          // queue another full-screen capture on top of it.
+          pErr = "previous screen capture is still running";
+          pFinished = true;
+          Monitor.PulseAll(pSync);
+          return;
+        }
+        pWorkerBusy = true;
+      } catch (Exception e) {
+        if (gen == snapGen) { pErr = e.Message; pFinished = true; Monitor.PulseAll(pSync); }
+        return;
+      }
+      Rectangle capRect = pRect;
+      int localGen = gen;
+      try {
+        // Use the thread pool instead of allocating a Thread + ManualResetEvent
+        // per snapshot. Completion and publication are serialized by pSync, and
+        // the generation check keeps a timed-out old worker from publishing
+        // into a newer capture.
+        bool queued = System.Threading.ThreadPool.QueueUserWorkItem(delegate(object state) {
+          try {
+            DibFrame bmp;
+            if (snapBuf != null && !snapBuf.Disposed && snapBuf.Width == capRect.Width && snapBuf.Height == capRect.Height) {
+              bmp = snapBuf;
+              bmp.Refresh(capRect, true);
+            } else {
+              if (snapBuf != null) { try { snapBuf.Dispose(); } catch {} snapBuf = null; }
+              bmp = CaptureRect(capRect);
+              snapBuf = bmp;
+            }
+            // Run hashing and pre-scaling concurrently on the capture worker:
+            // both only read the captured frame, and pre-scaling writes its
+            // own dedicated buffer, so the worker finishes in the slower of
+            // the two instead of running them back-to-back.
+            Task preTask = maxEdge > 0 ? Task.Run(() => TryPreScaleForGen(bmp, maxEdge, localGen)) : null;
+            string hs = null;
+            try { hs = ComputeHashes(bmp); } catch {}
+            if (preTask != null) { try { preTask.Wait(); } catch {} }
+            lock (pSync) {
+              if (localGen == snapGen) { pBmp = bmp; pHash = hs; pHashGen = localGen; }
+              else if (!ReferenceEquals(bmp, snapBuf)) { try { bmp.Dispose(); } catch {} }
+            }
+          } catch (Exception e) {
+            lock (pSync) { if (localGen == snapGen) pErr = e.Message; }
+          } finally {
+            lock (pSync) {
+              pWorkerBusy = false;
+              if (localGen == snapGen) { pFinished = true; Monitor.PulseAll(pSync); }
+            }
+          }
+        });
+        if (!queued) {
+          // QueueUserWorkItem can return false instead of throwing when the
+          // thread pool refuses work. Release the busy flag or every later
+          // capture would fail with "previous screen capture is still running".
+          lock (pSync) {
+            pWorkerBusy = false;
+            if (localGen == snapGen) {
+              pErr = "screen capture worker queue unavailable";
+              pFinished = true;
+              Monitor.PulseAll(pSync);
+            }
           }
         }
-        return rect.ToString() + ":" + v.ToString("x16");
-      } finally { bmp.UnlockBits(bits); }
+      } catch (Exception e) {
+        lock (pSync) {
+          pWorkerBusy = false;
+          if (localGen == snapGen) { pErr = e.Message; pFinished = true; Monitor.PulseAll(pSync); }
+        }
+      }
     }
   }
 
-  public static void SnapStart(int x, int y, int w, int h) {
-    int gen = ++snapGen;
-    try {
-      Rectangle b = ClampToVirtual(x, y, w, h);
-      int x0 = b.X, y0 = b.Y;
-      int x1 = b.Right, y1 = b.Bottom;
-      pRect = new Rectangle(x0, y0, x1 - x0, y1 - y0);
-      try { if (pBmp != null) pBmp.Dispose(); } catch {}
-      pBmp = null; pErr = null;
-      if (pDone != null) { try { pDone.Close(); } catch {} }
-      // Own completion event per capture: a delayed worker from an earlier
-      // SnapStart must not signal or publish into the newer capture.
-      var done = new System.Threading.ManualResetEvent(false);
-      pDone = done;
-      var capRect = pRect;
-      pThread = new System.Threading.Thread(() => {
-        try {
-          var bmp = CaptureRect(capRect);
-          if (gen == snapGen) pBmp = bmp;
-          else { try { bmp.Dispose(); } catch {} }
+  // Reuse the freshly settled screen sample as this snapshot's capture: crop
+  // the requested rect out of the monitor frame in memory instead of asking
+  // GDI for another full-screen BitBlt, then hash it on the worker while the
+  // UIA scan runs on the host thread. Returns false when the sample cannot
+  // cover the crop so the caller falls back to a normal SnapStart capture.
+  public static bool SnapAdoptSample(int x, int y, int w, int h, int maxEdge = 0) {
+    if (!settleValid || settleFrame == null || settleFrame.Disposed) return false;
+    long age = DateTime.UtcNow.Ticks - settleAt;
+    if (age < 0 || age > 50000000L) { settleValid = false; return false; }
+    Rectangle rect = ClampToVirtual(x, y, w, h);
+    if (rect.Width < 1 || rect.Height < 1) return false;
+    if (rect.X < settleX || rect.Y < settleY ||
+        rect.X + rect.Width > settleX + settleFrame.Width ||
+        rect.Y + rect.Height > settleY + settleFrame.Height) return false;
+    lock (pSync) { if (pWorkerBusy) return false; }
+    DibFrame bmp;
+    bool direct = rect.X == settleX && rect.Y == settleY &&
+      rect.Width == settleFrame.Width && rect.Height == settleFrame.Height;
+    if (direct) {
+      // Same rect as the settled sample: adopt the frame itself (SnapPendingClear
+      // and SnapStart never dispose settleFrame) instead of copying it.
+      bmp = settleFrame;
+    } else {
+      try {
+        if (snapBuf != null && !snapBuf.Disposed && snapBuf.Width == rect.Width && snapBuf.Height == rect.Height) {
+          bmp = snapBuf;
+        } else {
+          if (snapBuf != null) { try { snapBuf.Dispose(); } catch {} snapBuf = null; }
+          bmp = new DibFrame(rect.Width, rect.Height);
+          snapBuf = bmp;
         }
-        catch (Exception e) { if (gen == snapGen) pErr = e.Message; }
-        finally { try { done.Set(); } catch {} }
-      });
-      pThread.IsBackground = true;
-      pThread.Start();
-    } catch (Exception e) {
-      if (gen == snapGen) pErr = e.Message;
-      try { if (pDone != null) pDone.Set(); } catch {}
+        bmp.CopyFrom(settleFrame, rect.X - settleX, rect.Y - settleY);
+      } catch {
+        settleValid = false;
+        return false;
+      }
     }
+    int gen;
+    lock (pSync) {
+      gen = ++snapGen;
+      pRect = new Rectangle(rect.X, rect.Y, rect.Width, rect.Height);
+      try { if (pBmp != null && !ReferenceEquals(pBmp, snapBuf) && !ReferenceEquals(pBmp, settleFrame)) pBmp.Dispose(); } catch {}
+      pBmp = null; pErr = null; pHash = null; pHashGen = -1;
+      preScaledGen = -1; preScaledW = 0; preScaledH = 0;
+      pFinished = false; pTimedOut = false;
+      if (pWorkerBusy) {
+        pErr = "previous screen capture is still running";
+        pFinished = true;
+        Monitor.PulseAll(pSync);
+        return true;
+      }
+      pWorkerBusy = true;
+      settleValid = false;
+    }
+    int localGen = gen;
+    try {
+      bool queued = System.Threading.ThreadPool.QueueUserWorkItem(delegate(object state) {
+        try {
+          Task preTask = maxEdge > 0 ? Task.Run(() => TryPreScaleForGen(bmp, maxEdge, localGen)) : null;
+          string hs = null;
+          try { hs = ComputeHashes(bmp); } catch {}
+          // Pre-scale runs concurrently with hashing while the host thread
+          // scans UIA; wait so pFinished only publishes a complete result.
+          if (preTask != null) { try { preTask.Wait(); } catch {} }
+          lock (pSync) {
+            if (localGen == snapGen) { pBmp = bmp; pHash = hs; pHashGen = localGen; }
+          }
+        } catch (Exception e) {
+          lock (pSync) { if (localGen == snapGen) pErr = e.Message; }
+        } finally {
+          lock (pSync) {
+            pWorkerBusy = false;
+            if (localGen == snapGen) { pFinished = true; Monitor.PulseAll(pSync); }
+          }
+        }
+      });
+      if (!queued) {
+        lock (pSync) {
+          pWorkerBusy = false;
+          if (localGen == snapGen) {
+            pErr = "screen capture worker queue unavailable";
+            pFinished = true;
+            Monitor.PulseAll(pSync);
+          }
+        }
+      }
+    } catch (Exception e) {
+      lock (pSync) {
+        pWorkerBusy = false;
+        if (localGen == snapGen) { pErr = e.Message; pFinished = true; Monitor.PulseAll(pSync); }
+      }
+    }
+    return true;
   }
 
   static bool SnapWait() {
-    try { if (pDone != null) pDone.WaitOne(8000); } catch {}
-    return pBmp != null && pErr == null;
+    lock (pSync) {
+      if (pTimedOut) return false;
+      DateTime deadline = DateTime.UtcNow.AddMilliseconds(8000);
+      while (!pFinished) {
+        int left = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+        if (left <= 0) { pTimedOut = true; break; }
+        Monitor.Wait(pSync, left);
+      }
+      return pBmp != null && pErr == null;
+    }
   }
 
-  // Wait up to ms for the capture worker to finish. Used to skip the expensive
-  // UIA scan when the pixels (and window/capture rect) are unchanged.
-  public static bool SnapPendingReady(int ms) {
-    try { return pDone != null && pDone.WaitOne(ms); } catch { return false; }
-  }
-
+  
   // Coarse 48x27 visual fingerprint used to reuse the previous screenshot when
   // the window and UIA tree did not change at all. Tiny caret changes do not
   // flip a cell because cell averages are quantized.
@@ -1229,379 +2372,1103 @@ public static class OSK {
   // Returns "visual|exact|WxH" (exact without the "-WxH" suffix) or "err:...".
   public static string SnapPendingHashes() {
     if (!SnapWait()) return "err:" + (pErr ?? "capture failed");
+    if (pHash != null && pHashGen == snapGen) return pHash;
+    string h = ComputeHashes(pBmp);
+    pHash = h; pHashGen = snapGen;
+    return h;
+  }
+
+  // Per-thread scratch buffers for snapshot hashing (capture worker and the
+  // fallback host-thread path can hash concurrently). Reusing them avoids
+  // rebuilding row/grid arrays on every live snapshot; values are always
+  // overwritten before use, so the hash output is unchanged.
+  [ThreadStatic] static long[] hashWords = null;
+  [ThreadStatic] static byte[] hashRow = null;
+  [ThreadStatic] static long[] hashSums = null;
+  [ThreadStatic] static int[] hashNs = null;
+  [ThreadStatic] static int[] hashGx0 = null, hashGx1 = null, hashGsx = null;
+  static string ComputeHashes(DibFrame frame) {
     try {
-      var bmp = pBmp;
-      int w = bmp.Width, h = bmp.Height;
-      int bpp = Math.Max(1, Image.GetPixelFormatSize(bmp.PixelFormat) / 8);
-      if (bpp != 3) return "err:unsupported format";
-      var rect = new Rectangle(0, 0, w, h);
-      var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, bmp.PixelFormat);
-      try {
-        int rowBytes = w * bpp;
-        if (data.Stride < rowBytes) return "err:unsupported stride";
-        int words = rowBytes / 8;
-        byte[] row = new byte[rowBytes];
-        ulong[] wbuf = new ulong[words];
-        // Exact and coarse fingerprints share ONE row pass: every row is copied
-        // once (exact hash) and the coarse 48x27 grid samples the same buffer
-        // on its sample rows, so the image is never read twice. Per-cell
-        // accumulators keep the original cell order (and therefore the exact
-        // same visual hash) even when h < 27 and several cells share a row.
-        ulong eh = 1469598103934665603UL;
-        const ulong P = 1099511628211UL;
-        int gw = 48, gh = 27;
-        ulong vh = 1469598103934665603UL;
-        long[] sums = new long[gh * gw];
-        int[] ns = new int[gh * gw];
-        int[] gyY0 = new int[gh], gyY1 = new int[gh], gyStep = new int[gh];
-        for (int gy = 0; gy < gh; gy++) {
-          gyY0[gy] = gy * h / gh;
-          gyY1[gy] = Math.Max(gyY0[gy] + 1, (gy + 1) * h / gh);
-          gyStep[gy] = Math.Max(1, (gyY1[gy] - gyY0[gy]) / 6);
+      int w = frame.Width, h = frame.Height, stride = frame.Stride;
+      int rowBytes = w * 3;
+      if (stride < rowBytes) return "err:unsupported stride";
+      int words = rowBytes / 8;
+      const ulong P = 1099511628211UL;
+      const ulong FNV0 = 1469598103934665603UL;
+      // Exact fingerprint: one sequential FNV pass over the rows. A full HD
+      // frame is only ~6 MB here, so this stays in the low milliseconds and
+      // avoids Parallel.For thread-pool overhead/contention with the UIA scan
+      // that runs on this same helper at the same time.
+      ulong eh = FNV0;
+      long[] wb = hashWords;
+      if (wb == null || wb.Length < words) { wb = new long[words]; hashWords = wb; }
+      for (int y = 0; y < h; y++) {
+        IntPtr rp = IntPtr.Add(frame.Bits, y * stride);
+        if (words > 0) {
+          Marshal.Copy(rp, wb, 0, words);
+          for (int k = 0; k < words; k++) { eh ^= (ulong)wb[k]; eh *= P; }
         }
-        int flushGy = 0;
-        for (int y = 0; y < h; y++) {
-          Marshal.Copy(IntPtr.Add(data.Scan0, y * data.Stride), row, 0, rowBytes);
-          // Exact fingerprint: one ulong per FNV mix -- any changed byte
-          // changes the word at its position, so stale-frame detection stays exact.
-          if (words > 0) {
-            Buffer.BlockCopy(row, 0, wbuf, 0, words * 8);
-            for (int k = 0; k < words; k++) { eh ^= wbuf[k]; eh *= P; }
-          }
-          for (int i = words * 8; i < rowBytes; i++) { eh ^= row[i]; eh *= P; }
-          for (int gy = 0; gy < gh; gy++) {
-            if (y < gyY0[gy] || y >= gyY1[gy]) continue;
-            if ((y - gyY0[gy]) % gyStep[gy] != 0) continue;
-            int baseIdx = gy * gw;
-            for (int gx = 0; gx < gw; gx++) {
-              int x0 = gx * w / gw, x1 = Math.Max(x0 + 1, (gx + 1) * w / gw);
-              int stepX = Math.Max(1, (x1 - x0) / 6);
-              long s = sums[baseIdx + gx]; int n = ns[baseIdx + gx];
-              for (int xx = x0; xx < x1; xx += stepX) {
-                int i = xx * 3;
-                s += row[i + 2] * 3 + row[i + 1] * 6 + row[i]; n++;
-              }
-              sums[baseIdx + gx] = s; ns[baseIdx + gx] = n;
+        for (int i = words * 8; i < rowBytes; i++) { eh ^= Marshal.ReadByte(rp, i); eh *= P; }
+      }
+
+      // Coarse 48x27 visual fingerprint: samples only the grid rows from the
+      // same DIB. Grid/math matches the original GetPixel implementation.
+      int gw = 48, gh = 27;
+      ulong vh = FNV0;
+      byte[] row = hashRow;
+      if (row == null || row.Length < rowBytes) { row = new byte[rowBytes]; hashRow = row; }
+      long[] sums = hashSums;
+      if (sums == null) { sums = new long[gw]; hashSums = sums; }
+      int[] ns = hashNs;
+      if (ns == null) { ns = new int[gw]; hashNs = ns; }
+      int[] gx0 = hashGx0, gx1 = hashGx1, gsx = hashGsx;
+      if (gx0 == null) { gx0 = new int[gw]; gx1 = new int[gw]; gsx = new int[gw]; hashGx0 = gx0; hashGx1 = gx1; hashGsx = gsx; }
+      for (int gx = 0; gx < gw; gx++) {
+        int x0 = gx * w / gw, x1 = Math.Max(x0 + 1, (gx + 1) * w / gw);
+        gx0[gx] = x0; gx1[gx] = x1; gsx[gx] = Math.Max(1, (x1 - x0) / 6);
+      }
+      for (int gy = 0; gy < gh; gy++) {
+        int y0 = gy * h / gh;
+        int y1 = Math.Max(y0 + 1, (gy + 1) * h / gh);
+        int step = Math.Max(1, (y1 - y0) / 6);
+        for (int gx = 0; gx < gw; gx++) { sums[gx] = 0; ns[gx] = 0; }
+        for (int y = y0; y < y1; y += step) {
+          Marshal.Copy(IntPtr.Add(frame.Bits, y * stride), row, 0, rowBytes);
+          for (int gx = 0; gx < gw; gx++) {
+            int x0 = gx0[gx], x1 = gx1[gx], stepX = gsx[gx];
+            long s = sums[gx]; int n = ns[gx];
+            for (int xx = x0; xx < x1; xx += stepX) {
+              int i = xx * 3;
+              s += row[i + 2] * 3 + row[i + 1] * 6 + row[i]; n++;
             }
-          }
-          while (flushGy < gh && gyY1[flushGy] - 1 <= y) {
-            int baseIdx = flushGy * gw;
-            for (int gx = 0; gx < gw; gx++) {
-              int q = ns[baseIdx + gx] > 0 ? (int)(sums[baseIdx + gx] / ns[baseIdx + gx] / 24) : 0;
-              vh ^= (ulong)(q & 0xff); vh *= 1099511628211UL;
-            }
-            flushGy++;
+            sums[gx] = s; ns[gx] = n;
           }
         }
-        return vh.ToString("x16") + "|" + eh.ToString("x16") + "|" + w + "x" + h;
-      } finally { try { bmp.UnlockBits(data); } catch {} }
+        for (int gx = 0; gx < gw; gx++) {
+          int q = ns[gx] > 0 ? (int)(sums[gx] / ns[gx] / 24) : 0;
+          vh ^= (ulong)(q & 0xff); vh *= P;
+        }
+      }
+      return vh.ToString("x16") + "|" + eh.ToString("x16") + "|" + w + "x" + h;
     } catch (Exception e) { return "err:" + e.Message; }
   }
 
-  public static string SnapPendingHash() {
-    string all = SnapPendingHashes();
-    if (all.StartsWith("err:")) return all;
-    return all.Split('|')[0];
-  }
-
-  // Exact fingerprint of every pixel in the pending capture (via LockBits, so
-  // it is fast). Screenshot reuse requires this to match: the coarse visual
-  // hash alone can miss small typed text, caret/focus rings or disabled states,
-  // which would show the model a stale screenshot.
-  public static string SnapPendingExactHash() {
-    string all = SnapPendingHashes();
-    if (all.StartsWith("err:")) return all;
-    string[] p = all.Split('|');
-    return p.Length >= 3 ? p[1] + "-" + p[2] : "err:bad hash";
-  }
-
+  
   public static void SnapPendingClear() {
-    try { if (pDone != null) pDone.WaitOne(2000); } catch {}
-    try { if (pBmp != null) pBmp.Dispose(); } catch {}
-    pBmp = null;
+    lock (pSync) {
+      if (!pFinished) {
+        DateTime deadline = DateTime.UtcNow.AddMilliseconds(2000);
+        while (!pFinished) {
+          int left = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+          if (left <= 0) break;
+          Monitor.Wait(pSync, left);
+        }
+      }
+      // Invalidate the current generation before releasing pBmp: a timed-out
+      // worker that finishes later must not publish its capture after the
+      // caller already received an error. The reusable snapBuf stays alive for
+      // the next capture; only non-reusable frames are disposed.
+      snapGen++;
+      pFinished = true;
+      pTimedOut = false;
+      try { if (pBmp != null && !ReferenceEquals(pBmp, snapBuf) && !ReferenceEquals(pBmp, settleFrame)) pBmp.Dispose(); } catch {}
+      pBmp = null; pHash = null; pHashGen = -1; pErr = null;
+      preScaledGen = -1; preScaledW = 0; preScaledH = 0;
+    }
   }
 
+  // Parallel area-average downscale of a top-down 24bpp DIB into a packed
+// 24bpp byte buffer. Work is split into row chunks; each worker copies only
+// its slab of source rows from the DIB into a reusable buffer, so copying and
+// scaling happen concurrently (~3x faster than GDI+ DrawImage Bilinear).
+  static byte[][] boxChunks = new byte[8][];
+  static int[] boxX0 = null;
+  static int[] boxX1 = null;
+#if UNSAFE
+  static unsafe void BoxScaleChunk(IntPtr sbits, int sstride, int sw, int sh, byte[] dst, int dstride, int nw, int nh, int[] x0, int[] x1, int c, int cc) {
+    int yo0 = (c * nh) / cc, yo1 = ((c + 1) * nh) / cc;
+    if (yo1 <= yo0) return;
+    byte* srcBase = (byte*)sbits.ToPointer();
+    fixed (byte* dstBase = dst) {
+      for (int y = yo0; y < yo1; y++) {
+        int y0 = (int)(((long)y * sh) / nh);
+        int y1 = (int)(((long)(y + 1) * sh) / nh);
+        if (y1 <= y0) y1 = y0 + 1; if (y1 > sh) y1 = sh;
+        byte* dp = dstBase + y * dstride;
+        for (int x = 0; x < nw; x++) {
+          int a = x0[x], b = x1[x];
+          int sb = 0, sg = 0, sr = 0;
+          for (int yy = y0; yy < y1; yy++) {
+            byte* sp = srcBase + yy * sstride + a * 3;
+            for (int xx = a; xx < b; xx++) { sb += sp[0]; sg += sp[1]; sr += sp[2]; sp += 3; }
+          }
+          int cnt = (b - a) * (y1 - y0);
+          byte* op = dp + x * 3;
+          op[0] = (byte)(sb / cnt); op[1] = (byte)(sg / cnt); op[2] = (byte)(sr / cnt);
+        }
+      }
+    }
+  }
+  // Parallel area-average downscale of a top-down 24bpp DIB into a packed
+  // 24bpp byte buffer. Work is split into row chunks; workers read their
+  // source pixels directly from the DIB instead of copying each slab into a
+  // managed scratch buffer first, so no extra allocation or copy is needed.
+  static unsafe void BoxScale24(IntPtr sbits, int sstride, int sw, int sh, byte[] dst, int dstride, int nw, int nh) {
+    int cc = Math.Min(boxChunks.Length, Math.Max(1, nh / 32));
+    if (boxX0 == null || boxX0.Length < nw) { boxX0 = new int[nw]; boxX1 = new int[nw]; }
+    int[] x0 = boxX0, x1 = boxX1;
+    for (int x = 0; x < nw; x++) {
+      int a = (int)(((long)x * sw) / nw);
+      int b = (int)(((long)(x + 1) * sw) / nw);
+      if (b <= a) b = a + 1; if (b > sw) b = sw;
+      x0[x] = a; x1[x] = b;
+    }
+    Parallel.For(0, cc, c => BoxScaleChunk(sbits, sstride, sw, sh, dst, dstride, nw, nh, x0, x1, c, cc));
+  }
+#else
+  static void BoxScale24(IntPtr sbits, int sstride, int sw, int sh, byte[] dst, int dstride, int nw, int nh) {
+    int cc = Math.Min(boxChunks.Length, Math.Max(1, nh / 32));
+    if (boxX0 == null || boxX0.Length < nw) { boxX0 = new int[nw]; boxX1 = new int[nw]; }
+    int[] x0 = boxX0, x1 = boxX1;
+    for (int x = 0; x < nw; x++) {
+      int a = (int)(((long)x * sw) / nw);
+      int b = (int)(((long)(x + 1) * sw) / nw);
+      if (b <= a) b = a + 1; if (b > sw) b = sw;
+      x0[x] = a; x1[x] = b;
+    }
+    Parallel.For(0, cc, c => {
+      int yo0 = (c * nh) / cc, yo1 = ((c + 1) * nh) / cc;
+      if (yo1 <= yo0) return;
+      int ys0 = (int)(((long)yo0 * sh) / nh);
+      int ys1 = (int)(((long)yo1 * sh) / nh);
+      if (ys1 <= ys0) ys1 = Math.Min(sh, ys0 + 1);
+      int need = (ys1 - ys0) * sstride;
+      if (boxChunks[c] == null || boxChunks[c].Length < need) boxChunks[c] = new byte[need];
+      byte[] src = boxChunks[c];
+      Marshal.Copy(IntPtr.Add(sbits, ys0 * sstride), src, 0, need);
+      for (int y = yo0; y < yo1; y++) {
+        int y0 = (int)(((long)y * sh) / nh);
+        int y1 = (int)(((long)(y + 1) * sh) / nh);
+        if (y1 <= y0) y1 = y0 + 1; if (y1 > sh) y1 = sh;
+        int dy = y * dstride;
+        for (int x = 0; x < nw; x++) {
+          int a = x0[x], b = x1[x];
+          int sb = 0, sg = 0, sr = 0;
+          for (int yy = y0; yy < y1; yy++) {
+            int off = (yy - ys0) * sstride + a * 3;
+            for (int xx = a; xx < b; xx++) { sb += src[off]; sg += src[off + 1]; sr += src[off + 2]; off += 3; }
+          }
+          int cnt = (b - a) * (y1 - y0); int p = dy + x * 3;
+          dst[p] = (byte)(sb / cnt); dst[p + 1] = (byte)(sg / cnt); dst[p + 2] = (byte)(sr / cnt);
+        }
+      }
+    });
+  }
+#endif
+#if UNSAFE
+  // Direct area-average downscale from a mapped DXGI staging frame (BGRA,
+  // 4 bytes per pixel) so read-only snap/zoom output skips the full-screen
+  // 24bpp DIB copy. Output pixels match the BoxScale24 DIB path.
+  static unsafe void BoxScaleBgraChunk(IntPtr sbits, int sstride, int sw, int sh, byte[] dst, int dstride, int nw, int nh, int[] x0, int[] x1, int c, int cc) {
+    int yo0 = (c * nh) / cc, yo1 = ((c + 1) * nh) / cc;
+    if (yo1 <= yo0) return;
+    byte* srcBase = (byte*)sbits.ToPointer();
+    fixed (byte* dstBase = dst) {
+      for (int y = yo0; y < yo1; y++) {
+        int y0 = (int)(((long)y * sh) / nh);
+        int y1 = (int)(((long)(y + 1) * sh) / nh);
+        if (y1 <= y0) y1 = y0 + 1; if (y1 > sh) y1 = sh;
+        byte* dp = dstBase + y * dstride;
+        for (int x = 0; x < nw; x++) {
+          int a = x0[x], b = x1[x];
+          int sb = 0, sg = 0, sr = 0;
+          for (int yy = y0; yy < y1; yy++) {
+            byte* sp = srcBase + yy * sstride + a * 4;
+            for (int xx = a; xx < b; xx++) { sb += sp[0]; sg += sp[1]; sr += sp[2]; sp += 4; }
+          }
+          int cnt = (b - a) * (y1 - y0);
+          byte* op = dp + x * 3;
+          op[0] = (byte)(sb / cnt); op[1] = (byte)(sg / cnt); op[2] = (byte)(sr / cnt);
+        }
+      }
+    }
+  }
+  static unsafe void BoxScaleBgra24(IntPtr sbits, int sstride, int sw, int sh, byte[] dst, int dstride, int nw, int nh) {
+    int cc = Math.Min(boxChunks.Length, Math.Max(1, nh / 32));
+    if (boxX0 == null || boxX0.Length < nw) { boxX0 = new int[nw]; boxX1 = new int[nw]; }
+    int[] x0 = boxX0, x1 = boxX1;
+    for (int x = 0; x < nw; x++) {
+      int a = (int)(((long)x * sw) / nw);
+      int b = (int)(((long)(x + 1) * sw) / nw);
+      if (b <= a) b = a + 1; if (b > sw) b = sw;
+      x0[x] = a; x1[x] = b;
+    }
+    Parallel.For(0, cc, c => BoxScaleBgraChunk(sbits, sstride, sw, sh, dst, dstride, nw, nh, x0, x1, c, cc));
+  }
+#endif
+
+  // Reusable scale buffers: avoid allocating ~17 MB on the LOH for every
+// snapshot (which caused periodic multi-ms GC pauses during live loops).
+// Host RPCs are serialized, so one pinned destination buffer is safe.
+  static byte[] scaleDstBuf = null;
+  static GCHandle scaleDstPin = default(GCHandle);
+  // Pre-scaled worker output lives in its own buffer so a timed-out capture
+  // worker finishing late cannot overwrite the shared synchronous scale buffer
+  // used by SnapJpegMarked fallback rendering.
+  static byte[] preScaleBuf = null;
+  static GCHandle preScalePin = default(GCHandle);
+  // Set by the capture worker when it downscaled the frame ahead of time
+  // while the host thread was scanning UIA. SnapPendingJpeg consumes the
+  // buffer without running BoxScale24 again.
+  static int preScaledGen = -1;
+  static int preScaledW = 0, preScaledH = 0;
+  static void EnsureScaleDst(int dstLen) {
+    if (scaleDstBuf == null || scaleDstBuf.Length < dstLen) {
+      if (scaleDstPin.IsAllocated) scaleDstPin.Free();
+      scaleDstBuf = new byte[dstLen];
+      scaleDstPin = GCHandle.Alloc(scaleDstBuf, GCHandleType.Pinned);
+    }
+  }
+  static void EnsurePreScale(int dstLen) {
+    if (preScaleBuf == null || preScaleBuf.Length < dstLen) {
+      if (preScalePin.IsAllocated) preScalePin.Free();
+      preScaleBuf = new byte[dstLen];
+      preScalePin = GCHandle.Alloc(preScaleBuf, GCHandleType.Pinned);
+    }
+  }
+  static Bitmap WrapScaled(int nw, int nh) {
+    int dstride = ((nw * 24 + 31) / 32) * 4;
+    return new Bitmap(nw, nh, dstride, PixelFormat.Format24bppRgb, scaleDstPin.AddrOfPinnedObject());
+  }
+  static Bitmap WrapPreScaled(int nw, int nh) {
+    int dstride = ((nw * 24 + 31) / 32) * 4;
+    return new Bitmap(nw, nh, dstride, PixelFormat.Format24bppRgb, preScalePin.AddrOfPinnedObject());
+  }
+  static void PreScaleInto(DibFrame full, int nw, int nh) {
+    int dstride = ((nw * 24 + 31) / 32) * 4;
+    EnsurePreScale(dstride * nh);
+    BoxScale24(full.Bits, full.Stride, full.Width, full.Height, preScaleBuf, dstride, nw, nh);
+  }
+  static void TryPreScaleForGen(DibFrame bmp, int maxEdge, int localGen) {
+    if (maxEdge <= 0) return;
+    try {
+      int sw = bmp.Width, sh = bmp.Height, nw, nh;
+      FitScaled(sw, sh, maxEdge, out nw, out nh);
+      if (nw == sw && nh == sh) return;
+      // Skip pre-scaling when a timed-out/cleared generation has already
+      // superseded this capture.
+      bool current;
+      lock (pSync) { current = localGen == snapGen; }
+      if (!current) return;
+      PreScaleInto(bmp, nw, nh);
+      lock (pSync) {
+        if (localGen == snapGen) { preScaledGen = localGen; preScaledW = nw; preScaledH = nh; }
+      }
+    } catch {}
+  }
+  static void FitScaled(int sw, int sh, int maxEdge, out int nw, out int nh) {
+    nw = sw; nh = sh;
+    if (maxEdge > 0 && Math.Max(nw, nh) > maxEdge) {
+      double s = (double)maxEdge / Math.Max(nw, nh);
+      nw = Math.Max(2, (int)Math.Round(sw * s)); nh = Math.Max(2, (int)Math.Round(sh * s));
+    }
+  }
+  // Wrap a downscaled copy of a captured DIB as a Bitmap backed by the pinned
+  // reusable buffer (or draw it unscaled when no resize is needed). The
+  // returned Bitmap must be disposed before the next MakeScaled call.
+  static Bitmap MakeScaled(DibFrame full, int nw, int nh) {
+    if (nw == full.Width && nh == full.Height) {
+      // Wrap the captured DIB directly instead of copying it through GDI+.
+      return new Bitmap(full.Width, full.Height, full.Stride, PixelFormat.Format24bppRgb, full.Bits);
+    }
+    int dstride = ((nw * 24 + 31) / 32) * 4;
+    EnsureScaleDst(dstride * nh);
+    BoxScale24(full.Bits, full.Stride, full.Width, full.Height, scaleDstBuf, dstride, nw, nh);
+    return WrapScaled(nw, nh);
+  }
+
+  // Capture a screen rect and save a scaled PNG without intermediate GDI+
+  // CopyFromScreen/Bilinear passes (used by the OCR helper path).
+  public static void SaveCapturePng(int x, int y, int w, int h, int nw, int nh, string path) {
+    var full = CaptureSync(new Rectangle(x, y, w, h), true);
+    using (var small = MakeScaled(full, nw, nh))
+      small.Save(path, ImageFormat.Png);
+  }
+
+  // Draw numbered boxes/badges on a scaled snapshot using absolute desktop
+  // coordinates; shared by the pending-capture and fallback paths.
+  static void DrawNumbered(Image img, int nw, int nh, double sx, double sy, int ox, int oy, int[] xs, int[] ys, int[] ws, int[] hs, int[] ids) {
+    if (xs == null || ids == null || xs.Length == 0) return;
+    using (var g2 = Graphics.FromImage(img)) {
+      g2.SmoothingMode = SmoothingMode.AntiAlias;
+      g2.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+      int count = Math.Min(ids.Length, Math.Min(xs.Length, Math.Min(ys.Length, Math.Min(ws.Length, hs.Length))));
+      float fontSize = Math.Max(9f, Math.Min(15f, nw / 78f));
+      EnsureMarkerStyle(fontSize);
+      Font font = markerFont;
+      Pen boxPen = markerBoxPen; SolidBrush badgeBrush = markerBadgeBrush;
+      Pen borderPen = markerBorderPen; SolidBrush labelBrush = markerLabelBrush;
+      StringFormat sf = markerFormat;
+      for (int i = 0; i < count; i++) {
+        int rx = (int)Math.Round((xs[i] - ox) * sx);
+        int ry = (int)Math.Round((ys[i] - oy) * sy);
+        int rw = Math.Max(2, (int)Math.Round(ws[i] * sx));
+        int rh = Math.Max(2, (int)Math.Round(hs[i] * sy));
+        rx = Math.Max(0, Math.Min(nw - 2, rx)); ry = Math.Max(0, Math.Min(nh - 2, ry));
+        rw = Math.Max(2, Math.Min(rw, nw - rx)); rh = Math.Max(2, Math.Min(rh, nh - ry));
+        g2.DrawRectangle(boxPen, rx, ry, rw, rh);
+        string txt = ids[i].ToString();
+        int bw = MarkerBadgeWidth(g2, font, fontSize, txt);
+        int bh = (int)Math.Ceiling((double)font.Height) + 2;
+        int bx = Math.Max(0, Math.Min(nw - bw, rx));
+        int by = ry - bh >= 0 ? ry - bh : ry;
+        g2.FillRectangle(badgeBrush, bx, by, bw, bh);
+        g2.DrawRectangle(borderPen, bx, by, bw, bh);
+        g2.DrawString(txt, font, labelBrush, new RectangleF(bx, by, bw, bh), sf);
+      }
+    }
+  }
+
+  static void ReadNumberedItemArrays(object itemsArg, out int[] xs, out int[] ys, out int[] ws, out int[] hs, out int[] ids) {
+    var lx = new List<int>(); var ly = new List<int>(); var lw = new List<int>(); var lh = new List<int>(); var li = new List<int>();
+    System.Collections.IEnumerable seq = StableSeq(itemsArg);
+    if (seq != null) {
+      foreach (object obj in seq) {
+        NumberedOutItem it = obj as NumberedOutItem;
+        if (it != null) { lx.Add(it.x); ly.Add(it.y); lw.Add(it.w); lh.Add(it.h); li.Add(it.id); }
+        else {
+          lx.Add(Convert.ToInt32(StableProp(obj, "x"), CultureInfo.CurrentCulture)); ly.Add(Convert.ToInt32(StableProp(obj, "y"), CultureInfo.CurrentCulture));
+          lw.Add(Convert.ToInt32(StableProp(obj, "w"), CultureInfo.CurrentCulture)); lh.Add(Convert.ToInt32(StableProp(obj, "h"), CultureInfo.CurrentCulture));
+          li.Add(Convert.ToInt32(StableProp(obj, "id"), CultureInfo.CurrentCulture));
+        }
+      }
+    }
+    xs = lx.ToArray(); ys = ly.ToArray(); ws = lw.ToArray(); hs = lh.ToArray(); ids = li.ToArray();
+  }
+  static SnapJpegResult SnapPendingJpegCore(int maxEdge, int quality, int[] xs, int[] ys, int[] ws, int[] hs, int[] ids) {
+    if (!SnapWait()) return new SnapJpegResult { error = pErr ?? "capture failed" };
+    try {
+      int sw = pBmp.Width, sh = pBmp.Height, nw, nh;
+      FitScaled(sw, sh, maxEdge, out nw, out nh);
+      bool pre = preScaledGen == snapGen && preScaledW == nw && preScaledH == nh &&
+        preScaleBuf != null && preScalePin.IsAllocated;
+      bool directWrap = !pre && nw == sw && nh == sh;
+      // Drawing badges directly onto an unscaled capture frame mutates its
+      // pixels, so drop any DXGI unchanged-frame cache entry for it.
+      if (directWrap) DxgiGrabber.ForgetCopied(pBmp);
+      using (var small = pre ? WrapPreScaled(nw, nh) : MakeScaled(pBmp, nw, nh)) {
+        DrawNumbered(small, nw, nh, (double)nw / sw, (double)nh / sh, pRect.X, pRect.Y, xs, ys, ws, hs, ids);
+        ImageCodecInfo jpg = JpegCodec();
+        var ms = JpegStream(nw, nh);
+        small.Save(ms, jpg, JpegParams(quality));
+        int rawLen = (int)ms.Length;
+        string b64 = Convert.ToBase64String(ms.GetBuffer(), 0, rawLen);
+        return new SnapJpegResult { width = nw, height = nh, jpeg = b64, bytes = rawLen };
+      }
+    } catch (Exception e) { return new SnapJpegResult { error = e.Message }; }
+    finally { SnapPendingClear(); }
+  }
+
+  // Render the pending capture from numbered items directly in C# so the
+  // snapshot path neither allocates five int[] arrays in PowerShell nor splits
+  // the returned "w,h,base64" string into another large copy.
+  public static SnapJpegResult SnapPendingJpegOut(int maxEdge, int quality, object itemsArg) {
+    int[] xs, ys, ws, hs, ids;
+    ReadNumberedItemArrays(itemsArg, out xs, out ys, out ws, out hs, out ids);
+    return SnapPendingJpegCore(maxEdge, quality, xs, ys, ws, hs, ids);
+  }
+  public static SnapJpegResult SnapJpegMarkedOut(int cx, int cy, int cw, int ch, int maxEdge, int quality, object itemsArg) {
+    int[] xs, ys, ws, hs, ids;
+    ReadNumberedItemArrays(itemsArg, out xs, out ys, out ws, out hs, out ids);
+    byte[] fb = SnapJpegMarked(cx, cy, cw, ch, maxEdge, quality, xs, ys, ws, hs, ids);
+    string b64 = Convert.ToBase64String(fb);
+    return new SnapJpegResult { jpeg = b64, bytes = fb.Length };
+  }
   // Render the pending capture (cropped or full screen), draw numbered badges
   // using capture-relative offsets, and return "outW,outH,<base64 jpeg>".
   public static string SnapPendingJpeg(int maxEdge, int quality, int[] xs, int[] ys, int[] ws, int[] hs, int[] ids) {
-    if (!SnapWait()) return "ERR:" + (pErr ?? "capture failed");
-    try {
-      int sw = pBmp.Width, sh = pBmp.Height;
-      int nw = sw, nh = sh;
-      if (Math.Max(nw, nh) > maxEdge) {
-        double s = (double)maxEdge / Math.Max(nw, nh);
-        nw = Math.Max(2, (int)Math.Round(sw * s)); nh = Math.Max(2, (int)Math.Round(sh * s));
-      }
-      using (var small = new Bitmap(nw, nh, PixelFormat.Format24bppRgb)) {
-        using (var g2 = Graphics.FromImage(small)) {
-          g2.InterpolationMode = InterpolationMode.Bilinear;
-          g2.DrawImage(pBmp, 0, 0, nw, nh);
-          if (xs != null && ids != null && xs.Length > 0) {
-            g2.SmoothingMode = SmoothingMode.AntiAlias;
-            g2.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-            double sx = (double)nw / sw, sy = (double)nh / sh;
-            int count = Math.Min(ids.Length, Math.Min(xs.Length, Math.Min(ys.Length, Math.Min(ws.Length, hs.Length))));
-            float fontSize = Math.Max(9f, Math.Min(15f, nw / 78f));
-            using (var font = new Font("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel))
-            using (var boxPen = new Pen(Color.FromArgb(235, 23, 99, 230), 2f))
-            using (var badgeBrush = new SolidBrush(Color.FromArgb(250, 23, 99, 230)))
-            using (var borderPen = new Pen(Color.White, 1f))
-            using (var labelBrush = new SolidBrush(Color.White))
-            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) {
-              for (int i = 0; i < count; i++) {
-                int rx = (int)Math.Round((xs[i] - pRect.X) * sx);
-                int ry = (int)Math.Round((ys[i] - pRect.Y) * sy);
-                int rw = Math.Max(2, (int)Math.Round(ws[i] * sx));
-                int rh = Math.Max(2, (int)Math.Round(hs[i] * sy));
-                rx = Math.Max(0, Math.Min(nw - 2, rx)); ry = Math.Max(0, Math.Min(nh - 2, ry));
-                rw = Math.Max(2, Math.Min(rw, nw - rx)); rh = Math.Max(2, Math.Min(rh, nh - ry));
-                g2.DrawRectangle(boxPen, rx, ry, rw, rh);
-                string txt = ids[i].ToString();
-                int bw = (int)Math.Ceiling(g2.MeasureString(txt, font).Width) + 6;
-                int bh = (int)Math.Ceiling((double)font.Height) + 2;
-                int bx = Math.Max(0, Math.Min(nw - bw, rx));
-                int by = ry - bh >= 0 ? ry - bh : ry;
-                g2.FillRectangle(badgeBrush, bx, by, bw, bh);
-                g2.DrawRectangle(borderPen, bx, by, bw, bh);
-                g2.DrawString(txt, font, labelBrush, new RectangleF(bx, by, bw, bh), sf);
-              }
-            }
-          }
-        }
-        ImageCodecInfo jpg = JpegCodec();
-        using (var ms = new System.IO.MemoryStream()) {
-          var ep = new EncoderParameters(1);
-          ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
-          small.Save(ms, jpg, ep);
-          return nw + "," + nh + "," + Convert.ToBase64String(ms.ToArray());
-        }
-      }
-    } catch (Exception e) { return "ERR:" + e.Message; }
-    finally { SnapPendingClear(); }
+    SnapJpegResult r = SnapPendingJpegCore(maxEdge, quality, xs, ys, ws, hs, ids);
+    if (r.error != null) return "ERR:" + r.error;
+    return r.width + "," + r.height + "," + r.jpeg;
   }
 
   // Capture the primary screen, downscale, draw numbered boxes/badges, return JPEG bytes.
   public static byte[] SnapJpegMarked(int cx, int cy, int cw, int ch, int maxEdge, int quality, int[] xs, int[] ys, int[] ws, int[] hs, int[] ids) {
     Rectangle b = ClampToVirtual(cx, cy, cw, ch);
-    using (var full = CaptureRect(b)) {
-      int nw = b.Width, nh = b.Height;
-      if (Math.Max(nw, nh) > maxEdge) {
-        double s = (double)maxEdge / Math.Max(nw, nh);
-        nw = Math.Max(2, (int)Math.Round(b.Width * s)); nh = Math.Max(2, (int)Math.Round(b.Height * s));
+    var full = CaptureSync(b);
+    int nw = b.Width, nh = b.Height;
+    if (Math.Max(nw, nh) > maxEdge) {
+      double s = (double)maxEdge / Math.Max(nw, nh);
+      nw = Math.Max(2, (int)Math.Round(b.Width * s)); nh = Math.Max(2, (int)Math.Round(b.Height * s));
+    }
+    using (var small = MakeScaled(full, nw, nh)) {
+      DrawNumbered(small, nw, nh, (double)nw / b.Width, (double)nh / b.Height, b.X, b.Y, xs, ys, ws, hs, ids);
+      ImageCodecInfo jpg = JpegCodec();
+      var ms = JpegStream(nw, nh);
+      small.Save(ms, jpg, JpegParams(quality));
+      return ms.ToArray();
+    }
+  }
+
+  // Cached UIA tree walk shared by all snapshot/uia scans. Property and
+  // pattern queries happen in C# so the PowerShell layer only formats the
+  // small set of visible candidates that survive filtering.
+  static CacheRequest uiaCacheRequest = null;
+  static CacheRequest GetUiaCacheRequest() {
+    if (uiaCacheRequest != null) return uiaCacheRequest;
+    var c = new CacheRequest();
+    c.TreeScope = TreeScope.Element;
+    c.Add(AutomationElement.NameProperty);
+    c.Add(AutomationElement.ControlTypeProperty);
+    c.Add(AutomationElement.BoundingRectangleProperty);
+    c.Add(AutomationElement.IsOffscreenProperty);
+    c.Add(AutomationElement.AutomationIdProperty);
+    c.Add(AutomationElement.IsPasswordProperty);
+    c.Add(AutomationElement.HasKeyboardFocusProperty);
+    c.Add(InvokePattern.Pattern);
+    c.Add(ValuePattern.Pattern);
+    uiaCacheRequest = c;
+    return c;
+  }
+
+  static CacheRequest uiaChildrenCacheRequest = null;
+  static CacheRequest GetUiaChildrenCacheRequest() {
+    if (uiaChildrenCacheRequest != null) return uiaChildrenCacheRequest;
+    var c = new CacheRequest();
+    c.TreeScope = TreeScope.Children;
+    c.Add(AutomationElement.NameProperty);
+    c.Add(AutomationElement.ControlTypeProperty);
+    c.Add(AutomationElement.BoundingRectangleProperty);
+    c.Add(AutomationElement.IsOffscreenProperty);
+    c.Add(AutomationElement.AutomationIdProperty);
+    c.Add(AutomationElement.IsPasswordProperty);
+    c.Add(AutomationElement.HasKeyboardFocusProperty);
+    c.Add(InvokePattern.Pattern);
+    c.Add(ValuePattern.Pattern);
+    uiaChildrenCacheRequest = c;
+    return c;
+  }
+
+  // Chromium/Electron pane and window nodes can expose unnamed children whose
+  // only label is HelpText. Asking for HelpText only for those cached-children
+  // requests avoids a live round trip per unnamed control, while native
+  // desktop/taskbar scans keep the leaner request above.
+  static CacheRequest uiaChildrenHelpCacheRequest = null;
+  static CacheRequest GetUiaChildrenHelpCacheRequest() {
+    if (uiaChildrenHelpCacheRequest != null) return uiaChildrenHelpCacheRequest;
+    var c = new CacheRequest();
+    c.TreeScope = TreeScope.Children;
+    c.Add(AutomationElement.NameProperty);
+    c.Add(AutomationElement.HelpTextProperty);
+    c.Add(AutomationElement.ControlTypeProperty);
+    c.Add(AutomationElement.BoundingRectangleProperty);
+    c.Add(AutomationElement.IsOffscreenProperty);
+    c.Add(AutomationElement.AutomationIdProperty);
+    c.Add(AutomationElement.IsPasswordProperty);
+    c.Add(AutomationElement.HasKeyboardFocusProperty);
+    c.Add(InvokePattern.Pattern);
+    c.Add(ValuePattern.Pattern);
+    uiaChildrenHelpCacheRequest = c;
+    return c;
+  }
+
+  // Chromium/Electron windows expose compact UIA trees where one cached
+  // Children request beats repeated GetFirstChild/GetNextSibling round trips.
+  // Native list/tree providers can have thousands of children, so their
+  // container roles keep the bounded walker path while small container roles
+  // use the same cached-children shortcut.
+  static bool IsSmallUiaTree(long hwnd) {
+    try {
+      string cls = WindowClass(hwnd) ?? "";
+      return cls.IndexOf("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase) >= 0 ||
+        cls.IndexOf("Chrome_RenderWidgetHost", StringComparison.OrdinalIgnoreCase) >= 0 ||
+        cls.IndexOf("Electron", StringComparison.OrdinalIgnoreCase) >= 0;
+    } catch { return false; }
+  }
+
+  static bool IsBigUiaRole(string role) {
+    return role == "list" || role == "tree" || role == "table" || role == "document" || role == "datagrid" ||
+      role == "listitem" || role == "treeitem" || role == "dataitem" || role == "menu" || role == "menubar" || role == "toolbar";
+  }
+
+  // Leaf controls usually have few or no children. Fetching their children
+  // with a per-node cached-children request costs more than walking the
+  // ControlView children directly, so keep the bulk cache shortcut for
+  // containers only. Children are still visited (nothing is dropped).
+  static bool UiaPreferBulkChildren(string role) {
+    return !(role == "button" || role == "checkbox" || role == "radiobutton" || role == "edit" ||
+      role == "hyperlink" || role == "image" || role == "progressbar" || role == "scrollbar" || role == "separator");
+  }
+
+  static bool IsInvokeRole(string role) {
+    return role == "button" || role == "checkbox" || role == "radiobutton" || role == "menuitem" || role == "tabitem" ||
+      role == "splitbutton" || role == "hyperlink" || role == "listitem" || role == "treeitem" || role == "dataitem" ||
+      role == "togglebutton" || role == "pane" || role == "custom";
+  }
+
+  static bool HasUiaPattern(AutomationElement el, AutomationPattern pattern, bool cached) {
+    if (el == null) return false;
+    object p = null;
+    try {
+      if (cached) return el.TryGetCachedPattern(pattern, out p) && p != null;
+      return el.TryGetCurrentPattern(pattern, out p) && p != null;
+    } catch { return false; }
+  }
+
+  static readonly Regex SensitiveIdRe = new Regex(@"(?i)pass(?:word|wd|code)|\bpwd\b|\u5bc6\u7801|\u5bc6\u78bc|otp|onetime|one[- ]?time|verification|securitycode|cvv|cvc|cardnum|cardnumber|creditcard|\u9a8c\u8bc1\u7801", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+  static readonly Regex SensitiveLabelRe = new Regex(@"(?i)password|passwd|\bpwd\b|passcode|\bpin\b|\u5bc6\u7801|\u5bc6\u78bc|\u53e3\u4ee4|\u9a8c\u8bc1\u7801|\u6821\u9a8c\u7801|\u52a8\u6001\u7801|\u5b89\u5168\u7801|\botp\b|\bcvv\b|\bcvc\b|one[- ]?time|(?:verification|security)[- ]?code|card\s*number|credit\s*card|\u94f6\u884c\u5361|\u4fe1\u7528\u5361|\u5361\u53f7", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+  static readonly Regex WhitespaceRe = new Regex(@"\s+", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+  static readonly Regex SensitiveSuffixRe = new Regex(@"\s*\[(?:password field|sensitive)[^\]]*\]\s*$", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+  static readonly Regex SensitiveBaseRe = new Regex(@"^(?:password|passwd|pwd|\u5bc6\u7801|\u5bc6\u78bc|\u53e3\u4ee4|passcode|pin|text input)$", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+  public static bool IsSensitiveField(string aid, string label) {
+    try {
+      if (!string.IsNullOrEmpty(aid) && SensitiveIdRe.IsMatch(aid)) return true;
+      if (!string.IsNullOrEmpty(label) && SensitiveLabelRe.IsMatch(label)) return true;
+    } catch {}
+    return false;
+  }
+
+  static string UiaDisplayName(string name, string autoId, bool editable, bool sensitive) {
+    string displayName = name ?? "";
+    if (displayName.Trim().Length == 0) {
+      if (editable) displayName = sensitive ? "Password field" : "Text input";
+      else displayName = autoId ?? "";
+    }
+    if (displayName.Length == 0 || displayName.Trim().Length == 0) return "";
+    displayName = WhitespaceRe.Replace(displayName, " ").Trim();
+    if (sensitive) {
+      string baseName = SensitiveSuffixRe.Replace(displayName, "").Trim();
+      if (SensitiveBaseRe.IsMatch(baseName)) displayName = baseName + " [password field - input blocked]";
+      else displayName = "Password field [password field - input blocked]";
+      if (displayName.Length > 96) displayName = displayName.Substring(0, 96);
+    } else if (displayName.Length > 96) {
+      displayName = displayName.Substring(0, 96);
+    }
+    return displayName;
+  }
+
+  struct UiaScanNode {
+    public AutomationElement el;
+    public int depth;
+    public bool cacheKids;
+    public bool helpKids;
+    public UiaScanNode(AutomationElement e, int d, bool c, bool h) { el = e; depth = d; cacheKids = c; helpKids = h; }
+  }
+
+  public static UiaScanResult ScanUia(long hwnd, int maxNodes, int maxItems, int budgetMs, bool useCache) {
+    var res = new UiaScanResult();
+    if (hwnd == 0 || maxNodes <= 0 || maxItems <= 0) return res;
+    AutomationElement root;
+    try { root = AutomationElement.FromHandle(new IntPtr(hwnd)); } catch { return res; }
+    if (root == null) return res;
+    TreeWalker walker = TreeWalker.ControlViewWalker;
+    CacheRequest cache = null;
+    if (useCache) { try { cache = GetUiaCacheRequest(); } catch { cache = null; } }
+    res.cacheAvailable = cache != null;
+    bool smallTree = IsSmallUiaTree(hwnd);
+    CacheRequest childCache = null;
+    CacheRequest helpCache = null;
+    if (cache != null) { try { childCache = GetUiaChildrenCacheRequest(); } catch { childCache = null; } }
+    if (smallTree && childCache != null) { try { helpCache = GetUiaChildrenHelpCacheRequest(); } catch { helpCache = null; } }
+    Stopwatch sw = budgetMs > 0 ? Stopwatch.StartNew() : null;
+    var queue = new Queue<UiaScanNode>();
+    queue.Enqueue(new UiaScanNode(root, 0, childCache != null, smallTree && helpCache != null));
+    int visited = 0;
+    while (queue.Count > 0 && res.items.Count < maxItems && visited < maxNodes && (sw == null || sw.ElapsedMilliseconds < budgetMs)) {
+      UiaScanNode node = queue.Dequeue();
+      AutomationElement el = node.el;
+      int depth = node.depth;
+      bool kidsHaveHelp = false;
+      AutomationElement child = null;
+      AutomationElement[] cachedKids = null;
+      int kidIdx = 0;
+      if (cache != null && childCache != null) {
+        if (node.cacheKids) {
+          bool useHelp = node.helpKids && helpCache != null;
+          try {
+            AutomationElement updated = el.GetUpdatedCache(useHelp ? helpCache : childCache);
+            AutomationElementCollection cc = updated != null ? updated.CachedChildren : null;
+            if (cc != null) {
+              kidsHaveHelp = useHelp;
+              cachedKids = new AutomationElement[cc.Count];
+              for (int i = 0; i < cc.Count; i++) cachedKids[i] = cc[i];
+            }
+          } catch {}
+          if (cachedKids == null) { cache = null; childCache = null; res.cacheAvailable = false; }
+        }
       }
-      using (var small = new Bitmap(nw, nh, PixelFormat.Format24bppRgb))
-      using (var g2 = Graphics.FromImage(small)) {
-        g2.InterpolationMode = InterpolationMode.Bilinear;
-        g2.DrawImage(full, 0, 0, nw, nh);
-        if (xs != null && ids != null && xs.Length > 0) {
-          g2.SmoothingMode = SmoothingMode.AntiAlias;
-          g2.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-          double sx = (double)nw / b.Width, sy = (double)nh / b.Height;
-          int count = Math.Min(ids.Length, Math.Min(xs.Length, Math.Min(ys.Length, Math.Min(ws.Length, hs.Length))));
-          float fontSize = Math.Max(9f, Math.Min(15f, nw / 78f));
-          using (var font = new Font("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel))
-          using (var boxPen = new Pen(Color.FromArgb(235, 23, 99, 230), 2f))
-          using (var badgeBrush = new SolidBrush(Color.FromArgb(250, 23, 99, 230)))
-          using (var borderPen = new Pen(Color.White, 1f))
-          using (var labelBrush = new SolidBrush(Color.White))
-          using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) {
-            for (int i = 0; i < count; i++) {
-              int crx = (int)Math.Round((xs[i] - b.X) * sx);
-              int cry = (int)Math.Round((ys[i] - b.Y) * sy);
-              int crw = Math.Max(2, (int)Math.Round(ws[i] * sx));
-              int crh = Math.Max(2, (int)Math.Round(hs[i] * sy));
-              crx = Math.Max(0, Math.Min(nw - 2, crx)); cry = Math.Max(0, Math.Min(nh - 2, cry));
-              crw = Math.Max(2, Math.Min(crw, nw - crx)); crh = Math.Max(2, Math.Min(crh, nh - cry));
-              g2.DrawRectangle(boxPen, crx, cry, crw, crh);
-              string txt = ids[i].ToString();
-              int bw = (int)Math.Ceiling(g2.MeasureString(txt, font).Width) + 6;
-              int bh = (int)Math.Ceiling((double)font.Height) + 2;
-              int bx = Math.Max(0, Math.Min(nw - bw, crx));
-              int by = cry - bh >= 0 ? cry - bh : cry;
-              g2.FillRectangle(badgeBrush, bx, by, bw, bh);
-              g2.DrawRectangle(borderPen, bx, by, bw, bh);
-              g2.DrawString(txt, font, labelBrush, new RectangleF(bx, by, bw, bh), sf);
+      if (cachedKids != null) {
+        while (kidIdx < cachedKids.Length && cachedKids[kidIdx] == null) kidIdx++;
+        if (kidIdx < cachedKids.Length) child = cachedKids[kidIdx++];
+      } else if (cache != null) {
+        try { child = walker.GetFirstChild(el, cache); }
+        catch { cache = null; childCache = null; res.cacheAvailable = false; try { child = walker.GetFirstChild(el); } catch {} }
+      } else {
+        try { child = walker.GetFirstChild(el); } catch {}
+      }
+      while (child != null && res.items.Count < maxItems && visited < maxNodes && (sw == null || sw.ElapsedMilliseconds < budgetMs)) {
+        visited++;
+        try {
+          bool itemCached = cache != null;
+          AutomationElement.AutomationElementInformation info;
+          if (itemCached) {
+            try { info = child.Cached; }
+            catch { cache = null; childCache = null; res.cacheAvailable = false; itemCached = false; info = child.Current; }
+          } else {
+            info = child.Current;
+          }
+          var r = info.BoundingRectangle;
+          bool visible = !info.IsOffscreen && !r.IsEmpty && r.Width > 2 && r.Height > 2 && !double.IsInfinity(r.Width);
+          string role = "";
+          try {
+            var ct = info.ControlType;
+            if (ct != null) role = ct.ProgrammaticName.Replace("ControlType.", "").ToLowerInvariant();
+          } catch {}
+          if (role.Length == 0 && itemCached && visible) {
+            // Legacy providers may not populate cached ControlType; read
+            // it live so the element (and its subtree) is not lost.
+            try { var liveCt = child.Current.ControlType; if (liveCt != null) role = liveCt.ProgrammaticName.Replace("ControlType.", "").ToLowerInvariant(); } catch {}
+          }
+          if (visible) {
+            string autoId = "";
+            try { autoId = info.AutomationId ?? ""; } catch {}
+            string name = "";
+            try { name = info.Name ?? ""; } catch {}
+            if (string.IsNullOrWhiteSpace(name)) {
+              // HelpText is not part of the base cached property set (fetching
+              // it for every node is expensive on some providers). Chromium/
+              // Electron pane/window children carry it in the help cache above;
+              // everything else reads it live only when the fallback is needed.
+              try {
+                if (itemCached && cachedKids != null && kidsHaveHelp) name = info.HelpText ?? "";
+                else name = (itemCached ? child.Current.HelpText : info.HelpText) ?? "";
+              } catch {}
+            }
+            bool isPassword = false;
+            try { isPassword = info.IsPassword; } catch {}
+            bool editable = role == "edit" || role == "document" || role == "combobox";
+            // Unnamed, non-editable controls without an automationId produce
+            // an empty display name and are dropped, so they neither count
+            // toward maxItems nor get emitted.
+            if (!(string.IsNullOrWhiteSpace(name) && !editable && string.IsNullOrWhiteSpace(autoId))) {
+              bool sensitive = isPassword;
+              if (!sensitive && (role == "edit" || role == "combobox")) sensitive = IsSensitiveField(autoId, name);
+              string displayName = UiaDisplayName(name, autoId, editable, sensitive);
+              if (displayName.Length > 0) {
+                bool focused = false;
+                try { focused = info.HasKeyboardFocus; } catch {}
+                var item = new UiaOutItem();
+                item.name = displayName;
+                item.role = role;
+                item.focused = focused;
+                item.x = (int)Math.Round(r.X);
+                item.y = (int)Math.Round(r.Y);
+                item.w = (int)Math.Round(r.Width);
+                item.h = (int)Math.Round(r.Height);
+                item.invoke = IsInvokeRole(role) && HasUiaPattern(child, InvokePattern.Pattern, itemCached);
+                item.settable = editable && !sensitive && HasUiaPattern(child, ValuePattern.Pattern, itemCached);
+                item.sensitive = sensitive;
+                item.isPassword = sensitive;
+                item.automationId = sensitive ? "" : autoId;
+                item.SetElement(child);
+                res.items.Add(item);
+              }
             }
           }
+          if (depth < 6) {
+            bool cacheKids = childCache != null && UiaPreferBulkChildren(role) && (smallTree || (role.Length > 0 && !IsBigUiaRole(role)));
+            bool helpKids = cacheKids && smallTree && helpCache != null && (role == "pane" || role == "window");
+            queue.Enqueue(new UiaScanNode(child, depth + 1, cacheKids, helpKids));
+          }
+        } catch {}
+        AutomationElement next = null;
+        if (cachedKids != null) {
+          while (kidIdx < cachedKids.Length) {
+            AutomationElement cand = cachedKids[kidIdx++];
+            if (cand != null) { next = cand; break; }
+          }
+        } else if (cache != null) {
+          try { next = walker.GetNextSibling(child, cache); }
+          catch { cache = null; childCache = null; res.cacheAvailable = false; try { next = walker.GetNextSibling(child); } catch {} }
+        } else {
+          try { next = walker.GetNextSibling(child); } catch {}
         }
-        ImageCodecInfo jpg = JpegCodec();
-        using (var ms = new System.IO.MemoryStream()) {
-          var ep = new EncoderParameters(1);
-          ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
-          small.Save(ms, jpg, ep);
-          return ms.ToArray();
+        child = next;
+      }
+    }
+    return res;
+  }
+
+  static object StableProp(object o, string name) {
+    if (o == null) return null;
+    NumberedOutItem ni = o as NumberedOutItem;
+    if (ni != null) {
+      if (name == "id") return ni.id;
+      if (name == "name") return ni.name;
+      if (name == "role") return ni.role;
+      if (name == "x") return ni.x;
+      if (name == "y") return ni.y;
+      if (name == "w") return ni.w;
+      if (name == "h") return ni.h;
+      return null;
+    }
+    System.Collections.IDictionary dict = o as System.Collections.IDictionary;
+    if (dict != null) return dict.Contains(name) ? dict[name] : null;
+    PSObject ps = o as PSObject;
+    if (ps == null) ps = PSObject.AsPSObject(o);
+    PSPropertyInfo p = ps.Properties[name];
+    return p != null ? p.Value : null;
+  }
+  static string StableStr(object o, string name) {
+    object v = StableProp(o, name);
+    if (v == null) return "";
+    string s = v as string;
+    return s != null ? s : Convert.ToString(v, CultureInfo.CurrentCulture);
+  }
+  static int StableInt(object o, string name) {
+    object v = StableProp(o, name);
+    if (v == null) return 0;
+    try { return Convert.ToInt32(v, CultureInfo.CurrentCulture); } catch { return 0; }
+  }
+  static System.Collections.IEnumerable StableSeq(object value) {
+    if (value == null) return null;
+    if (value is string || value is System.Collections.IDictionary) return new object[] { value };
+    System.Collections.IEnumerable seq = value as System.Collections.IEnumerable;
+    if (seq != null) return seq;
+    PSObject ps = value as PSObject;
+    if (ps != null && ps.BaseObject is System.Collections.IEnumerable && !(ps.BaseObject is string) && !(ps.BaseObject is System.Collections.IDictionary)) {
+      return (System.Collections.IEnumerable)ps.BaseObject;
+    }
+    return new object[] { value };
+  }
+  // Keep Set-of-Mark ids stable across snapshots. prevItems arrives from the
+  // JSON request as PSObject/PSCustomObject entries, while current items are
+  // NumberedOutItem instances; both are read without a PowerShell per-item loop.
+  public static List<NumberedOutItem> AssignStableIds(object itemsArg, object prevArg) {
+    System.Collections.IEnumerable items = StableSeq(itemsArg);
+    System.Collections.IEnumerable prev = StableSeq(prevArg);
+    var list = new List<NumberedOutItem>();
+    if (items != null) {
+      foreach (object o in items) {
+        NumberedOutItem it = o as NumberedOutItem;
+        if (it != null) list.Add(it);
+      }
+    }
+    var prevList = new List<object>();
+    if (prev != null) { foreach (object p in prev) prevList.Add(p); }
+    int m = list.Count;
+    if (m == 0) return list;
+    int n = prevList.Count;
+    if (n == 0) {
+      int next0 = 1;
+      for (int ii = 0; ii < m; ii++) {
+        if (next0 <= 60) { list[ii].id = next0; next0++; }
+      }
+      return list;
+    }
+    string[] pn = new string[n];
+    string[] pr = new string[n];
+    int[] pid2 = new int[n];
+    double[] pcx = new double[n];
+    double[] pcy = new double[n];
+    int[] nxt = new int[n];
+    var head = new Dictionary<string, int>();
+    var tail = new Dictionary<string, int>();
+    var byNameRole = new Dictionary<string, List<int>>();
+    for (int i = 0; i < n; i++) {
+      object pv = prevList[i];
+      pn[i] = StableStr(pv, "name").ToLowerInvariant();
+      pr[i] = StableStr(pv, "role");
+      pcx[i] = (double)StableInt(pv, "x") + (double)StableInt(pv, "w") / 2.0;
+      pcy[i] = (double)StableInt(pv, "y") + (double)StableInt(pv, "h") / 2.0;
+      pid2[i] = StableInt(pv, "id");
+      nxt[i] = -1;
+      string key = string.Format(CultureInfo.CurrentCulture, "{0}|{1}|{2}|{3}", pn[i], pr[i], Math.Round(pcx[i] / 8.0), Math.Round(pcy[i] / 8.0));
+      if (head.ContainsKey(key)) { nxt[tail[key]] = i; tail[key] = i; }
+      else { head[key] = i; tail[key] = i; }
+      string nr = pn[i].Length.ToString(CultureInfo.CurrentCulture) + ":" + pn[i] + "|" + pr[i];
+      List<int> arr;
+      if (byNameRole.TryGetValue(nr, out arr)) arr.Add(i);
+      else { arr = new List<int>(); arr.Add(i); byNameRole[nr] = arr; }
+    }
+    bool[] taken = new bool[n];
+    bool[] used = new bool[61];
+    bool[] assigned = new bool[m];
+    for (int ii = 0; ii < m; ii++) {
+      NumberedOutItem it = list[ii];
+      int best = -1; double bestD = 1e9;
+      string iname = (it.name ?? "").ToLowerInvariant();
+      string irole = it.role ?? "";
+      double icx = (double)it.x + (double)it.w / 2.0;
+      double icy = (double)it.y + (double)it.h / 2.0;
+      string ik = string.Format(CultureInfo.CurrentCulture, "{0}|{1}|{2}|{3}", iname, irole, Math.Round(icx / 8.0), Math.Round(icy / 8.0));
+      int idx;
+      if (head.TryGetValue(ik, out idx)) {
+        while (idx >= 0) {
+          if (!taken[idx]) { best = idx; bestD = 0; break; }
+          idx = nxt[idx];
+        }
+      }
+      if (best < 0) {
+        string nr = iname.Length.ToString(CultureInfo.CurrentCulture) + ":" + iname + "|" + irole;
+        List<int> arr;
+        if (byNameRole.TryGetValue(nr, out arr)) {
+          for (int j = 0; j < arr.Count; j++) {
+            idx = arr[j];
+            if (taken[idx]) continue;
+            double d = Math.Abs(pcx[idx] - icx) + Math.Abs(pcy[idx] - icy);
+            if (d <= 32.0 && d < bestD) { best = idx; bestD = d; }
+          }
+        }
+      }
+      if (best >= 0) {
+        int prevId = pid2[best];
+        if (prevId >= 1 && prevId <= 60 && !used[prevId]) {
+          taken[best] = true; used[prevId] = true; it.id = prevId; assigned[ii] = true;
         }
       }
     }
+    int next = 1;
+    for (int ii = 0; ii < m; ii++) {
+      if (assigned[ii]) continue;
+      while (next <= 60 && used[next]) next++;
+      if (next <= 60) { list[ii].id = next; used[next] = true; next++; }
+    }
+    return list;
+  }
+
+  // Apply the single-owner pre-filter, per-window visibility check and
+  // multi-owner target-window tagging in C# so Get-NumberedItems does not run
+  // a PowerShell loop and P/Invoke wrapper for every scanned control.
+  public static List<UiaOutItem> FilterVisibleItems(System.Collections.IEnumerable scan, int bx, int by, int bw, int bh, long hwnd, bool multiOwner) {
+    var res = new List<UiaOutItem>();
+    if (scan == null) return res;
+    foreach (object obj in scan) {
+      UiaOutItem it = obj as UiaOutItem;
+      if (it == null) continue;
+      if (!multiOwner && hwnd != 0) {
+        string qn = it.name ?? "";
+        if (qn.Length == 0 || qn.Length > 48) continue;
+        int qw = it.w, qh = it.h;
+        if (qw < 8 || qh < 8) continue;
+        if ((double)qw * qh > (double)bw * bh * 0.8) continue;
+        int qcx = it.x + (int)Math.Round(qw / 2.0);
+        int qcy = it.y + (int)Math.Round(qh / 2.0);
+        if (qcx < bx || qcy < by || qcx > bx + bw || qcy > by + bh) continue;
+      }
+      if (hwnd != 0) {
+        int cx = (int)Math.Round((double)it.x + (double)it.w / 2.0);
+        int cy = (int)Math.Round((double)it.y + (double)it.h / 2.0);
+        bool visible = true;
+        try { visible = PointVisibleFromWindow(hwnd, cx, cy); } catch { visible = false; }
+        if (!visible) continue;
+      }
+      if (multiOwner) it.SetTargetWindow(hwnd);
+      res.Add(it);
+    }
+    return res;
+  }
+
+  static readonly Dictionary<string, UiaHandleEntry> uiaEls = new Dictionary<string, UiaHandleEntry>();
+  static long uiaSeq = 0;
+  static bool uiaWarmed = false;
+  static DateTime uiaCleanupAt = DateTime.UtcNow;
+  static readonly object uiaStoreLock = new object();
+  public static void PruneUiaHandles() {
+    lock (uiaStoreLock) {
+      DateTime now = DateTime.UtcNow;
+      if (uiaEls.Count > 512) {
+        long keepAfter = uiaSeq - 512;
+        List<string> old = null;
+        foreach (var kv in uiaEls) {
+          long id;
+          if (long.TryParse(kv.Key, NumberStyles.Integer, CultureInfo.InvariantCulture, out id) && id <= keepAfter) {
+            if (old == null) old = new List<string>();
+            old.Add(kv.Key);
+          }
+        }
+        if (old != null) { for (int i = 0; i < old.Count; i++) uiaEls.Remove(old[i]); }
+      }
+      if ((now - uiaCleanupAt).TotalSeconds >= 1.0) {
+        DateTime cutoff = now.AddSeconds(-60);
+        List<string> aged = null;
+        foreach (var kv in uiaEls) {
+          if (kv.Value.at < cutoff) {
+            if (aged == null) aged = new List<string>();
+            aged.Add(kv.Key);
+          }
+        }
+        if (aged != null) { for (int i = 0; i < aged.Count; i++) uiaEls.Remove(aged[i]); }
+        uiaCleanupAt = now;
+      }
+    }
+  }
+  public static List<UiaOutItem> RegisterUiaItems(UiaScanResult scan) {
+    var res = new List<UiaOutItem>();
+    if (scan == null || scan.items == null) return res;
+    lock (uiaStoreLock) {
+      DateTime now = DateTime.UtcNow;
+      for (int i = 0; i < scan.items.Count; i++) {
+        UiaOutItem it = scan.items[i];
+        if (it == null) continue;
+        if (it.invoke || it.settable) {
+          uiaSeq++;
+          string iid = uiaSeq.ToString(CultureInfo.InvariantCulture);
+          uiaEls[iid] = new UiaHandleEntry { el = it.GetElement(), at = now, sensitive = it.sensitive };
+          it.iid = iid;
+        }
+        res.Add(it);
+      }
+    }
+    return res;
+  }
+  public static UiaHandleEntry FindUiaHandle(string iid) {
+    if (string.IsNullOrEmpty(iid)) return null;
+    lock (uiaStoreLock) {
+      UiaHandleEntry entry;
+      return uiaEls.TryGetValue(iid, out entry) ? entry : null;
+    }
+  }
+  public static void RemoveUiaHandle(string iid) {
+    if (string.IsNullOrEmpty(iid)) return;
+    lock (uiaStoreLock) { uiaEls.Remove(iid); }
+  }
+  public static List<UiaOutItem> ScanUiaItems(long hwnd, int maxNodes, int maxItems, int budgetMs, bool useCache, bool prewarm) {
+    int budget = 0;
+    if (uiaWarmed || prewarm) budget = budgetMs; else uiaWarmed = true;
+    Stopwatch sw = null;
+    if (budget > 0) sw = Stopwatch.StartNew();
+    try { PruneUiaHandles(); } catch {}
+    if (hwnd == 0) hwnd = ForegroundLong();
+    if (hwnd == 0) return new List<UiaOutItem>();
+    UiaScanResult scan = null;
+    try { scan = ScanUia(hwnd, maxNodes, maxItems, budget, useCache); } catch { scan = null; }
+    if (scan == null || scan.items == null) return new List<UiaOutItem>();
+    List<UiaOutItem> result = RegisterUiaItems(scan);
+    if (result.Count == 0 && scan.cacheAvailable && (sw == null || sw.ElapsedMilliseconds < budget)) {
+      int left = 0;
+      if (budget > 0) left = Math.Max(1, budget - (int)sw.ElapsedMilliseconds);
+      return ScanUiaItems(hwnd, maxNodes, maxItems, left, false, false);
+    }
+    return result;
+  }
+
+  static System.Security.Cryptography.SHA1 itemSigSha = null;
+  public static string ItemSignature(System.Collections.IEnumerable items) {
+    try {
+      var sb = new StringBuilder();
+      if (items != null) {
+        foreach (object obj in items) {
+          NumberedOutItem it = obj as NumberedOutItem;
+          if (it == null) continue;
+          sb.Append(it.id).Append('|').Append((it.name ?? "").ToLowerInvariant()).Append('|').Append(it.role ?? "").Append('|');
+          sb.Append(it.x).Append(',').Append(it.y).Append(',').Append(it.w).Append(',').Append(it.h).Append('|');
+          sb.Append(it.focused ? '1' : '0').Append(it.invoke ? '1' : '0').Append(it.settable ? '1' : '0').Append(it.sensitive ? '1' : '0').Append('|');
+          sb.Append(it.automationId ?? "").Append(';');
+        }
+      }
+      if (itemSigSha == null) itemSigSha = System.Security.Cryptography.SHA1.Create();
+      byte[] hash = itemSigSha.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString()));
+      var hex = new StringBuilder(hash.Length * 2);
+      for (int i = 0; i < hash.Length; i++) hex.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+      return hex.ToString();
+    } catch {
+      return "err:" + Guid.NewGuid().ToString("N");
+    }
+  }
+
+  // Filtering, label/position de-duplication and numbered-item object assembly
+  // for snapshots run here instead of allocating one PowerShell object with
+  // 16 properties per control on every scan.
+  public static List<NumberedOutItem> BuildNumberedItems(System.Collections.IEnumerable raw, int maxItems, int bx, int by, int bw, int bh, long hwnd, bool prefiltered) {
+    var res = new List<NumberedOutItem>();
+    if (raw == null || maxItems <= 0) return res;
+    var cand = new List<UiaOutItem>();
+    var names = new List<string>();
+    var index = new Dictionary<string, int>();
+    foreach (object obj in raw) {
+      UiaOutItem it = obj as UiaOutItem;
+      if (it == null) continue;
+      string name = it.name ?? "";
+      int w = it.w, h = it.h;
+      int cx = it.x + (int)Math.Round(w / 2.0);
+      int cy = it.y + (int)Math.Round(h / 2.0);
+      if (!prefiltered) {
+        if (name.Length == 0 || name.Length > 48) continue;
+        if (w < 8 || h < 8) continue;
+        if ((double)w * h > (double)bw * bh * 0.8) continue;
+        if (cx < bx || cy < by || cx > bx + bw || cy > by + bh) continue;
+      }
+      string key = name.ToLowerInvariant() + "@" +
+        ((long)Math.Round(cx / 28.0)).ToString(CultureInfo.InvariantCulture) + ":" +
+        ((long)Math.Round(cy / 28.0)).ToString(CultureInfo.InvariantCulture);
+      int at;
+      if (index.TryGetValue(key, out at)) {
+        if (!cand[at].invoke && it.invoke) { cand[at] = it; names[at] = name; }
+        continue;
+      }
+      if (cand.Count >= maxItems) continue;
+      index[key] = cand.Count;
+      cand.Add(it);
+      names.Add(name);
+    }
+    for (int ci = 0; ci < cand.Count; ci++) {
+      UiaOutItem it = cand[ci];
+      var o = new NumberedOutItem();
+      o.id = ci + 1;
+      o.name = names[ci];
+      o.role = it.role;
+      o.focused = it.focused;
+      o.x = it.x; o.y = it.y; o.w = it.w; o.h = it.h;
+      o.invoke = it.invoke;
+      o.settable = it.settable;
+      o.sensitive = it.sensitive;
+      o.isPassword = it.isPassword;
+      o.automationId = it.automationId ?? "";
+      o.iid = it.iid;
+      o.source = "uia";
+      o.window = it.TargetWindowOr(hwnd);
+      res.Add(o);
+    }
+    return res;
+  }
+
+  // Single-owner numbered-item path: scan, handle registration, visibility
+  // filtering, dedupe/numbering and the capped-walk retry stay in C# so a
+  // common snapshot does not round-trip through PowerShell between stages.
+  public static List<NumberedOutItem> ScanNumberedItemsSingle(long hwnd, int maxItems, int bx, int by, int bw, int bh, int budgetMs, bool prewarm) {
+    int scanCapLimit = 64;
+    int scanCap = Math.Min(scanCapLimit, Math.Max(12, maxItems + 10));
+    bool prefiltered = hwnd != 0;
+    List<NumberedOutItem> res = null;
+    for (int pass = 0; pass < 2; pass++) {
+      List<UiaOutItem> raw = ScanUiaItems(hwnd, 300, scanCap, budgetMs, true, prewarm);
+      int count = raw != null ? raw.Count : 0;
+      bool hitCap = count >= scanCap;
+      List<UiaOutItem> filtered = FilterVisibleItems(raw, bx, by, bw, bh, hwnd, false);
+      res = BuildNumberedItems(filtered, maxItems, bx, by, bw, bh, hwnd, prefiltered);
+      if (prewarm || scanCap >= scanCapLimit || res.Count >= maxItems || !hitCap) break;
+      scanCap = scanCapLimit;
+    }
+    return res ?? new List<NumberedOutItem>();
   }
 }
 '@
-Add-Type -TypeDefinition $cs -ReferencedAssemblies System.Drawing, System.Windows.Forms
+. (Join-Path $PSScriptRoot 'powershell-type-cache.ps1')
+Add-CachedType -Source $cs -Name 'osk' -ReferencedAssemblies System.Core, System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes, System.Management.Automation, WindowsBase -Unsafe
 [void][OSK]::Init()
 
-$script:uiaSeq = 0
-$script:uiaEls = @{}
-
 # Shared sensitive-field heuristic for UIA items and focused-field reports.
-# Kept in sync with policy.js: passwords, PINs, OTP/verification codes, CVV and
-# card numbers must never be returned as plain names, exposed as editable
-# ValuePattern targets, or auto-filled by the host.
+# The regex lives in C# so ScanUia formatting and focus checks use one copy.
 function Test-SensitiveField([string]$aid, [string]$label) {
-  if ($aid -and $aid -match '(?i)pass(?:word|wd|code)|\bpwd\b|\u5bc6\u7801|\u5bc6\u78bc|otp|onetime|one[- ]?time|verification|securitycode|cvv|cvc|cardnum|cardnumber|creditcard|\u9a8c\u8bc1\u7801') { return $true }
-  if ($label -and $label -match '(?i)password|passwd|\bpwd\b|passcode|\bpin\b|\u5bc6\u7801|\u5bc6\u78bc|\u53e3\u4ee4|\u9a8c\u8bc1\u7801|\u6821\u9a8c\u7801|\u52a8\u6001\u7801|\u5b89\u5168\u7801|\botp\b|\bcvv\b|\bcvc\b|one[- ]?time|(?:verification|security)[- ]?code|card\s*number|credit\s*card|\u94f6\u884c\u5361|\u4fe1\u7528\u5361|\u5361\u53f7') { return $true }
-  return $false
+  try { return [OSK]::IsSensitiveField($aid, $label) } catch { return $false }
 }
 
-function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd, [switch]$NoCache) {
-  $result = New-Object System.Collections.ArrayList
-  # Drop handles older than 60 s so the helper never accumulates stale elements.
-  try {
-    $cutoff = [DateTime]::UtcNow.AddSeconds(-60)
-    foreach ($k in @($script:uiaEls.Keys)) {
-      if ($script:uiaEls[$k].at -lt $cutoff) { $script:uiaEls.Remove($k) }
-    }
-  } catch {}
-  if ($hwnd -eq 0) { $hwnd = [OSK]::ForegroundLong() }
-  if ($hwnd -eq 0) { return $result }
-  try { $rootEl = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd) } catch { return $result }
-  if ($null -eq $rootEl) { return $result }
-  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
-  # UIA CacheRequest fetches all properties/patterns for a child in one
-  # cross-process call during the tree walk, instead of one RPC per property
-  # (~40% faster scans). Falls back to live property reads when unavailable.
-  $cache = $null
-  if (-not $NoCache) {
-    try {
-      if ($null -eq $script:uiaCache) {
-        $c = New-Object System.Windows.Automation.CacheRequest
-        $c.TreeScope = [System.Windows.Automation.TreeScope]::Element
-        foreach ($prop in @(
-          [System.Windows.Automation.AutomationElement]::NameProperty,
-          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-          [System.Windows.Automation.AutomationElement]::BoundingRectangleProperty,
-          [System.Windows.Automation.AutomationElement]::IsOffscreenProperty,
-          [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
-          [System.Windows.Automation.AutomationElement]::HelpTextProperty,
-          [System.Windows.Automation.AutomationElement]::IsPasswordProperty,
-          [System.Windows.Automation.AutomationElement]::HasKeyboardFocusProperty
-        )) { $c.Add($prop) }
-        $c.Add([System.Windows.Automation.InvokePattern]::Pattern)
-        $c.Add([System.Windows.Automation.ValuePattern]::Pattern)
-        $script:uiaCache = $c
-      }
-      $cache = $script:uiaCache
-    } catch { $cache = $null }
-  }
-  $queue = New-Object System.Collections.Queue
-  $queue.Enqueue(@($rootEl, 0))
-  $visited = 0
-  while ($queue.Count -gt 0 -and $result.Count -lt $maxItems -and $visited -lt $maxNodes) {
-    $pair = $queue.Dequeue()
-    $el = $pair[0]; $depth = $pair[1]
-    $child = $null
-    if ($null -ne $cache) {
-      try { $child = $walker.GetFirstChild($el, $cache) }
-      catch { $cache = $null; try { $child = $walker.GetFirstChild($el) } catch {} }
-    } else { try { $child = $walker.GetFirstChild($el) } catch {} }
-    while ($null -ne $child -and $result.Count -lt $maxItems -and $visited -lt $maxNodes) {
-      $visited++
-      try {
-        $cur = $null
-        if ($null -ne $cache) {
-          try { $cur = $child.Cached } catch { $cache = $null }
-        }
-        if ($null -eq $cur) { $cur = $child.Current }
-        $r = $cur.BoundingRectangle
-        if (-not $cur.IsOffscreen -and -not $r.IsEmpty -and $r.Width -gt 2 -and $r.Height -gt 2 -and -not [double]::IsInfinity($r.Width)) {
-          $role = ''
-          try { $role = [string]($cur.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower() } catch {}
-          if (-not $role -and $null -ne $cache) {
-            # Legacy providers may not populate the cached ControlType; fall
-            # back to a live read so the element (and its subtree) is not lost.
-            try { $role = [string]($child.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower() } catch {}
-          }
-          $autoId = ''
-          try { $autoId = [string]$cur.AutomationId } catch {}
-          $name = $cur.Name
-          if (-not $name -or $name.Trim().Length -eq 0) { try { $name = $cur.HelpText } catch {} }
-          $editable = ($role -eq 'edit' -or $role -eq 'document' -or $role -eq 'combobox')
-          $sensitive = $false
-          try { $sensitive = [bool]$cur.IsPassword } catch {}
-          if (-not $sensitive -and ($role -eq 'edit' -or $role -eq 'combobox')) {
-            if (Test-SensitiveField $autoId $name) { $sensitive = $true }
-          }
-          if (-not $name -or $name.Trim().Length -eq 0) {
-            if ($editable) {
-              if ($sensitive) { $name = 'Password field' } else { $name = 'Text input' }
-            } else {
-              try { $name = $autoId } catch {}
-            }
-          }
-          $displayName = ''
-          if ($name -and $name.Trim().Length -gt 0) {
-            $displayName = ($name -replace '\s+', ' ').Trim()
-            if ($sensitive) {
-              $baseName = ($displayName -replace '\s*\[(?:password field|sensitive)[^\]]*\]\s*$', '').Trim()
-              if ($baseName -match '(?i)^(?:password|passwd|pwd|\u5bc6\u7801|\u5bc6\u78bc|\u53e3\u4ee4|passcode|pin|text input)$') {
-                $displayName = "$baseName [password field - input blocked]"
-              } else {
-                $displayName = 'Password field [password field - input blocked]'
-              }
-              if ($displayName.Length -gt 96) { $displayName = $displayName.Substring(0, 96) }
-            } elseif ($displayName.Length -gt 96) {
-              $displayName = $displayName.Substring(0, 96)
-            }
-          }
-          if ($displayName.Length -gt 0) {
-            $focused = $false
-            try { $focused = [bool]$cur.HasKeyboardFocus } catch {}
-            # Direct activation: remember InvokePattern-capable controls for an
-            # "invoke" RPC, and ValuePattern-capable edits for background "setvalue".
-            $canInvoke = $false
-            $canSet = $false
-            if ($role -match '^(button|checkbox|radiobutton|menuitem|tabitem|splitbutton|hyperlink|listitem|treeitem|dataitem|togglebutton|pane|custom)$') {
-              try {
-                $pat = if ($null -ne $cache) { $child.GetCachedPattern([System.Windows.Automation.InvokePattern]::Pattern) } else { $child.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern) }
-                if ($null -ne $pat) { $canInvoke = $true }
-              } catch {}
-            }
-            if ($editable -and -not $sensitive) {
-              try {
-                $vp = if ($null -ne $cache) { $child.GetCachedPattern([System.Windows.Automation.ValuePattern]::Pattern) } else { $child.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern) }
-                if ($null -ne $vp) { $canSet = $true }
-              } catch {}
-            }
-            $iid = $null
-            if ($canInvoke -or $canSet) {
-              $script:uiaSeq++
-              $iid = "$($script:uiaSeq)"
-              $script:uiaEls[$iid] = @{ el = $child; at = [DateTime]::UtcNow; sensitive = $sensitive }
-            }
-            [void]$result.Add([pscustomobject]@{
-              name = $displayName; role = $role; focused = $focused;
-              x = [int][Math]::Round($r.X); y = [int][Math]::Round($r.Y);
-              w = [int][Math]::Round($r.Width); h = [int][Math]::Round($r.Height);
-              invoke = $canInvoke; settable = $canSet; sensitive = $sensitive; isPassword = $sensitive; iid = $iid;
-              automationId = $(if ($sensitive) { '' } else { $autoId })
-            })
-          }
-        }
-        if ($depth -lt 6) { $queue.Enqueue(@($child, ($depth + 1))) }
-      } catch {}
-      $next = $null
-      if ($null -ne $cache) {
-        try { $next = $walker.GetNextSibling($child, $cache) }
-        catch { $cache = $null; try { $next = $walker.GetNextSibling($child) } catch {} }
-      } else { try { $next = $walker.GetNextSibling($child) } catch {} }
-      $child = $next
-    }
-  }
-  if ($result.Count -eq 0 -and $null -ne $cache) {
-    # Safety net: if the cached walk produced nothing (e.g. a legacy provider
-    # that does not populate cached properties), rescan with live reads.
-    return (Uia-Items $maxNodes $maxItems $hwnd -NoCache)
-  }
-  return $result
+# Scan warming/budget, handle cleanup/registration and the cached-walk fallback
+# all run in C# OSK.ScanUiaItems; PowerShell only forwards the arguments.
+function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd, [switch]$NoCache, [int]$BudgetMs = 100, [switch]$Prewarm) {
+  return [OSK]::ScanUiaItems([long]$hwnd, $maxNodes, $maxItems, $BudgetMs, [bool](-not $NoCache), [bool]$Prewarm)
 }
 
 function Normalize-AccelText([string]$raw) {
@@ -1844,33 +3711,45 @@ function Uia-MenuShortcuts([int]$maxNodes, [int]$maxItems, [int]$maxMs, [long]$h
 # Build the numbered Set-of-Mark list for a live snapshot: named, reasonable-size
 # controls inside the captured area, de-duplicated by label + coarse position,
 # preferring InvokePattern-capable controls.
-function Get-NumberedItems([int]$maxItems, $cap = $null, [long]$hwnd = 0, [long[]]$extraHwnds = @()) {
+function Get-NumberedItems([int]$maxItems, $cap = $null, [long]$hwnd = 0, [long[]]$extraHwnds = @(), [switch]$Prewarm, [int]$ScanCap = 0) {
+  # Snapshot lists only use the first $maxItems entries, so start with a small
+  # UIA cap (target + buffer) to avoid walking dozens of surplus native list
+  # items. If the filtered result still falls short and the first scan hit its
+  # cap, rescan once with the full historical cap so completeness is kept.
+  $autoCap = ($ScanCap -le 0)
+  $scanCapLimit = 64
+  if ($ScanCap -le 0) { $ScanCap = [Math]::Min($scanCapLimit, [Math]::Max(12, $maxItems + 10)) }
+  if ($ScanCap -gt $scanCapLimit) { $ScanCap = $scanCapLimit }
+  $hitCap = $false
   # Bind the UIA scan to the same foreground window that produced the capture
   # rect; resolving the foreground again here could mix another window's items
   # into this screenshot if focus changes between measurement and scan.
-  $raw = New-Object System.Collections.ArrayList
-  foreach ($h in @($hwnd) + @($extraHwnds)) {
+  $extraList = @($extraHwnds)
+  $multiOwner = ($extraList.Count -gt 0)
+  $prefiltered = (-not $multiOwner -and [long]$hwnd -ne 0)
+  $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $bx = [int]$b.X; $by = [int]$b.Y; $bw = [int]$b.Width; $bh = [int]$b.Height
+  if ($null -ne $cap) { $bx = [int]$cap.x; $by = [int]$cap.y; $bw = [int]$cap.w; $bh = [int]$cap.h }
+  if ($autoCap -and -not $multiOwner) {
+    $budgetMs = 100
+    if ($Prewarm) { $budgetMs = 900 }
+    return [OSK]::ScanNumberedItemsSingle([long]$hwnd, $maxItems, $bx, $by, $bw, $bh, $budgetMs, [bool]$Prewarm)
+  }
+  $raw = [System.Collections.ArrayList]::new()
+  foreach ($h in @($hwnd) + $extraList) {
     $lh = [long]$h
     if ($lh -eq 0 -and $raw.Count -gt 0) { continue }
-    foreach ($it in (Uia-Items 300 64 $lh)) {
-      if ($lh -ne 0) {
-        # Skip controls whose centre is covered by another window or clipped
-        # away from that window's non-occluded region.
-        $cx = [int](([double]$it.x) + ([double]$it.w) / 2)
-        $cy = [int](([double]$it.y) + ([double]$it.h) / 2)
-        $isVisible = $true
-        try { $isVisible = [OSK]::PointVisibleFromWindow($lh, $cx, $cy) } catch { $isVisible = $false }
-        if (-not $isVisible) { continue }
-      }
-      try { $it | Add-Member -NotePropertyName targetWindow -NotePropertyValue ([long]$lh) -Force } catch {}
-      [void]$raw.Add($it)
-    }
+    $scan = if ($Prewarm) { Uia-Items 300 $ScanCap $lh -Prewarm -BudgetMs 900 } else { Uia-Items 300 $ScanCap $lh }
+    $scanItems = @($scan)
+    if ($scanItems.Count -ge $ScanCap) { $hitCap = $true }
+    $filtered = [OSK]::FilterVisibleItems($scanItems, $bx, $by, $bw, $bh, $lh, [bool]$multiOwner)
+    if ($filtered.Count -gt 0) { $raw.AddRange($filtered) }
   }
   # When extra windows are scanned, interleave their raw rows with the
   # foreground window's rows before applying the global maxItems cap so a
   # foreground app with many controls cannot starve controls visible on
   # another monitor.
-  if (@($extraHwnds).Count -gt 0 -and $raw.Count -gt 0) {
+  if ($multiOwner -and $raw.Count -gt 0) {
     $owners = New-Object System.Collections.ArrayList
     foreach ($h in @($hwnd) + @($extraHwnds)) {
       $oh = [long]$h
@@ -1879,7 +3758,7 @@ function Get-NumberedItems([int]$maxItems, $cap = $null, [long]$hwnd = 0, [long[
     $groups = @{}
     foreach ($ow in $owners) { $groups["$ow"] = New-Object System.Collections.ArrayList }
     foreach ($it in $raw) {
-      $ow = if ($null -ne $it.targetWindow) { [long]$it.targetWindow } else { [long]$hwnd }
+      $ow = $it.TargetWindowOr([long]$hwnd)
       $gk = "$ow"
       if ($groups.ContainsKey($gk)) { [void]$groups[$gk].Add($it) } else { [void]$groups[[string]([long]$hwnd)].Add($it) }
     }
@@ -1897,41 +3776,13 @@ function Get-NumberedItems([int]$maxItems, $cap = $null, [long]$hwnd = 0, [long[
     if ($inter.Count -gt 0) { $raw = $inter }
   }
 
-  $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-  $bx = [int]$b.X; $by = [int]$b.Y; $bw = [int]$b.Width; $bh = [int]$b.Height
-  if ($null -ne $cap) { $bx = [int]$cap.x; $by = [int]$cap.y; $bw = [int]$cap.w; $bh = [int]$cap.h }
-  $cand = New-Object System.Collections.ArrayList
-  $index = @{}
-  foreach ($it in $raw) {
-    $name = ([string]$it.name -replace '\s+', ' ').Trim()
-    if (-not $name -or $name.Length -gt 48) { continue }
-    $w = [int]$it.w; $h = [int]$it.h
-    if ($w -lt 8 -or $h -lt 8) { continue }
-    if (($w * $h) -gt ($bw * $bh * 0.8)) { continue }
-    $cx = [int]$it.x + [int]($w / 2); $cy = [int]$it.y + [int]($h / 2)
-    if ($cx -lt $bx -or $cy -lt $by -or $cx -gt ($bx + $bw) -or $cy -gt ($by + $bh)) { continue }
-    $key = "$($name.ToLowerInvariant())@$([Math]::Round($cx / 28)):$([Math]::Round($cy / 28))"
-    if ($index.ContainsKey($key)) {
-      $at = [int]$index[$key]
-      if ((-not [bool]$cand[$at].invoke) -and [bool]$it.invoke) { $cand[$at] = $it }
-      continue
-    }
-    if ($cand.Count -ge $maxItems) { continue }
-    $index[$key] = $cand.Count
-    [void]$cand.Add($it)
-  }
-  $out = New-Object System.Collections.ArrayList
-  $n = 0
-  foreach ($it in $cand) {
-    $n++
-    [void]$out.Add([pscustomobject]@{
-      id = $n; name = ([string]$it.name -replace '\s+', ' ').Trim(); role = $it.role; focused = [bool]$it.focused;
-      x = [int]$it.x; y = [int]$it.y; w = [int]$it.w; h = [int]$it.h;
-      invoke = [bool]$it.invoke; settable = [bool]$it.settable; sensitive = [bool]$it.sensitive; isPassword = [bool]$it.isPassword;
-      automationId = [string]$it.automationId;
-      iid = $it.iid; source = 'uia';
-      window = if ($null -ne $it.targetWindow) { [long]$it.targetWindow } else { [long]$hwnd }
-    })
+  # Single-owner scans already dropped empty, oversized, out-of-bounds and
+  # occluded controls in FilterVisibleItems; only multi-owner/interleaved rows
+  # still need the same checks, which BuildNumberedItems applies in C# along
+  # with de-duplication and output-field assembly.
+  $out = [OSK]::BuildNumberedItems($raw, $maxItems, $bx, $by, $bw, $bh, [long]$hwnd, [bool]$prefiltered)
+  if (-not $Prewarm -and $ScanCap -lt $scanCapLimit -and $out.Count -lt $maxItems -and $hitCap) {
+    return (Get-NumberedItems $maxItems $cap $hwnd $extraHwnds -ScanCap $scanCapLimit)
   }
   return $out
 }
@@ -1943,19 +3794,7 @@ function Get-VirtualScreenRect {
 }
 
 function Get-MonitorList {
-  $out = New-Object System.Collections.ArrayList
-  $i = 0
-  foreach ($s in [System.Windows.Forms.Screen]::AllScreens) {
-    $i++
-    $b = $s.Bounds
-    $w = $s.WorkingArea
-    [void]$out.Add([pscustomobject]@{
-      index = $i; name = [string]$s.DeviceName; primary = [bool]$s.Primary
-      bounds = [pscustomobject]@{ left = [int]$b.X; top = [int]$b.Y; width = [int]$b.Width; height = [int]$b.Height }
-      workArea = [pscustomobject]@{ left = [int]$w.X; top = [int]$w.Y; width = [int]$w.Width; height = [int]$w.Height }
-    })
-  }
-  return $out
+  return [OSK]::MonitorList()
 }
 
 # Resolve a monitor spec: auto/foreground (default) = monitor holding the
@@ -1964,69 +3803,12 @@ function Get-MonitorList {
 # only auto/foreground falls back to primary if the foreground monitor cannot
 # be determined.
 function Resolve-MonitorSpec($spec, $fg) {
-  $mons = @(Get-MonitorList)
-  $raw = ''
-  if ($null -ne $spec) { $raw = ([string]$spec).Trim().ToLowerInvariant() }
-  if ($raw -eq 'all' -or $raw -eq 'virtual' -or $raw -eq 'desktop') {
-    $v = Get-VirtualScreenRect
-    return [pscustomobject]@{
-      left = [int]$v.left; top = [int]$v.top; width = [int]$v.width; height = [int]$v.height
-      index = 0; name = 'virtual'; primary = $false; mode = 'all'; monitors = $mons
-    }
-  }
-  $isAuto = ($raw -eq '' -or $raw -eq 'auto' -or $raw -eq 'foreground' -or $raw -eq 'fg')
-  $picked = $null
-  if (-not $isAuto) {
-    if ($raw -eq 'primary' -or $raw -eq 'main') {
-      foreach ($m in $mons) { if ($m.primary) { $picked = $m; break } }
-    } else {
-      $n = 0
-      if ([int]::TryParse($raw, [ref]$n)) {
-        foreach ($m in $mons) { if ($m.index -eq $n) { $picked = $m; break } }
-      } else {
-        foreach ($m in $mons) { if ($m.name.ToLowerInvariant() -eq $raw) { $picked = $m; break } }
-        if ($null -eq $picked -and $raw -match '^display(\d+)$') {
-          $n = [int]$Matches[1]
-          foreach ($m in $mons) { if ($m.name.ToLowerInvariant() -match ("\\display$n$")) { $picked = $m; break } }
-          if ($null -eq $picked) { foreach ($m in $mons) { if ($m.index -eq $n) { $picked = $m; break } } }
-        }
-      }
-    }
-  }
-  if (-not $isAuto -and $null -eq $picked) {
-    $cnt = @($mons).Count
-    $word = if ($cnt -eq 1) { 'monitor' } else { 'monitors' }
-    throw "Invalid monitor '$raw': this PC has $cnt $word; use 1-$cnt, 'primary', 'all' or 'auto'."
-  }
-  if ($null -eq $picked -and $isAuto -and $null -ne $fg -and $null -ne $fg.rect -and @($fg.rect).Count -ge 4) {
-    try {
-      $fx = [int]$fg.rect[0]; $fy = [int]$fg.rect[1]; $fw = [int]$fg.rect[2]; $fh = [int]$fg.rect[3]
-      $cx = $fx + [int]($fw / 2); $cy = $fy + [int]($fh / 2)
-      $bestScore = -1.0
-      foreach ($m in $mons) {
-        $mb = $m.bounds
-        $ix0 = [Math]::Max($fx, [int]$mb.left); $iy0 = [Math]::Max($fy, [int]$mb.top)
-        $ix1 = [Math]::Min($fx + $fw, [int]$mb.left + [int]$mb.width); $iy1 = [Math]::Min($fy + $fh, [int]$mb.top + [int]$mb.height)
-        $score = 0.0
-        if ($ix1 -gt $ix0 -and $iy1 -gt $iy0) { $score = [double]($ix1 - $ix0) * [double]($iy1 - $iy0) }
-        if ($cx -ge [int]$mb.left -and $cx -lt ([int]$mb.left + [int]$mb.width) -and $cy -ge [int]$mb.top -and $cy -lt ([int]$mb.top + [int]$mb.height)) { $score += 1e15 }
-        if ($score -gt $bestScore) { $bestScore = $score; $picked = $m }
-      }
-    } catch {}
-  }
-  if ($null -eq $picked) { foreach ($m in $mons) { if ($m.primary) { $picked = $m; break } } }
-  if ($null -eq $picked -and $mons.Count -gt 0) { $picked = $mons[0] }
-  if ($null -eq $picked) {
-    $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-    return [pscustomobject]@{
-      left = [int]$b.X; top = [int]$b.Y; width = [int]$b.Width; height = [int]$b.Height
-      index = 1; name = [string]$b.DeviceName; primary = $true; mode = 'monitor'; monitors = $mons
-    }
-  }
-  $b2 = $picked.bounds
-  return [pscustomobject]@{
-    left = [int]$b2.left; top = [int]$b2.top; width = [int]$b2.width; height = [int]$b2.height
-    index = [int]$picked.index; name = [string]$picked.name; primary = [bool]$picked.primary; mode = 'monitor'; monitors = $mons
+  try {
+    return [OSK]::ResolveMonitorSpec($spec, $fg)
+  } catch [System.Management.Automation.MethodInvocationException] {
+    $inner = $_.Exception.InnerException
+    if ($null -ne $inner -and $inner.Message) { throw $inner.Message }
+    throw
   }
 }
 
@@ -2035,85 +3817,36 @@ function Resolve-MonitorSpec($spec, $fg) {
 # crops to the foreground window only when it covers a meaningful part of that
 # area but clearly is not a maximized/full-screen window.
 function Get-CaptureRect($fg, [string]$mode, $area = $null) {
-  if ($null -ne $area) {
-    $ax = [int]$area.left; $ay = [int]$area.top; $aw = [int]$area.width; $ah = [int]$area.height
-  } else {
-    $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-    $ax = [int]$b.X; $ay = [int]$b.Y; $aw = [int]$b.Width; $ah = [int]$b.Height
+  return [OSK]::GetCaptureRect($fg, $mode, $area)
+}
+
+# Shared crop/monitor normalization for settleSample and snap so both always
+# capture the same rectangle. Explicit monitor requests keep "auto" crop
+# disabled (show the requested whole monitor instead of the foreground window).
+function Resolve-CaptureRequest($req) {
+  $cropMode = 'auto'
+  if ($req.crop -eq 'full' -or $req.crop -eq $false) { $cropMode = 'full' }
+  elseif ($req.crop -eq 'window') { $cropMode = 'window' }
+  $mraw = ''
+  $explicitMon = $false
+  if ($null -ne $req.monitor) {
+    $mraw = ([string]$req.monitor).Trim().ToLowerInvariant()
+    if ($mraw -ne '' -and $mraw -ne 'auto' -and $mraw -ne 'foreground' -and $mraw -ne 'fg') { $explicitMon = $true }
   }
-  if ($aw -lt 1) { $aw = 1 }
-  if ($ah -lt 1) { $ah = 1 }
-  $full = [pscustomobject]@{ x = $ax; y = $ay; w = $aw; h = $ah; mode = 'full' }
-  if ($mode -ne 'window' -and $mode -ne 'auto') { return $full }
-  if ($null -eq $fg -or -not $fg.hwnd) { return $full }
-  $hw = [long]$fg.hwnd
-  if ($hw -eq 0) { return $full }
-  $fr = $null
-  try { $fr = [OSK]::FrameRect($hw) } catch { return $full }
-  if ($null -eq $fr -or $fr.Length -lt 4) { return $full }
-  $x0 = [Math]::Max($ax, [int]$fr[0]); $y0 = [Math]::Max($ay, [int]$fr[1])
-  $x1 = [Math]::Min($ax + $aw, [int]$fr[0] + [int]$fr[2]); $y1 = [Math]::Min($ay + $ah, [int]$fr[1] + [int]$fr[3])
-  if (($x1 - $x0) -lt 64 -or ($y1 - $y0) -lt 64) { return $full }
-  $ratio = ([double]($x1 - $x0) * [double]($y1 - $y0)) / ([double]$aw * [double]$ah)
-  if ($mode -eq 'auto' -and ($ratio -ge 0.78 -or $ratio -lt 0.06)) { return $full }
-  return [pscustomobject]@{ x = $x0; y = $y0; w = ($x1 - $x0); h = ($y1 - $y0); mode = 'window' }
+  if ($explicitMon -and $cropMode -eq 'auto') { $cropMode = 'full' }
+  return [pscustomobject]@{ mode = $cropMode; explicitMon = $explicitMon; mraw = $mraw }
 }
 
 # Keep Set-of-Mark ids stable across observations: controls that still exist
 # at the same place keep their old number; new controls take the lowest free
-# id. Frees the model from re-reading a reshuffled numbering every round.
+# id. The matching loop runs in C#; prevItems JSON objects are read through
+# PSObject so the snapshot path does not allocate typed arrays in PowerShell.
 function Assign-StableIds($items, $prev) {
-  $list = @($items)
-  $prevList = @()
-  if ($null -ne $prev) { $prevList = @($prev) }
-  $taken = @{}
-  $used = @{}
-  $assigned = @{}
-  for ($ii = 0; $ii -lt $list.Count; $ii++) {
-    $it = $list[$ii]
-    $best = -1; $bestD = 1e9
-    $ik = ("{0}|{1}|{2}|{3}" -f ([string]$it.name).ToLowerInvariant(), [string]$it.role, [Math]::Round(([int]$it.x + [int]$it.w / 2) / 8), [Math]::Round(([int]$it.y + [int]$it.h / 2) / 8))
-    for ($pi = 0; $pi -lt $prevList.Count; $pi++) {
-      if ($taken.ContainsKey($pi)) { continue }
-      $pv = $prevList[$pi]
-      $pk = ("{0}|{1}|{2}|{3}" -f ([string]$pv.name).ToLowerInvariant(), [string]$pv.role, [Math]::Round(([int]$pv.x + [int]$pv.w / 2) / 8), [Math]::Round(([int]$pv.y + [int]$pv.h / 2) / 8))
-      if ($pk -eq $ik) { $best = $pi; $bestD = 0; break }
-      if (([string]$pv.name).ToLowerInvariant() -eq ([string]$it.name).ToLowerInvariant() -and [string]$pv.role -eq [string]$it.role) {
-        $dx = [Math]::Abs(([int]$pv.x + [int]$pv.w / 2) - ([int]$it.x + [int]$it.w / 2))
-        $dy = [Math]::Abs(([int]$pv.y + [int]$pv.h / 2) - ([int]$it.y + [int]$it.h / 2))
-        $d = $dx + $dy
-        if ($d -le 32 -and $d -lt $bestD) { $best = $pi; $bestD = $d }
-      }
-    }
-    if ($best -ge 0) {
-      $prevId = [int]$prevList[$best].id
-      if ($prevId -ge 1 -and $prevId -le 60 -and -not $used.ContainsKey($prevId)) {
-        $taken[$best] = $true; $used[$prevId] = $true; $it.id = $prevId; $assigned[$ii] = $true
-      }
-    }
-  }
-  $next = 1
-  for ($ii = 0; $ii -lt $list.Count; $ii++) {
-    if ($assigned.ContainsKey($ii)) { continue }
-    while ($next -le 60 -and $used.ContainsKey($next)) { $next++ }
-    if ($next -le 60) { $list[$ii].id = $next; $used[$next] = $true; $next++ }
-  }
-  return $list
+  return [OSK]::AssignStableIds($items, $prev)
 }
 
 function Get-ItemsSignature($items) {
-  $sb = New-Object System.Text.StringBuilder
-  foreach ($it in @($items)) {
-    [void]$sb.Append([int]$it.id).Append('|').Append(([string]$it.name).ToLowerInvariant()).Append('|').Append([string]$it.role).Append('|')
-    [void]$sb.Append([int]$it.x).Append(',').Append([int]$it.y).Append(',').Append([int]$it.w).Append(',').Append([int]$it.h).Append('|')
-    [void]$sb.Append([int][bool]$it.focused).Append([int][bool]$it.invoke).Append([int][bool]$it.settable).Append([int][bool]$it.sensitive).Append('|')
-    [void]$sb.Append([string]$it.automationId).Append(';')
-  }
-  try {
-    $sha = [System.Security.Cryptography.SHA1]::Create()
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($sb.ToString())
-    return ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLowerInvariant()
-  } catch { return [string]$sb.Length }
+  return [OSK]::ItemSignature($items)
 }
 
 # ---- Windows built-in OCR (Windows.Media.Ocr, WinRT) ----
@@ -2187,17 +3920,8 @@ function Ocr-Screen([int]$maxEdge, $rect = $null) {
   $scale = [Math]::Min(1.0, ($maxEdge / [double][Math]::Max($bw, $bh)))
   $nw = [Math]::Max(2, [int][Math]::Round($bw * $scale))
   $nh = [Math]::Max(2, [int][Math]::Round($bh * $scale))
-  $full = New-Object System.Drawing.Bitmap($bw, $bh, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
-  $g = [System.Drawing.Graphics]::FromImage($full)
-  try { $g.CopyFromScreen($bx, $by, 0, 0, (New-Object System.Drawing.Size($bw, $bh))) } finally { $g.Dispose() }
-  $small = New-Object System.Drawing.Bitmap($nw, $nh, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
-  $g2 = [System.Drawing.Graphics]::FromImage($small)
-  try {
-    $g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Bilinear
-    $g2.DrawImage($full, 0, 0, $nw, $nh)
-  } finally { $g2.Dispose(); $full.Dispose() }
   $file = Join-Path $env:TEMP ("dsh-opensky-ocr-$PID.png")
-  try { $small.Save($file, [System.Drawing.Imaging.ImageFormat]::Png) } finally { $small.Dispose() }
+  [OSK]::SaveCapturePng($bx, $by, $bw, $bh, $nw, $nh, $file)
 
   $out = New-Object System.Collections.ArrayList
   $stream = $null
@@ -2252,22 +3976,78 @@ function Ocr-Screen([int]$maxEdge, $rect = $null) {
   }
 }
 
-function Get-ForegroundInfo {
-  $hwnd = [OSK]::ForegroundLong()
-  $procId = [OSK]::WindowPid($hwnd)
-  $exePath = ''
-  try { $exePath = [OSK]::ProcessPath($procId) } catch {}
-  $exe = ''
-  if ($exePath) { try { $exe = [System.IO.Path]::GetFileName($exePath) } catch {} }
-  $desk = ''
-  try { $desk = [OSK]::InputDesktopName() } catch {}
-  $secure = $false
-  if ($desk -and ($desk -ne 'Default')) { $secure = $true }
-  return [pscustomobject]@{
-    hwnd = "$hwnd"; title = [OSK]::WindowTitle($hwnd); process = [OSK]::WindowClass($hwnd);
-    exe = $exe; exePath = $exePath; pid = $procId; rect = [OSK]::WindowRect($hwnd); dpi = [OSK]::Dpi($hwnd);
-    desktopName = $desk; secureDesktop = $secure
+$script:defaultBrowserExe = $null
+$script:defaultBrowserReadAt = [DateTime]::MinValue
+$script:defaultBrowserTtlMs = 5000
+$script:defaultBrowserRetryMs = 1000
+function Get-DefaultBrowserExe {
+  $now = [DateTime]::UtcNow
+  $known = $script:defaultBrowserExe
+  if ($null -ne $known) {
+    $elapsed = ($now - $script:defaultBrowserReadAt).TotalMilliseconds
+    $ttl = $script:defaultBrowserRetryMs
+    if ($known) { $ttl = $script:defaultBrowserTtlMs }
+    # A changed default browser must reach URL policy promptly. A failed or
+    # unknown lookup is retried after a short delay instead of being cached for
+    # the whole helper lifetime.
+    if ($elapsed -ge 0 -and $elapsed -lt $ttl) { return $known }
   }
+  $exe = ''
+  try {
+    $prog = ''
+    # http and https normally share a ProgId; prefer http and fall back to
+    # https so a missing or per-scheme association does not hide the browser.
+    foreach ($scheme in @('http', 'https')) {
+      try {
+        $choice = Get-ItemProperty -LiteralPath "HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\$scheme\UserChoice" -ErrorAction Stop
+        if ($choice.ProgId) { $prog = [string]$choice.ProgId; break }
+      } catch {}
+    }
+    if ($prog) {
+      $keys = @(
+        "Registry::HKEY_CLASSES_ROOT\$prog\shell\open\command",
+        "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\$prog\shell\open\command",
+        "Registry::HKEY_CURRENT_USER\Software\Classes\$prog\shell\open\command"
+      )
+      foreach ($k in $keys) {
+        try {
+          $rk = Get-Item -LiteralPath $k -ErrorAction Stop
+          $cmd = [string]$rk.GetValue('')
+          if (-not $cmd) { continue }
+          if ($cmd -match '"([^"]+\.exe)"') { $exe = [System.IO.Path]::GetFileName($Matches[1]) }
+          elseif ($cmd -match '([^\s"]+\.exe)') { $exe = [System.IO.Path]::GetFileName($Matches[1]) }
+          if ($exe) { break }
+        } catch {}
+      }
+      if (-not $exe) {
+        if ($prog -match '(?i)ChromeHTML') { $exe = 'chrome.exe' }
+        elseif ($prog -match '(?i)MSEdgeHTM') { $exe = 'msedge.exe' }
+        elseif ($prog -match '(?i)FirefoxURL') { $exe = 'firefox.exe' }
+        elseif ($prog -match '(?i)BraveHTML') { $exe = 'brave.exe' }
+        elseif ($prog -match '(?i)Vivaldi') { $exe = 'vivaldi.exe' }
+        elseif ($prog -match '(?i)Opera') { $exe = 'opera.exe' }
+        elseif ($prog -match '(?i)Chromium') { $exe = 'chromium.exe' }
+      }
+    }
+  } catch {}
+  $script:defaultBrowserExe = $exe
+  $script:defaultBrowserReadAt = $now
+  return $exe
+}
+
+function Get-ForegroundInfo {
+  # The TTL check mirrors Get-DefaultBrowserExe, but stays inline on this hot
+  # path so a warm cache avoids paying a PowerShell function call per snapshot.
+  $br = $script:defaultBrowserExe
+  $refresh = $null -eq $br
+  if (-not $refresh) {
+    $elapsed = ([DateTime]::UtcNow - $script:defaultBrowserReadAt).TotalMilliseconds
+    $ttl = $script:defaultBrowserRetryMs
+    if ($br) { $ttl = $script:defaultBrowserTtlMs }
+    if ($elapsed -lt 0 -or $elapsed -ge $ttl) { $refresh = $true }
+  }
+  if ($refresh) { $br = Get-DefaultBrowserExe }
+  return [OSK]::GetForegroundInfo([string]$br)
 }
 
 $script:focusCache = $null
@@ -2293,7 +4073,6 @@ function Get-FocusedFieldInfo([long]$HwndHint = 0) {
   $field = $null
   try {
     $el = $null
-    try { $el = [System.Windows.Automation.AutomationElement]::FocusedElement } catch { $el = $null }
     $fh = 0
     $fgHwnd = 0
     $fgClass = ''
@@ -2311,14 +4090,25 @@ function Get-FocusedFieldInfo([long]$HwndHint = 0) {
       try { $fhPid = [OSK]::WindowPid($fh) } catch {}
       if ($fgPid -gt 0 -and $fhPid -gt 0 -and $fgPid -ne $fhPid) { return $null }
     }
-    if ($fh -ne 0) {
-      $useHandle = ($null -eq $el) -or ($fh -ne $fgHwnd)
-      if ($useHandle) {
-        try {
-          $fhEl = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$fh)
-          if ($null -ne $fhEl) { $el = $fhEl }
-        } catch {}
-      }
+    # Prefer the Win32 focused HWND: when focus sits on a child control (the
+    # common case for native apps and editors), FromHandle gives the same
+    # element as AutomationElement.FocusedElement without paying for the
+    # global cross-process FocusedElement lookup. Only fall back to the global
+    # lookup when no distinct HWND is available or FromHandle fails.
+    if ($fh -ne 0 -and $fh -ne $fgHwnd) {
+      try {
+        $fhEl = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$fh)
+        if ($null -ne $fhEl) { $el = $fhEl }
+      } catch {}
+    }
+    if ($null -eq $el) {
+      try { $el = [System.Windows.Automation.AutomationElement]::FocusedElement } catch { $el = $null }
+    }
+    if ($null -eq $el -and $fh -ne 0) {
+      try {
+        $fhEl = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$fh)
+        if ($null -ne $fhEl) { $el = $fhEl }
+      } catch {}
     }
     if ($null -ne $el) {
       # Drill down from a document/pane container to the real focused control
@@ -2462,6 +4252,16 @@ function Get-WindowInfoForHandle([long]$hwnd) {
   }
 }
 
+$script:settleOwner = $null
+function Test-SettleOwner($fg) {
+  $so = $script:settleOwner
+  if ($null -eq $so -or $null -eq $fg) { return $false }
+  if ([string]$fg.hwnd -ne [string]$so.hwnd) { return $false }
+  if ([int]$fg.pid -ne [int]$so.pid) { return $false }
+  if ([string]$fg.process -ne [string]$so.process) { return $false }
+  if ([int]$fg.dpi -ne [int]$so.dpi) { return $false }
+  return ((@($fg.rect) -join ',') -eq [string]$so.rect)
+}
 function Handle-Request($req) {
   switch ($req.action) {
     'info' {
@@ -2617,6 +4417,8 @@ function Handle-Request($req) {
       try { $hwnd = [long]$fg.hwnd } catch {}
       $mk = $null
       $markArgs = $null
+      $markStarted = $false
+      $markDone = $false
       if ($withMark) {
         if ($null -ne $req.markRect -and @($req.markRect).Count -ge 4) {
           $markArgs = @([int]$req.markRect[0], [int]$req.markRect[1], [int]$req.markRect[2], [int]$req.markRect[3])
@@ -2628,29 +4430,37 @@ function Handle-Request($req) {
           $markArgs = @([int]$mb.X, [int]$mb.Y, [int]$mb.Width, [int]$mb.Height)
         }
         # Capture on a worker thread while focus/UIA are scanned below.
-        try { [OSK]::MarkStart($markArgs[0], $markArgs[1], $markArgs[2], $markArgs[3]) } catch {}
+        try { [OSK]::MarkStart($markArgs[0], $markArgs[1], $markArgs[2], $markArgs[3]); $markStarted = $true } catch {}
       }
-      $field = Get-FocusedFieldInfo $hwnd
-      $maxNodes = 320; if ($req.maxNodes) { $maxNodes = [int]$req.maxNodes }
-      $maxItems = 64; if ($req.maxItems) { $maxItems = [int]$req.maxItems }
-      $items = @()
-      if ($withUia) { $items = @(Uia-Items $maxNodes $maxItems $hwnd) }
-      if ($markArgs) {
-        $m = $null
-        try { $m = [OSK]::MarkFinish() } catch {}
-        if ($null -eq $m) {
-          try { $m = [OSK]::MarkScreenRect($markArgs[0], $markArgs[1], $markArgs[2], $markArgs[3]) } catch {}
+      try {
+        $field = Get-FocusedFieldInfo $hwnd
+        $maxNodes = 320; if ($req.maxNodes) { $maxNodes = [int]$req.maxNodes }
+        $maxItems = 64; if ($req.maxItems) { $maxItems = [int]$req.maxItems }
+        $items = @()
+        if ($withUia) { $items = @(Uia-Items $maxNodes $maxItems $hwnd -BudgetMs 160) }
+        if ($markArgs) {
+          $markDone = $true
+          $m = $null
+          try { $m = [OSK]::MarkFinish() } catch {}
+          if ($null -eq $m) {
+            try { $m = [OSK]::MarkScreenRect($markArgs[0], $markArgs[1], $markArgs[2], $markArgs[3]) } catch {}
+          }
+          if ($null -ne $m) { $mk = [pscustomobject]@{ left = $m[0]; top = $m[1]; width = $m[2]; height = $m[3] } }
         }
-        if ($null -ne $m) { $mk = [pscustomobject]@{ left = $m[0]; top = $m[1]; width = $m[2]; height = $m[3] } }
+        $result = @{
+          foreground = $fg
+          focus = [pscustomobject]@{ hwnd = "$hwnd"; rect = [OSK]::WindowRect($hwnd); field = $field }
+          items = $items
+          mark = $mk
+        }
+        if ($req.verifyForeground) { $result['verifiedForeground'] = Get-ForegroundInfo }
+        return [pscustomobject]$result
+      } finally {
+        if ($markStarted -and -not $markDone) {
+          $markDone = $true
+          try { [void][OSK]::MarkFinish() } catch {}
+        }
       }
-      $result = @{
-        foreground = $fg
-        focus = [pscustomobject]@{ hwnd = "$hwnd"; rect = [OSK]::WindowRect($hwnd); field = $field }
-        items = $items
-        mark = $mk
-      }
-      if ($req.verifyForeground) { $result['verifiedForeground'] = Get-ForegroundInfo }
-      return [pscustomobject]$result
     }
     'capture' {
       if ($null -ne $req.rect -and @($req.rect).Count -ge 4) {
@@ -2662,12 +4472,7 @@ function Handle-Request($req) {
         $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
         $cx = [int]$b.X; $cy = [int]$b.Y; $cw = [int]$b.Width; $ch = [int]$b.Height
       }
-      $bmp = New-Object System.Drawing.Bitmap($cw, $ch, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
-      $g = [System.Drawing.Graphics]::FromImage($bmp)
-      $g.CopyFromScreen($cx, $cy, 0, 0, (New-Object System.Drawing.Size($cw, $ch)))
-      $g.Dispose()
-      $bmp.Save([string]$req.file, [System.Drawing.Imaging.ImageFormat]::Png)
-      $bmp.Dispose()
+      [OSK]::SaveCapturePng($cx, $cy, $cw, $ch, $cw, $ch, [string]$req.file)
       return [pscustomobject]@{ left = $cx; top = $cy; width = $cw; height = $ch }
     }
     'mark' {
@@ -2728,7 +4533,21 @@ function Handle-Request($req) {
     'settleSample' {
       $fg = Get-ForegroundInfo
       $mon = Resolve-MonitorSpec $req.monitor $fg
-      $sample = [OSK]::SettleSample($mon.left, $mon.top, $mon.width, $mon.height)
+      $sx = [int]$mon.left; $sy = [int]$mon.top; $sw = [int]$mon.width; $sh = [int]$mon.height
+      # Optional crop mirrors snap's capture-rect choice so windowed-app
+      # settling samples (and can hand off) the exact region the next
+      # snapshot will show instead of the entire monitor.
+      if ($req.crop) {
+        $cropReq = Resolve-CaptureRequest $req
+        $cropMode = $cropReq.mode
+        $cap = Get-CaptureRect $fg $cropMode $mon
+        $sx = [int]$cap.x; $sy = [int]$cap.y; $sw = [int]$cap.w; $sh = [int]$cap.h
+      }
+      $sample = [OSK]::SettleSample($sx, $sy, $sw, $sh)
+      $script:settleOwner = [pscustomobject]@{
+        hwnd = [string]$fg.hwnd; pid = [int]$fg.pid; process = [string]$fg.process
+        rect = (@($fg.rect) -join ','); dpi = [int]$fg.dpi
+      }
       return ([string]$fg.hwnd + ':' + $sample)
     }
     'snap' {
@@ -2745,22 +4564,22 @@ function Handle-Request($req) {
         left = [int]$mon.left; top = [int]$mon.top; width = [int]$mon.width; height = [int]$mon.height
       }
       if ($req.numbers) {
-        $cropMode = 'auto'
-        if ($req.crop -eq 'full' -or $req.crop -eq $false) { $cropMode = 'full' }
-        elseif ($req.crop -eq 'window') { $cropMode = 'window' }
+        $cropReq = Resolve-CaptureRequest $req
+        $cropMode = $cropReq.mode
         # "auto" crop follows the implicit foreground monitor. When the caller
         # explicitly asks for a monitor (primary/all/1..N), show that whole
         # region instead of silently cropping it to the foreground window.
-        $explicitMon = $false
-        $mraw = ''
-        if ($null -ne $req.monitor) {
-          $mraw = ([string]$req.monitor).Trim().ToLowerInvariant()
-          if ($mraw -ne '' -and $mraw -ne 'auto' -and $mraw -ne 'foreground' -and $mraw -ne 'fg') { $explicitMon = $true }
-        }
-        if ($explicitMon -and $cropMode -eq 'auto') { $cropMode = 'full' }
+        $explicitMon = $cropReq.explicitMon
+        $mraw = $cropReq.mraw
         $cap = Get-CaptureRect $fgSnap $cropMode $mon
         # Capture on a worker thread; UIA scan below runs concurrently on this thread.
-        [OSK]::SnapStart([int]$cap.x, [int]$cap.y, [int]$cap.w, [int]$cap.h)
+        $adopted = $false
+        if ($req.reuseSample) {
+          if (Test-SettleOwner $fgSnap) {
+            try { $adopted = [OSK]::SnapAdoptSample([int]$cap.x, [int]$cap.y, [int]$cap.w, [int]$cap.h, $maxEdge) } catch { $adopted = $false }
+          }
+        }
+        if (-not $adopted) { [OSK]::SnapStart([int]$cap.x, [int]$cap.y, [int]$cap.w, [int]$cap.h, $maxEdge) }
         if ($tm) { $tm.Stop(); $tms.start = $tm.ElapsedMilliseconds; $tm.Restart() }
         $prevList = @()
         if ($null -ne $req.prevItems) { $prevList = @($req.prevItems) }
@@ -2787,8 +4606,12 @@ function Handle-Request($req) {
               Where-Object { $_ -and ([long]$_) -ne [long]$fgSnap.hwnd })
           } catch { $extraHwnds = @() }
         }
-        $items = @(Get-NumberedItems 30 $cap ([long]$fgSnap.hwnd) $extraHwnds)
-        $items = @(Assign-StableIds $items $prevList)
+        if (@($extraHwnds).Count -eq 0) {
+          $items = @([OSK]::ScanNumberedItemsSingle([long]$fgSnap.hwnd, 30, [int]$cap.x, [int]$cap.y, [int]$cap.w, [int]$cap.h, 100, $false))
+        } else {
+          $items = @(Get-NumberedItems 30 $cap ([long]$fgSnap.hwnd) $extraHwnds)
+        }
+        $items = @([OSK]::AssignStableIds($items, $prevList))
         if ($tm) { $tm.Stop(); $tms.uia = $tm.ElapsedMilliseconds; $tm.Restart() }
         $vis = ''
         $pixelHash = ''
@@ -2800,7 +4623,7 @@ function Handle-Request($req) {
             if ($hp.Length -ge 3) { $vis = $hp[0]; $pixelHash = $hp[1] + '-' + $hp[2] }
           }
         } catch {}
-        $itemsSig = Get-ItemsSignature $items
+        $itemsSig = [OSK]::ItemSignature($items)
         if ($tm) { $tm.Stop(); $tms.hash = $tm.ElapsedMilliseconds; $tm.Restart() }
         $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
         $nw = [int]$cap.w; $nh = [int]$cap.h
@@ -2825,21 +4648,13 @@ function Handle-Request($req) {
         if ($unchanged) {
           [OSK]::SnapPendingClear()
         } else {
-          $xs = New-Object 'System.Collections.Generic.List[int]'
-          $ys = New-Object 'System.Collections.Generic.List[int]'
-          $ws = New-Object 'System.Collections.Generic.List[int]'
-          $hs = New-Object 'System.Collections.Generic.List[int]'
-          $ids = New-Object 'System.Collections.Generic.List[int]'
-          foreach ($it in $items) {
-            $xs.Add([int]$it.x); $ys.Add([int]$it.y); $ws.Add([int]$it.w); $hs.Add([int]$it.h); $ids.Add([int]$it.id)
-          }
-          $rendered = [OSK]::SnapPendingJpeg($maxEdge, $quality, $xs.ToArray(), $ys.ToArray(), $ws.ToArray(), $hs.ToArray(), $ids.ToArray())
-          if ($rendered -and $rendered.StartsWith('ERR:')) {
-            $fb = [OSK]::SnapJpegMarked([int]$cap.x, [int]$cap.y, [int]$cap.w, [int]$cap.h, $maxEdge, $quality, $xs.ToArray(), $ys.ToArray(), $ws.ToArray(), $hs.ToArray(), $ids.ToArray())
-            $jpeg = [Convert]::ToBase64String($fb); $bytes = $fb.Length
+          $rendered = [OSK]::SnapPendingJpegOut($maxEdge, $quality, $items)
+          if ($null -ne $rendered.error) {
+            $fb = [OSK]::SnapJpegMarkedOut([int]$cap.x, [int]$cap.y, [int]$cap.w, [int]$cap.h, $maxEdge, $quality, $items)
+            $jpeg = [string]$fb.jpeg; $bytes = [int]$fb.bytes
           } else {
-            $rp = $rendered.Split(',', 3)
-            $nw = [int]$rp[0]; $nh = [int]$rp[1]; $jpeg = $rp[2]; $bytes = $jpeg.Length
+            $nw = [int]$rendered.width; $nh = [int]$rendered.height
+            $jpeg = [string]$rendered.jpeg; $bytes = [int]$rendered.bytes
           }
         }
         $out = [pscustomobject]@{
@@ -2896,11 +4711,50 @@ function Handle-Request($req) {
       $parts = $r.Split(',')
       return [pscustomobject]@{ mismatch = $false; changed = [long]$parts[0]; total = [long]$parts[1] }
     }
+    'warm' {
+      # Start the throwaway full-screen capture first so its worker thread
+      # (capture + hashes) overlaps with UIA/numbered-item warming below.
+      $warmRect = $null
+      try {
+        $warmRect = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+        [OSK]::SnapStart([int]$warmRect.X, [int]$warmRect.Y, [int]$warmRect.Width, [int]$warmRect.Height)
+      } catch { $warmRect = $null }
+      # Pre-initialize foreground/monitor resolution, UIAutomation, numbered
+      # item filtering and signature hashing in the background so the first
+      # live snapshot avoids the ~300 ms cold code paths while keeping its
+      # unbudgeted first-scan allowance.
+      try {
+        $fg = Get-ForegroundInfo
+        [void](Resolve-MonitorSpec 'auto' $fg)
+        $warmItems = @(Get-NumberedItems 30 $null ([long]$fg.hwnd) @() -Prewarm)
+        [void][OSK]::AssignStableIds($warmItems, $null)
+        [void][OSK]::ItemSignature($warmItems)
+      } catch {}
+      # Finish the throwaway render so the first real snapshot skips GDI+,
+      # JPEG codec and badge font cold starts too.
+      if ($null -ne $warmRect) {
+        try {
+          [void][OSK]::SnapPendingHashes()
+          [void][OSK]::SnapPendingJpeg(900, 68, [int[]]@([int]$warmRect.X), [int[]]@([int]$warmRect.Y), [int[]]@(100), [int[]]@(60), [int[]]@(1))
+        } catch {}
+      }
+      # Warm the settle-sample path on the foreground's auto crop so the first
+      # live action does not pay DIB allocation and first-capture cold costs.
+      try {
+        $sfg = Get-ForegroundInfo
+        $smon = Resolve-MonitorSpec 'auto' $sfg
+        $scap = Get-CaptureRect $sfg 'auto' $smon
+        [OSK]::WarmSettleSample([int]$scap.x, [int]$scap.y, [int]$scap.w, [int]$scap.h)
+      } catch {}
+      return $true
+    }
     'uia' {
       $maxNodes = 400; if ($req.maxNodes) { $maxNodes = [int]$req.maxNodes }
       $maxItems = 48; if ($req.maxItems) { $maxItems = [int]$req.maxItems }
       $hwnd = [long]0; if ($req.hwnd) { $hwnd = [long]$req.hwnd }
-      $items = Uia-Items $maxNodes $maxItems $hwnd -NoCache:([bool]$req.nocache)
+      $budgetMs = 350; if ($req.budgetMs) { $budgetMs = [int]$req.budgetMs }
+      if ($budgetMs -lt 1) { $budgetMs = 1 }; if ($budgetMs -gt 5000) { $budgetMs = 5000 }
+      $items = Uia-Items $maxNodes $maxItems $hwnd -NoCache:([bool]$req.nocache) -BudgetMs $budgetMs
       return [pscustomobject]@{ items = @($items) }
     }
     'shortcuts' {
@@ -2916,8 +4770,7 @@ function Handle-Request($req) {
     'invoke' {
       if ($req.dry) { return $true }
       $iid = [string]$req.iid
-      $entry = $null
-      if ($iid -and $script:uiaEls.ContainsKey($iid)) { $entry = $script:uiaEls[$iid] }
+      $entry = [OSK]::FindUiaHandle($iid)
       if ($null -eq $entry) { throw 'That control handle is stale.' }
       $borrow = [bool]$req.borrow
       $target = [long]0; if ($req.targetHwnd) { $target = [long]$req.targetHwnd }
@@ -2939,15 +4792,14 @@ function Handle-Request($req) {
         return $true
       } catch {
         if ($borrow) { try { [OSK]::RestoreAfterBackground($target) } catch {} }
-        try { $script:uiaEls.Remove($iid) } catch {}
+        try { [OSK]::RemoveUiaHandle($iid) } catch {}
         throw
       }
     }
     'setvalue' {
       if ($req.dry) { return $true }
       $iid = [string]$req.iid
-      $entry = $null
-      if ($iid -and $script:uiaEls.ContainsKey($iid)) { $entry = $script:uiaEls[$iid] }
+      $entry = [OSK]::FindUiaHandle($iid)
       if ($null -eq $entry) { throw 'That control handle is stale.' }
       $isPass = [bool]$entry.sensitive
       if (-not $isPass) { try { $isPass = [bool]$entry.el.Current.IsPassword } catch {} }
@@ -3053,7 +4905,25 @@ while ($true) {
     $req = $line | ConvertFrom-Json
     $id = $req.id
     $res = Handle-Request $req
-    [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $true; result = $res } | ConvertTo-Json -Depth 8 -Compress))
+    # Snapshot and zoom responses carry a large base64 JPEG string. Swap it
+    # for a placeholder during ConvertTo-Json and splice it back afterwards;
+    # base64 only uses [A-Za-z0-9+/=], so the placeholder cannot collide and
+    # needs no JSON escaping itself.
+    $jpeg = $null
+    if ($null -ne $res -and $res.PSObject.Properties['jpeg']) {
+      $jv = $res.jpeg
+      if ($jv -is [string] -and $jv.Length -gt 2048) {
+        $jpeg = $jv
+        $res.jpeg = '__OSK_JPEG__'
+      }
+    }
+    try {
+      $serialized = [pscustomobject]@{ id = $id; ok = $true; result = $res } | ConvertTo-Json -Depth 8 -Compress
+    } finally {
+      if ($null -ne $jpeg) { $res.jpeg = $jpeg }
+    }
+    if ($null -ne $jpeg) { $serialized = $serialized.Replace('__OSK_JPEG__', $jpeg) }
+    [Console]::Out.WriteLine($serialized)
   } catch {
     $msg = "$($_.Exception.Message)"
     [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; error = $msg } | ConvertTo-Json -Depth 4 -Compress))

@@ -10,6 +10,7 @@ import { cost, named, needsHand } from '../cost.js'
 import { virtualKeys } from '../driver.js'
 import { Guard } from '../guard.js'
 import { Engine } from '../engine.js'
+import { registerPlugin, stepLabel } from '../index.js'
 import { askPanel } from '../ui.js'
 import { workflow, isWorkflow, compile } from '../workflows.js'
 import { WorkflowRecorder, saveWorkflowDraft } from '../workflows.js'
@@ -91,6 +92,127 @@ function makeEngine({ driver, review = 'matters', approve, dir, now, signal, ove
   })
   return { engine, guard, approvals, overlays }
 }
+
+function commandPlugin(t, { decide = () => 'allowed-once' } = {}) {
+  const driver = mockDriver()
+  const session = {}
+  const approvals = []
+  const tools = new Map()
+  const env = {
+    DSH_OPENSKY_DATA: mkdtempSync(join(tmpdir(), 'opensky-command-')),
+    DSH_OPENSKY_PREWARM: '0', DSH_OPENSKY_CDP: '0', DSH_OPENSKY_MODE: 'local',
+    DSH_OPENSKY_APPROVAL: 'dsh', DSH_OPENSKY_REVIEW: 'matters', DSH_OPENSKY_SETTLE: '0',
+  }
+  for (const [key, value] of Object.entries(env)) {
+    const old = process.env[key]
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old })
+    process.env[key] = value
+  }
+  class Driver {
+    constructor() { Object.assign(this, driver) }
+    async start() {}
+    async bounds() { return BOUNDS }
+    stop() {}
+  }
+  registerPlugin({
+    tools: { register(def) { tools.set(def.name, def) } },
+    systemPrompt: { section() {} },
+    effect(fn) { t.after(fn()) },
+    get(key) {
+      if (key === 'approval') return { async request(p) { approvals.push(p.callId); return decide(p) } }
+    },
+  }, { Driver, overlay: () => true })
+  let id = 0
+  const run = (command, owner = session) => tools.get('opensky_command').execute({ command }, {
+    name: 'opensky_command', callId: String(++id), agent: { session: owner }, signal: new AbortController().signal,
+  })
+  const runWithoutAgent = (command) => tools.get('opensky_command').execute({ command }, {
+    name: 'opensky_command', callId: `noagent-${++id}`, signal: new AbortController().signal,
+  })
+  return { run, runWithoutAgent, driver, approvals }
+}
+
+test('command plugin: numbers survive separate calls with fresh approval and window checks', async t => {
+  const { run, driver, approvals } = commandPlugin(t)
+  assert.match((await run('show numbers')).result, /2\. Save/)
+  assert.equal((await run('click 2')).result, 'Clicked 2')
+  assert.deepEqual(approvals, ['2'])
+  await assert.rejects(run('click 2'), /expired/)
+  await run('显示编号')
+  driver.fg.hwnd = '999'
+  await assert.rejects(run('点击 2'), /screen changed/i)
+  await run('show numbers')
+  await assert.rejects(run('click 1', {}), /expired/)
+  assert.equal(driver.calls.filter(([action]) => action === 'click').length, 1)
+})
+
+test('command plugin: queued follow-ups respect session and preserve literal input', async t => {
+  const { run, driver } = commandPlugin(t)
+  const results = await Promise.all([run('scroll up'), run('再滚动一点'), run('a little more')])
+  assert.ok(results.every(result => result.matched))
+  assert.equal((await run('a little more', {})).matched, false)
+  assert.deepEqual(driver.calls.filter(([action]) => action === 'scroll').map(c => c[1]), [-600, -200, -200])
+  await run('type ABC  \r\n')
+  assert.deepEqual(driver.calls.find(([action]) => action === 'type'), ['type', 'ABC  \r\n'])
+  assert.equal((await run('再滚动一点')).matched, false)
+})
+
+test('command plugin: a denied numbered click keeps the numbers map for a retry', async t => {
+  let allow = false
+  const { run, driver, approvals } = commandPlugin(t, { decide: () => (allow ? 'allowed-once' : 'rejected') })
+  await run('show numbers')
+  await assert.rejects(run('click 2'), /Action cancelled/)
+  assert.equal(driver.calls.some(([action]) => action === 'click'), false)
+  allow = true
+  assert.equal((await run('click 2')).result, 'Clicked 2')
+  assert.deepEqual(approvals, ['2', '3'])
+  assert.equal(driver.calls.filter(([action]) => action === 'click').length, 1)
+})
+
+test('command plugin: an unknown number keeps the numbers map for the next click', async t => {
+  const { run } = commandPlugin(t)
+  await run('show numbers')
+  await assert.rejects(run('click 9'), /No control has that number/)
+  assert.equal((await run('click 2')).result, 'Clicked 2')
+})
+
+test('command plugin: a click that failed after reaching the driver drops the numbers map', async t => {
+  const { run, driver } = commandPlugin(t)
+  const click = driver.click
+  let failAfterClick = true
+  driver.click = async (o) => {
+    await click(o)
+    if (failAfterClick) { failAfterClick = false; throw Error('input failed after dispatch') }
+  }
+  await run('show numbers')
+  await assert.rejects(run('click 2'), /input failed after dispatch/)
+  assert.equal(driver.calls.filter(([action]) => action === 'click').length, 1)
+  await assert.rejects(run('click 2'), /expired/)
+  assert.equal(driver.calls.filter(([action]) => action === 'click').length, 1)
+})
+
+test('command plugin: each session keeps its own pending numbers and follow-up', async t => {
+  const { run, approvals } = commandPlugin(t)
+  const other = {}
+  await run('show numbers')
+  assert.equal((await run('scroll up', other)).matched, true)
+  await run('show numbers', other)
+  assert.equal((await run('click 2')).result, 'Clicked 2')
+  assert.equal((await run('click 2', other)).result, 'Clicked 2')
+  assert.deepEqual(approvals, ['4', '5'])
+})
+
+test('command plugin: calls without an agent identity do not retain pending state', async t => {
+  const { runWithoutAgent } = commandPlugin(t)
+  assert.match((await runWithoutAgent('show numbers')).result, /2\. Save/)
+  await assert.rejects(runWithoutAgent('click 2'), /expired/)
+})
+
+test('open approval label truncates long paths', () => {
+  const long = 'C:\\Users\\demo\\' + 'a'.repeat(120) + '.txt'
+  assert.equal(stepLabel({ action: 'open', text: long, effect: 'none' }), `打开「${long.slice(0, 40)}」`)
+  assert.equal(stepLabel({ action: 'open', text: 'notepad', effect: 'none' }), '打开 「notepad」')
+})
 
 // ---- commands ----
 test('local commands parse like Opensky', () => {
@@ -183,6 +305,8 @@ test('cost classifies sensitive controls and keeps safe ones quiet', () => {
   assert.equal(cost({ action: 'press', effect: 'none', text: 'enter' }, { app: { id: 'wechat.exe' } }), 'send')
   assert.equal(cost({ action: 'press', effect: 'none', text: 'ctrl+shift+delete' }, { app: { id: 'chrome.exe' } }), 'delete')
   assert.equal(cost({ action: 'press', effect: 'none', text: 'ctrl+a' }, { app: { id: 'notepad.exe' } }), null)
+  assert.equal(cost({ action: 'press', effect: 'none', text: 'enter' }, { app: { id: 'notepad.exe' } }), null)
+  assert.equal(cost({ action: 'press', text: 'enter' }, { app: { id: 'notepad.exe' } }), 'unknown')
   assert.equal(cost({ action: 'type', effect: 'none', text: 'hello world' }, { app: { id: 'notepad.exe' } }), null)
   assert.equal(cost({ action: 'type', effect: 'none', text: 'del x\n' }, { app: { id: 'pwsh.exe' } }), 'run')
   assert.equal(cost({ action: 'record', effect: 'none', seconds: 3 }, {}), 'record')
@@ -407,6 +531,62 @@ test('number map expires after 20 seconds', async () => {
   await engine.runCommand('show numbers')
   clock = 25000
   await assert.rejects(() => engine.runCommand('click 1'), /expired/)
+})
+
+test('numbered click keeps the 20 s numbers TTL instead of the 8 s observation TTL', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  let clock = 0
+  const driver = mockDriver({ changed: true, now: () => clock })
+  // The approval panel takes 4 s of the same budget.
+  const { engine, guard } = makeEngine({ driver, dir, now: () => clock, approve: async () => { clock += 4000; return 'allowed' } })
+  await engine.runCommand('show numbers')
+  clock = 9000
+  // Other observation-bound actions still expire at the default 8 s TTL.
+  await assert.rejects(guard.verifyObservation(guard.observation), /expired/)
+  // 9 s after "show numbers" (already > 8 s), then 13 s after the panel: both
+  // still inside the 20 s numbered-control promise.
+  const clicked = await engine.runCommand('click 2')
+  assert.equal(clock, 13000)
+  assert.equal(clicked.result, 'Clicked 2')
+  assert.deepEqual(driver.calls.at(-1), ['click', { x: 440, y: 215, button: 'left', count: 1 }])
+})
+
+test('screenshot-id click keeps the 8 s observation TTL after approval', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  let clock = 0
+  const driver = mockDriver({ changed: true, now: () => clock })
+  // Model clicks a "Numbered controls" id: engine.js stamps step.number for
+  // the approval label, but the item carries no show-numbers badge number.
+  const { engine, approvals } = makeEngine({
+    driver, dir, review: 'all', now: () => clock,
+    approve: async () => { clock += 8500; return 'allowed' },
+  })
+  await engine.guard.map({ fresh: true })
+  await assert.rejects(
+    engine.runSteps([{ action: 'click', id: 1, effect: 'none' }], { verify: false }),
+    /observation expired/,
+  )
+  assert.equal(clock, 8500)
+  assert.equal(approvals.length, 1)
+  assert.equal(approvals[0].step.number, 1)
+  assert.equal(driver.calls.some(([action]) => action === 'click'), false)
+})
+
+test('absolute-path open approval survives a slow approval panel', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  let clock = 0
+  const driver = mockDriver({ changed: true, now: () => clock })
+  const { engine, guard, approvals } = makeEngine({
+    driver, dir, review: 'never', now: () => clock,
+    approve: async () => { clock += 9000; return 'allowed' },
+  })
+  await guard.map({ fresh: true })
+  const step = validate([{ action: 'open', text: 'C:\\Docs\\Example.pdf', effect: 'none' }])[0]
+  const out = await engine.runSteps([step], { verify: false })
+  assert.equal(clock, 9000)
+  assert.equal(approvals.length, 1)
+  assert.match(out.result, /^Opened .*Example\.pdf$/)
+  assert.deepEqual(driver.calls.find(([action]) => action === 'open'), ['open', 'C:\\Docs\\Example.pdf'])
 })
 
 test('workflows save, list, run with input, delete', async () => {
@@ -660,6 +840,27 @@ test('lone modifier keys and win shortcuts are accepted', () => {
   assert.deepEqual(virtualKeys('meta'), [0x5b])
   assert.deepEqual(virtualKeys('win+r'), [0x5b, 0x52])
   assert.throws(() => validate([{ action: 'press', text: 'meta+', effect: 'none' }]), /Unsupported shortcut/)
+})
+
+test('open requires confirmation before dispatching absolute paths, including shell associations', async () => {
+  for (const [text, review, skipReview] of [
+    ['C:\\Apps\\Example.exe', 'matters', false],
+    ['D:/Apps/Example.com', 'hand', false],
+    ['\\\\server\\share\\Example.lnk', 'never', true],
+    ['C:\\Docs\\Example.pdf', 'never', false],
+  ]) {
+    const driver = mockDriver()
+    const { engine, approvals } = makeEngine({ driver, review, approve: () => 'denied' })
+    const steps = validate([{ action: 'open', text, effect: 'none' }])
+    await assert.rejects(engine.runSteps(steps, { verify: false, skipReview }), /Action cancelled/)
+    assert.deepEqual(approvals.map(p => [p.kind, p.step.text]), [['run', text]])
+    assert.equal(driver.calls.some(([action]) => action === 'open'), false)
+  }
+  for (const text of ['notepad', 'https://example.org/app.exe']) {
+    const step = { action: 'open', text, effect: 'none' }
+    assert.equal(cost(step), null)
+    assert.equal(evaluatePolicy({}, mockDriver().fg, step).ask, false)
+  }
 })
 
 test('open accepts 豆包, URLs and absolute paths; invalid text errors name the step', () => {
@@ -1509,6 +1710,8 @@ test('hard blocks: secure desktop, UAC/logon processes and DeepSeek Harness itse
   }
   const host = { exe: 'DeepSeek Harness.exe', exePath: 'D:\\DSH\\DeepSeek Harness.exe', title: 'DeepSeek Harness' }
   assert.equal(evaluatePolicy({}, host, { action: 'click', id: 1 }).code, 'SENSITIVE_WINDOW_BLOCKED')
+  assert.equal(evaluatePolicy({}, host, { action: 'click', id: 1 }).recoverable, true, 'only the host-window block may be retried with open')
+  assert.equal(evaluatePolicy({}, { exe: 'consent.exe', title: 'User Account Control' }, { action: 'click' }).recoverable, undefined, 'secure desktop blocks stay fatal')
   assert.equal(evaluatePolicy({}, host, { action: 'type', text: 'allow' }).code, 'SENSITIVE_WINDOW_BLOCKED')
   assert.equal(evaluatePolicy({}, host, { action: 'press', text: 'enter' }).code, 'SENSITIVE_WINDOW_BLOCKED')
   // Read-only observation and switching away with open stay possible.
@@ -1518,6 +1721,32 @@ test('hard blocks: secure desktop, UAC/logon processes and DeepSeek Harness itse
   assert.equal(evaluatePolicy({}, { exe: 'notepad.exe', title: 'DeepSeek Harness - 记事本' }, { action: 'click' }).allowed, true)
   // Legacy foreground data without any executable identity still fails safe by title.
   assert.equal(evaluatePolicy({}, { title: 'DeepSeek Harness - 会话' }, { action: 'click' }).code, 'SENSITIVE_WINDOW_BLOCKED')
+})
+
+test('a host-window block during a live batch returns a replan note without killing the run', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-host-block-'))
+  const driver = mockDriver()
+  const hostFg = {
+    hwnd: '100', title: 'DeepSeek Harness', exe: 'DeepSeek Harness.exe',
+    process: 'Chrome_WidgetWin_1', pid: 1, rect: [0, 0, 1000, 1000], dpi: 96,
+  }
+  driver.fg = hostFg
+  driver.foreground = async () => hostFg
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0 })
+  guard.dataDir = dir
+  guard.observation = {
+    id: 'obs-host-block', at: performance.now(), window: '100', pid: 1,
+    process: 'Chrome_WidgetWin_1', title: 'DeepSeek Harness', rect: [0, 0, 1000, 1000], dpi: 96,
+  }
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  const out = await engine.runSteps([{ action: 'click', x: 500, y: 500, effect: 'none' }], {
+    requireObservation: true, observationId: 'obs-host-block', verify: false,
+  })
+  assert.equal(out.result, 'Nothing executed')
+  assert.equal(out.interrupted, 'blocked')
+  assert.match(out.notes.join('\n'), /SensitiveWindowBlocked/)
+  assert.match(out.notes.join('\n'), /Use open alone to switch to the target application/)
+  assert.equal(driver.calls.some(c => c[0] === 'click'), false, 'no click reaches the host window')
 })
 
 test('optional app policies: allowedApps, denyApps and readonly/ask/auto modes', () => {

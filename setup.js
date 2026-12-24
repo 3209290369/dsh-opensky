@@ -8,6 +8,7 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import { INSTALL_FILES, INSTALL_DIRS, REQUIRED_PATHS } from './runtime/manifest.js'
 
 const name = 'dsh-opensky'
 const here = dirname(fileURLToPath(import.meta.url))
@@ -80,15 +81,11 @@ const link = join(root, 'node_modules', name)
 const source = `file:./vendor/${name}`
 if (config.dependencies?.[name] && config.dependencies[name] !== source) throw Error('已有其他来源的同名插件')
 
-const files = [
-  'index.js', 'commands.js', 'shortcuts.js', 'app-shortcuts.js', 'cost.js', 'policy.js', 'guard.js', 'driver.js', 'engine.js',
-  'browser-cdp.js', 'workflows.js', 'ui.js', 'live.js', 'live-round.js', 'takeover.js', 'fast-client.js', 'phrases.json', 'cordis.patch.yml', 'package.json',
-  'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'config.example.json', 'setup.js', 'install.cmd', 'check.cmd',
-]
-const dirs = ['scripts', 'test', 'runtime']
+const files = INSTALL_FILES
+const dirs = INSTALL_DIRS
 
 if (action !== 'disable') {
-  for (const file of [...files, ...dirs, 'runtime/install.js', 'runtime/capture.js', 'runtime/session.js', 'runtime/diagnostics.js', 'runtime/memory.js', 'runtime/observation.js', 'scripts/win-host.ps1', 'scripts/overlay.ps1', 'scripts/approval.ps1', 'scripts/takeover.ps1']) {
+  for (const file of REQUIRED_PATHS) {
     if (!fs.existsSync(join(here, file))) throw Error(`安装文件不完整，缺少 ${file}。请先完整解压。`)
   }
   const entry = await import('./index.js')
@@ -113,8 +110,7 @@ if (action !== 'disable') {
     throw Error(`桌面驱动无法启动。请检查 Windows PowerShell 5.1、交互桌面和本机脚本策略。${e.message}`)
   } finally {
     driver.stop()
-    fs.rmdirSync(join(scratch, 'frames'))
-    fs.rmdirSync(scratch)
+    try { fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 2 }) } catch {}
   }
   if (action === 'check') {
     if (!bundles.includes(name)) throw Error('插件未启用，请运行 install.cmd 并重启 DSH。')
@@ -130,7 +126,7 @@ if (action !== 'disable') {
         throw Error(`安装文件与当前包不一致：${rel}。请重新安装。`)
       }
     }
-    for (const file of [...files, 'runtime', 'scripts']) verify(file)
+    for (const file of [...files, ...dirs]) verify(file)
     console.log('本机自检通过。请在 DSH 中用支持图片和工具调用的模型试用。自检没有调用外部模型。')
     process.exit(0)
   }
@@ -147,6 +143,7 @@ const after = JSON.stringify(config) === JSON.stringify(parseJson(before))
   ? before : JSON.stringify(config, null, 2) + '\n'
 const { updateProfile } = await import('./runtime/install.js')
 updateProfile({ root, vendor, link, here, entries: action === 'disable' ? null : [...files, ...dirs],
+  prune: action === 'disable' ? [] : ['test'],
   check() {
     if (fs.realpathSync.native(createRequire(manifest).resolve(name)) !== fs.realpathSync.native(join(vendor, 'index.js'))) {
       throw Error('插件解析路径不一致')

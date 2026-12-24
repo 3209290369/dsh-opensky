@@ -3,11 +3,13 @@
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { StringDecoder } from 'node:string_decoder'
 import { setTimeout as delay } from 'node:timers/promises'
 import { folders, programs, windowsApps, normalizeShortcut } from './commands.js'
+import { powershellPath } from './ui.js'
+import { isOpenPath } from './cost.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const hostScript = join(__dirname, 'scripts', 'win-host.ps1')
@@ -42,12 +44,6 @@ export function virtualKeys(chord) {
     }
   }
   return out
-}
-
-function powershellPath() {
-  const root = process.env.SystemRoot || 'C:\\Windows'
-  const full = join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-  return existsSync(full) ? full : 'powershell.exe'
 }
 
 const winApps = {
@@ -369,7 +365,7 @@ export class WindowsDriver {
     }
     if (!this.child) return Promise.reject(Error('desktop helper is not running'))
     const id = this.nextId++
-    const payload = JSON.stringify({ id, action, ...args })
+    const payload = JSON.stringify({ ...(args && typeof args === 'object' ? args : {}), id, action })
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (!this.pending.has(id)) return
@@ -755,8 +751,8 @@ export class WindowsDriver {
     return this.call('activity')
   }
 
-  async settleSample(monitor) {
-    const sample = await this.call('settleSample', { monitor })
+  async settleSample(monitor, crop = null) {
+    const sample = await this.call('settleSample', { monitor, ...(crop ? { crop: String(crop) } : {}) })
     if (typeof sample !== 'string' || !sample) throw Error('Missing settle sample')
     return sample
   }
@@ -806,10 +802,11 @@ export class WindowsDriver {
   // desktop) or a 1-based monitor index; null keeps the host default (primary).
   // numbers:true asks the host to scan UIA and draw numbered Set-of-Mark badges
   // for the first ≤30 actionable controls, returning the items alongside the JPEG.
-  async snap({ maxEdge = 1024, quality = 68, numbers = false, crop = null, rect = null, prevItems = null, reuse = null, monitor = null } = {}) {
+  async snap({ maxEdge = 1024, quality = 68, numbers = false, crop = null, rect = null, prevItems = null, reuse = null, reuseSample = false, monitor = null } = {}) {
     const payload = { maxEdge, quality }
     if (numbers) payload.numbers = true
     if (crop) payload.crop = crop
+    if (reuseSample) payload.reuseSample = true
     if (rect && typeof rect === 'object') {
       payload.rect = [rect.x ?? rect.left ?? 0, rect.y ?? rect.top ?? 0, rect.width ?? rect.w ?? 0, rect.height ?? rect.h ?? 0]
         .map((n) => Math.round(Number(n) || 0))
@@ -833,6 +830,7 @@ export class WindowsDriver {
     const out = await this.call('snap', payload, 20000)
     return {
       jpeg: out.jpeg ? Buffer.from(out.jpeg, 'base64') : null,
+      ...(typeof out.jpeg === 'string' && out.jpeg ? { jpegBase64: out.jpeg } : {}),
       unchanged: out.unchanged === true,
       bytes: out.bytes,
       ...(Array.isArray(out.items) ? { items: out.items } : {}),
@@ -904,21 +902,45 @@ export class WindowsDriver {
 
   pruneFrames() {
     try {
-      const files = readdirSync(this.framesDir)
-        .filter((f) => f.startsWith('frame-') && (f.endsWith('.png') || f.endsWith('.jpg')))
-        .map((f) => ({ f, t: statSync(join(this.framesDir, f)).mtimeMs }))
-        .sort((a, b) => b.t - a.t)
-      for (const old of files.slice(40)) {
-        rmSync(join(this.framesDir, old.f), { force: true })
-        this.jpegCache.delete(join(this.framesDir, old.f))
+      // Frame names are frame-<timestamp>-<seq>.png/.jpg. Group both extensions
+      // under one frame base so a frame is kept or deleted as a unit, and sort
+      // by the numeric (timestamp, seq) tuple (seq is not zero-padded).
+      const frameRe = /^frame-(\d+)-(\d+)\.(?:png|jpg)$/i
+      const order = (f) => {
+        const m = frameRe.exec(f)
+        return m ? [Number(m[1]), Number(m[2])] : [0, 0]
       }
-      for (const key of this.jpegCache.keys()) if (!existsSync(key)) this.jpegCache.delete(key)
+      const baseOf = (f) => {
+        const m = frameRe.exec(f)
+        return m ? `frame-${m[1]}-${m[2]}` : basename(f).replace(/\.(?:png|jpg)$/i, '')
+      }
+      const files = readdirSync(this.framesDir)
+        .filter((f) => f.startsWith('frame-') && /\.(?:png|jpg)$/i.test(f))
+      const groups = new Map()
+      for (const f of files) {
+        const base = baseOf(f)
+        if (!groups.has(base)) groups.set(base, { base, order: order(f) })
+      }
+      const sorted = [...groups.values()].sort((a, b) => (b.order[0] - a.order[0]) || (b.order[1] - a.order[1]))
+      const keptBases = new Set(sorted.slice(0, 40).map((g) => g.base))
+      for (const old of files) {
+        if (keptBases.has(baseOf(old))) continue
+        rmSync(join(this.framesDir, old), { force: true })
+      }
+      // Drop cache entries whose PNG or converted JPEG no longer exists.
+      for (const [png, jpg] of [...this.jpegCache]) {
+        if (!existsSync(png) || !existsSync(jpg)) this.jpegCache.delete(png)
+      }
     } catch {}
   }
 
   // Model-facing screenshot: JPEG, long edge at most 1440, quality 78 (same as Opensky).
   async jpegFor(png) {
-    if (this.jpegCache.has(png)) return this.jpegCache.get(png)
+    const cached = this.jpegCache.get(png)
+    if (cached) {
+      if (existsSync(cached)) return cached
+      this.jpegCache.delete(png)
+    }
     const out = png.replace(/\.png$/i, '.jpg')
     await this.call('jpeg', { png, out, maxEdge: 1440, quality: 78 })
     this.jpegCache.set(png, out)
@@ -1017,7 +1039,7 @@ export class WindowsDriver {
       await shellOpen(name)
       return
     }
-    if (/^[a-zA-Z]:[\\/]|^\\\\/.test(name)) {
+    if (isOpenPath(name)) {
       if (/[\u0000-\u001f\u007f"]/.test(name)) throw Error('Refusing to open a path containing quotes or control characters.')
       if (!existsSync(name)) throw Error('That path does not exist: ' + name)
       let isDir = false

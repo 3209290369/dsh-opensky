@@ -5,14 +5,14 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Guard } from './guard.js'
-import { Engine, isBuiltinCommand } from './engine.js'
+import { Engine, isBuiltinCommand, CLICK_NUMBER_RE } from './engine.js'
 import { WindowsDriver } from './driver.js'
 import { maxSteps } from './commands.js'
-import { effects } from './cost.js'
+import { effects, isOpenPath } from './cost.js'
 import { askPanel } from './ui.js'
 import { desktopQueue, mayRestoreDesktop } from './runtime/session.js'
 import { LiveRunner } from './live.js'
-import { createFastClient, hedgedStream } from './fast-client.js'
+import { createFastClient, hedgedStream, abortableRelay } from './fast-client.js'
 import { AppShortcutCache } from './app-shortcuts.js'
 import { normalizeSecurityConfig } from './policy.js'
 import { BrowserCDP } from './browser-cdp.js'
@@ -58,7 +58,7 @@ const commandOutput = {
     },
   },
   render(_args, value) {
-    const parts = [value.matched ? value.result : value.result]
+    const parts = [value.result]
     for (const note of value.notes) if (note) parts.push(note)
     if (!value.matched) parts.push('Not a built-in Opensky command. Use opensky_live with the user goal, or "show numbers".')
     return [{ type: 'text', text: parts.join('\n') }]
@@ -262,7 +262,7 @@ export function stepLabel(step) {
     // setValue text is user data and may be tried on a password/secret field
     // before the engine refuses it; never echo it into approval panels / logs.
     case 'setValue': return `填入 ${String(step.text || '').length} 个字符${where}`
-    case 'open': return `打开 ${target}`
+    case 'open': return isOpenPath(step.text) ? `打开「${String(step.text).slice(0, 40)}」` : `打开 ${target}`
     case 'copy_region': return `复制屏幕区域`
     case 'zoom': return `放大查看区域${where}`
     case 'zoomTo': return `放大查看控件${target}`
@@ -359,6 +359,10 @@ export function bindDriverAbort(signal, getDriver) {
 }
 
 export function apply(ctx) {
+  return registerPlugin(ctx)
+}
+
+export function registerPlugin(ctx, { Driver = WindowsDriver, overlay } = {}) {
   const projections = new WeakMap()
   let driver = null
   let bounds = null
@@ -385,6 +389,21 @@ export function apply(ctx) {
   // from any conversation). Engine.exclusive only serializes one Engine, and a
   // new Engine is created per call, so the shared queue lives here.
   const withDesktopLock = desktopQueue()
+  // Only the next command in this conversation may consume a desktop snapshot.
+  // Keep one entry per conversation so another session's command cannot consume
+  // or clear it. Never retain the old approval callback, cancellation signal or
+  // config.
+  const pendings = new Map()
+  function clearPending(owner) {
+    if (owner == null) return
+    const entry = pendings.get(owner)
+    if (entry) clearTimeout(entry.timer)
+    pendings.delete(owner)
+  }
+  function clearAllPending() {
+    for (const entry of pendings.values()) clearTimeout(entry.timer)
+    pendings.clear()
+  }
 
   async function ensureDriver() {
     if (disposed) throw Error('dsh-opensky disposed')
@@ -404,7 +423,7 @@ export function apply(ctx) {
       starting = (async () => {
         if (disposed || gen !== driverGeneration) throw Error('dsh-opensky disposed')
         const { dataDir, slow } = readConfig()
-        const fresh = new WindowsDriver({ dataDir, slow })
+        const fresh = new Driver({ dataDir, slow })
         try {
           await fresh.start()
           const b = await fresh.bounds()
@@ -506,14 +525,23 @@ export function apply(ctx) {
       const config = readConfig()
       if (typeof args?.command !== 'string' || !args.command.trim()) throw Error('command is required')
       if (config.modeError) throw Error(config.modeError)
-      if (!isBuiltinCommand(args.command, { language: args.language || 'auto' })) {
-        return { matched: false, result: 'Not a built-in command.', notes: [], marks: [] }
-      }
+      const language = args.language || 'auto'
+      const owner = exec.agent?.session ?? exec.agent ?? null
       const commandSignal = exec.signal ?? new AbortController().signal
       if (commandSignal.aborted) throw Error('Cancelled by user.')
       let out
       const acquired = await withDesktopLock(async () => {
         if (commandSignal.aborted) throw Error('Cancelled by user.')
+        const current = owner == null ? null : pendings.get(owner)
+        const prior = current && current.driver === driver && !driver?.cancelled ? current : null
+        if (current && !prior) clearPending(owner)
+        const builtin = isBuiltinCommand(args.command, { language })
+        if (!builtin && !prior?.local?.peek(args.command, language)) {
+          out = { matched: false }
+          return
+        }
+        // The prior snapshot stays in place while the command runs: a denied
+        // approval or a rejected command leaves it usable until its 20 s timer.
         // Resolve the helper only after taking the desktop lock: a previous
         // owner may have restarted or aborted the driver while this call waited.
         const { driver: drv, bounds: b } = await ensureDriver()
@@ -537,8 +565,38 @@ export function apply(ctx) {
             disabled: !config.browser.enabled,
             log: (entry) => appendDiag(join(config.dataDir, 'live.log'), entry),
           })
-          const engine = new Engine({ driver: drv, guard, signal: commandSignal, platform: process.platform, dataDir: config.dataDir, mode: config.mode, browser: browserLane })
-          out = await engine.exclusive(() => engine.runCommand(args.command, { language: args.language || 'auto' }))
+          const engine = new Engine({ driver: drv, guard, signal: commandSignal, platform: process.platform, dataDir: config.dataDir, mode: config.mode, browser: browserLane, overlay })
+          if (prior?.driver === drv) {
+            if (!builtin && prior.local) engine.local = prior.local
+            if (prior.numbers && CLICK_NUMBER_RE.test(args.command.trim())) {
+              guard.numbers = prior.numbers
+              guard.observation = prior.observation
+              guard.obsSeq = prior.observation.seq
+            }
+          }
+          try {
+            out = await engine.exclusive(() => engine.runCommand(args.command, { language }))
+          } catch (e) {
+            // Keep the prior entry only when nothing reached perform(): a denied
+            // approval / rejected number can be retried against the same snapshot,
+            // but a failure after input was dispatched must force a fresh
+            // observation instead of replaying the action within the TTL.
+            if (commandSignal.aborted || disposed || engine.actionStarted) clearPending(owner)
+            throw e
+          }
+          if (owner != null) {
+            clearPending(owner)
+            if (!disposed && !commandSignal.aborted && (guard.numbers || engine.local.previous)) {
+              const entry = {
+                driver: drv, local: engine.local.previous ? engine.local : null,
+                numbers: guard.numbers, observation: guard.numbers ? guard.observation : null,
+              }
+              entry.timer = setTimeout(() => {
+                if (pendings.get(owner) === entry) clearPending(owner)
+              }, 20000).unref()
+              pendings.set(owner, entry)
+            }
+          }
         } finally {
           try { offDriverAbort() } catch {}
           try { browserLane?.close() } catch {}
@@ -579,6 +637,17 @@ export function apply(ctx) {
         error: { type: 'string' },
         rounds: { type: 'number' },
         elapsedMs: { type: 'number' },
+        stats: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            frames: { type: 'number' },
+            reused: { type: 'number' },
+            requestImages: { type: 'number' },
+            tokens: { type: 'number' },
+            usageRounds: { type: 'number' },
+          },
+        },
         notes: { type: 'array', items: { type: 'string' } },
         log: {
           type: 'array',
@@ -834,13 +903,16 @@ export function apply(ctx) {
                     },
                   })
                 : client.stream(opts)
-              for await (const chunk of stream) { started = true; yield chunk }
+              for await (const chunk of abortableRelay(stream, opts.signal)) { started = true; yield chunk }
               return
             } catch (err) {
               if (started || opts.signal?.aborted) throw err
               if (err?.retryWithDsh === false) throw err
               if (attempt === 1) {
-                yield* llm.stream(dshOptions)
+                for await (const chunk of abortableRelay(llm.stream(dshOptions), opts.signal)) {
+                  started = true
+                  yield chunk
+                }
                 return
               }
             }
@@ -867,6 +939,7 @@ export function apply(ctx) {
           }
           // Start/rebind the helper only after taking the global desktop lock
           // and finishing all route/model checks above.
+          clearAllPending()
           const got = await ensureDriver()
           drv = got.driver
           b = got.bounds
@@ -1071,6 +1144,7 @@ export function apply(ctx) {
     if (ctx && 'effect' in ctx && typeof ctx.effect === 'function') {
       ctx.effect(() => () => {
         disposed = true
+        clearAllPending()
         driverGeneration++
         if (prewarmTimer) clearTimeout(prewarmTimer)
         try { activeTakeover?.stop() } catch {}
@@ -1088,7 +1162,8 @@ export function apply(ctx) {
         prewarmTimer = setTimeout(() => {
           withDesktopLock(async () => {
             if (disposed) return
-            await ensureDriver()
+            const { driver: drv } = await ensureDriver()
+            if (!disposed) await drv.call('warm').catch(() => {})
           }).catch(() => {})
         }, 800)
         prewarmTimer.unref?.()

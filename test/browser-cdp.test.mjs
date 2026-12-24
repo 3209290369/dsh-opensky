@@ -48,6 +48,11 @@ function makeFakeCdp({ elements, text = '你好 世界', password = false, focus
           value = focus
         } else if (expr.includes('document.body')) {
           value = text
+        } else if (expr.includes('window.addEventListener') && expr.includes('__dshOpenskyKeyGuard')) {
+          const id = /const id = "([^"]+)"/.exec(expr)?.[1]
+          value = password ? { sensitive: true } : { sensitive: false, guardId: id }
+        } else if (expr.includes('const store = window.__dshOpenskyKeyGuard')) {
+          value = { blocked: null }
         } else if (expr.includes('document.activeElement')) {
           value = password ? { sensitive: true } : { ok: true }
         } else if (expr.includes('const type = (el.type')) {
@@ -258,6 +263,36 @@ test('browser-cdp: same-title tabs prefer the visible one', async () => {
   assert.deepEqual(opened, ['ws://hidden', 'ws://visible'])
 })
 
+test('browser-cdp: a single title-substring candidate that is hidden is rejected', async () => {
+  const fg = { ...fgChrome, hwnd: '101', rect: [0, 0, 1200, 900] }
+  const pages = [
+    { id: 'page-hidden', type: 'page', title: '豆包', url: 'https://www.doubao.com/', webSocketDebuggerUrl: 'ws://hidden' },
+  ]
+  let opened = 0
+  const browser = new BrowserCDP({
+    disabled: false, now: () => 100000,
+    fetchImpl: async () => ({ ok: true, async json() { return pages } }),
+    openSocket: async () => {
+      opened++
+      return {
+        onmessage: null, onclose: null, onerror: null, closed: false,
+        send(raw) {
+          const msg = JSON.parse(raw)
+          queueMicrotask(() => {
+            if (this.closed) return
+            this.onmessage?.({ data: JSON.stringify({ id: msg.id, result: { result: { type: 'object', value: { sx: 0, sy: 0, ow: 1200, oh: 900, vis: 'hidden' } } } }) })
+          })
+        },
+        close() { this.closed = true; this.onclose?.() },
+      }
+    },
+    log: () => {},
+  })
+  assert.equal(await browser.attachForForeground(fg), null)
+  assert.equal(opened, 1)
+  assert.equal(browser.active, false)
+})
+
 test('browser-cdp: ambiguous same-title candidates fail closed without foreground geometry', async () => {
   const fg = { ...fgChrome, hwnd: '101' }
   delete fg.rect
@@ -370,7 +405,14 @@ test('browser-cdp: repeated pressShortcut re-checks the active field before each
   const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
   await browser.observe(fgChrome, { observationId: 'obs_repeat' })
   let probes = 0
-  browser.rawEvaluate = async () => ({ sensitive: ++probes > 1 })
+  browser.rawEvaluate = async (expr) => {
+    if (expr.includes('window.addEventListener')) {
+      probes++
+      const id = /const id = "([^"]+)"/.exec(expr)?.[1]
+      return { sensitive: probes > 1, guardId: id }
+    }
+    return { blocked: null }
+  }
   const refusal = await browser.pressShortcut('a', { repeat: 2 }).then(() => null, (e) => e)
   assert.ok(refusal, 'focus moving into a password field between repeats must refuse the second key')
   assert.match(refusal.message, /password field is protected/)
@@ -378,7 +420,31 @@ test('browser-cdp: repeated pressShortcut re-checks the active field before each
   assert.equal(fake.methods.filter((m) => m.method === 'Input.dispatchKeyEvent').length, 2, 'only the first press may dispatch keyDown/keyUp')
 })
 
-test('browser-cdp: _focusRef does not select or clear when focus fails', async () => {
+test('browser-cdp: missing page key guard state after dispatch is treated as ambiguous', async () => {
+  const fake = makeFakeCdp()
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  await browser.observe(fgChrome, { observationId: 'obs_guard_gone' })
+  let statusExpr = ''
+  browser.rawEvaluate = async (expr) => {
+    if (expr.includes('window.addEventListener')) {
+      const id = /const id = "([^"]+)"/.exec(expr)?.[1]
+      return { sensitive: false, guardId: id }
+    }
+    if (expr.includes('const store = window.__dshOpenskyKeyGuard')) {
+      statusExpr = expr
+      return null
+    }
+    return { ok: true }
+  }
+  const err = await browser.pressShortcut('a').then(() => null, (e) => e)
+  assert.ok(err, 'missing guard state must not be reported as a verified key press')
+  assert.equal(err.ambiguousInput, true)
+  assert.match(err.message, /Could not verify the page key guard/)
+  assert.match(statusExpr, /if \(!st \|\| typeof st !== 'object'\) return null/)
+  assert.equal(new Function('window', `return ${statusExpr}`)({}), null, 'a missing guard record must not look like a clean unblocked status')
+})
+
+test('browser-cdp: ref typing does not select or clear when focus fails', async () => {
   let value = '123'
   let selects = 0
   let clears = 0
@@ -413,8 +479,9 @@ test('browser-cdp: _focusRef does not select or clear when focus fails', async (
     undefined,
   )
   const browser = Object.create(BrowserCDP.prototype)
+  browser.resolveRef = () => ({})
   browser.rawEvaluate = async (expr) => run(expr)
-  await assert.rejects(() => browser._focusRef('b1_1'), /could not be focused/)
+  await assert.rejects(() => browser.typeRef('b1_1', '42'), /could not be focused/)
   assert.equal(value, '123', 'failed focus must not clear the field value')
   assert.equal(selects, 0, 'failed focus must not call select()')
   assert.equal(clears, 0, 'failed focus must not write the value')
@@ -475,10 +542,10 @@ test('browser-cdp: text-type sensitive fields (OTP / shown password) are detecte
   assert.equal(page.elements[0].value, '', 'sensitive value must be cleared in DOM observation')
   assert.equal(page.elements[0].name, '[password field]', 'sensitive label must not leak')
 
-  await browser._focusRef('b1_1').catch(() => {})
+  await browser.typeRef('b1_1', 'x', { screenObsId: 'obs_otp' }).catch(() => {})
   const focusExpr = fake.methods.filter((m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('data-dsh-ref') && String(m.params?.expression || '').includes('querySelector')).pop()?.params.expression
-  assert.equal(run(focusExpr).sensitive, true, 'ref focus must refuse a sensitive text field before selecting/clearing')
-  assert.equal(el.value, '123456', 'sensitive field value must not be modified by the focus refusal')
+  assert.equal(run(focusExpr).sensitive, true, 'ref typing must refuse a sensitive text field before modifying it')
+  assert.equal(el.value, '123456', 'sensitive field value must not be modified by the refusal')
 
   await browser.typeActive('654321')
   const activeExpr = fake.methods.filter((m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('document.activeElement')).pop()?.params.expression
@@ -565,15 +632,16 @@ test('browser-cdp: external label text and user_pw-style names mark text inputs 
   })()
 })
 
-test('browser-cdp: _focusRef clears value when input.select() is unsupported', async () => {
+test('browser-cdp: typeRef clears inputs whose select() is unsupported without relying on select', async () => {
   const attrs = { 'aria-label': '数量', role: '' }
+  let selected = 0
   const el = {
     tagName: 'INPUT', type: 'number', isConnected: true, isContentEditable: false, value: '42',
     getAttribute(n) { return Object.hasOwn(attrs, n) ? attrs[n] : null },
     setAttribute(n, v) { attrs[n] = String(v) },
     getBoundingClientRect() { return { left: 10, top: 10, right: 110, bottom: 40, width: 100, height: 30 } },
     scrollIntoView() {}, focus() {},
-    select() { throw Error('InvalidStateError') },
+    select() { selected++; throw Error('InvalidStateError') },
     dispatchEvent() { return true },
   }
   const doc = {
@@ -588,15 +656,16 @@ test('browser-cdp: _focusRef clears value when input.select() is unsupported', a
   const fake = makeFakeCdp()
   const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
   await browser.observe(fgChrome, { observationId: 'obs_num' })
-  await browser._focusRef('b1_1').catch(() => {})
+  await browser.typeRef('b1_1', '', { screenObsId: 'obs_num' })
   const focusExpr = fake.methods.filter((m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('data-dsh-ref') && String(m.params?.expression || '').includes('querySelector')).pop()?.params.expression
   const res = run(focusExpr)
   assert.equal(res.ok, true)
-  assert.equal(res.cleared, true)
-  assert.equal(el.value, '', 'unsupported select() must still clear the value before typing')
+  assert.equal(res.inserted, true)
+  assert.equal(el.value, '', 'empty typeRef must clear the value without select()')
+  assert.equal(selected, 0)
 })
 
-test('browser-cdp: _focusRef rejects non-text input types such as checkbox without mutating them', async () => {
+test('browser-cdp: typeRef rejects non-text inputs such as checkbox without mutating them', async () => {
   const attrs = { 'aria-label': '同意', role: '' }
   let focused = 0
   let dispatched = 0
@@ -620,7 +689,7 @@ test('browser-cdp: _focusRef rejects non-text input types such as checkbox witho
   const fake = makeFakeCdp()
   const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
   await browser.observe(fgChrome, { observationId: 'obs_checkbox' })
-  await browser._focusRef('b1_1').catch(() => {})
+  await browser.typeRef('b1_1', 'x', { screenObsId: 'obs_checkbox' }).catch(() => {})
   const focusExpr = fake.methods.filter((m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('data-dsh-ref') && String(m.params?.expression || '').includes('querySelector')).pop()?.params.expression
   const res = run(focusExpr)
   assert.equal(res.ok, true)
@@ -633,7 +702,7 @@ test('browser-cdp: _focusRef rejects non-text input types such as checkbox witho
 test('browser-cdp: clear-value fallback writes through the native value setter for framework-controlled inputs', () => {
   const src = readFileSync(new URL('../browser-cdp.js', import.meta.url), 'utf8')
   assert.match(src, /Object\.getOwnPropertyDescriptor\(proto, 'value'\)/)
-  assert.match(src, /desc\.set\.call\(el, ''\)/)
+  assert.match(src, /desc\.set\.call\(el, value\)/)
   assert.match(src, /typeof HTMLInputElement !== 'undefined'/)
 })
 
@@ -811,6 +880,187 @@ test('openWebSocket rejects promptly when the raw fallback socket closes before 
   }
 })
 
+test('openWebSocket rejects a 101 upgrade with an invalid Sec-WebSocket-Accept', async () => {
+  const prev = globalThis.WebSocket
+  globalThis.WebSocket = undefined
+  const server = net.createServer((socket) => {
+    socket.once('data', () => {
+      socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong-accept\r\n\r\n')
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  try {
+    const opened = openWebSocket(`ws://127.0.0.1:${port}/devtools/page/x`, 2000)
+    await assert.rejects(opened, /invalid Sec-WebSocket-Accept/)
+  } finally {
+    globalThis.WebSocket = prev
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test('openWebSocket rejects oversized control frames instead of buffering or echoing them', async () => {
+  const prev = globalThis.WebSocket
+  globalThis.WebSocket = undefined
+  const { createHash } = await import('node:crypto')
+  const server = net.createServer((socket) => {
+    socket.once('data', (chunk) => {
+      const m = /Sec-WebSocket-Key:\s*([^\r\n]+)/i.exec(String(chunk))
+      const key = m ? m[1].trim() : ''
+      const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      )
+      // Valid handshake, then an RFC-invalid 130-byte ping control frame.
+      setTimeout(() => {
+        const frame = Buffer.alloc(4 + 130)
+        frame[0] = 0x89 // FIN + ping
+        frame[1] = 126
+        frame.writeUInt16BE(130, 2)
+        try { socket.write(frame) } catch {}
+      }, 20)
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  try {
+    const facade = await openWebSocket(`ws://127.0.0.1:${port}/devtools/page/x`, 2000)
+    const err = await new Promise((resolve) => {
+      facade.onerror = (e) => resolve(e)
+      facade.onclose = () => resolve(null)
+      setTimeout(() => resolve(null), 500)
+    })
+    assert.ok(err, 'oversized control frame must surface a protocol error')
+    assert.match(err.message, /control frame/i)
+  } finally {
+    globalThis.WebSocket = prev
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test('openWebSocket reassembles a single frame split across TCP chunks before parsing', async () => {
+  const prev = globalThis.WebSocket
+  globalThis.WebSocket = undefined
+  const { createHash } = await import('node:crypto')
+  const payload = JSON.stringify({ id: 1, result: { ok: 'x'.repeat(320) } })
+  const body = Buffer.from(payload)
+  const header = Buffer.from([0x81, 126, body.length >> 8, body.length & 0xff])
+  const frame = Buffer.concat([header, body])
+  const server = net.createServer((socket) => {
+    socket.once('data', (chunk) => {
+      const m = /Sec-WebSocket-Key:\s*([^\r\n]+)/i.exec(String(chunk))
+      const key = m ? m[1].trim() : ''
+      const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      )
+      setTimeout(() => {
+        try {
+          socket.write(frame.subarray(0, 10))
+          setTimeout(() => { try { socket.write(frame.subarray(10)) } catch {} }, 40)
+        } catch {}
+      }, 20)
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  try {
+    const facade = await openWebSocket(`ws://127.0.0.1:${port}/devtools/page/x`, 2000)
+    const messages = []
+    const errors = []
+    await new Promise((resolve) => {
+      let timer = null
+      facade.onmessage = (ev) => {
+        messages.push(ev.data)
+        clearTimeout(timer)
+        timer = setTimeout(resolve, 60)
+      }
+      facade.onerror = (e) => { errors.push(e); resolve() }
+      setTimeout(resolve, 600)
+    })
+    assert.equal(errors.length, 0, 'a valid frame split across TCP chunks must not surface an error')
+    assert.deepEqual(messages, [payload], 'the complete payload must be delivered once')
+    facade.close()
+  } finally {
+    globalThis.WebSocket = prev
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test('openWebSocket fails closed on masked frames and invalid continuation sequences', async () => {
+  const prev = globalThis.WebSocket
+  globalThis.WebSocket = undefined
+  const { createHash } = await import('node:crypto')
+  const serveFrames = (buildFrames) => net.createServer((socket) => {
+    socket.once('data', (chunk) => {
+      const m = /Sec-WebSocket-Key:\s*([^\r\n]+)/i.exec(String(chunk))
+      const key = m ? m[1].trim() : ''
+      const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      )
+      setTimeout(() => { try { socket.write(buildFrames()) } catch {} }, 20)
+    })
+  })
+  const expectProtocolError = async (buildFrames, pattern) => {
+    const server = serveFrames(buildFrames)
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+    try {
+      const facade = await openWebSocket(`ws://127.0.0.1:${port}/devtools/page/x`, 2000)
+      const err = await new Promise((resolve) => {
+        facade.onerror = (e) => resolve(e)
+        facade.onclose = () => resolve(null)
+        setTimeout(() => resolve(null), 500)
+      })
+      assert.ok(err, 'invalid frame must surface a protocol error')
+      assert.match(err.message, pattern)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  }
+  try {
+    // Server frames must be unmasked (RFC 6455 section 5.1).
+    await expectProtocolError(
+      () => Buffer.from([0x81, 0x82, 0x01, 0x02, 0x03, 0x04, 0x28, 0x55]),
+      /Masked CDP WebSocket frame/,
+    )
+    // Continuation without an open fragmented message.
+    await expectProtocolError(
+      () => Buffer.from([0x80, 0x02, 0x7b, 0x7d]),
+      /Unexpected CDP WebSocket continuation frame/,
+    )
+    // A new data frame while a fragmented message is still open.
+    await expectProtocolError(
+      () => Buffer.concat([Buffer.from([0x01, 0x02, 0x7b, 0x22]), Buffer.from([0x81, 0x01, 0x7d])]),
+      /data frame while fragmented/,
+    )
+
+    // Normal fragmented text messages still assemble correctly.
+    const server = serveFrames(() => Buffer.concat([
+      Buffer.from([0x01, 0x02, 0x7b, 0x22]), Buffer.from([0x80, 0x01, 0x7d]),
+    ]))
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+    try {
+      const facade = await openWebSocket(`ws://127.0.0.1:${port}/devtools/page/x`, 2000)
+      const data = await new Promise((resolve) => {
+        facade.onmessage = (ev) => resolve(ev.data)
+        setTimeout(() => resolve(null), 500)
+      })
+      assert.equal(data, '{"}')
+      facade.close()
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  } finally {
+    globalThis.WebSocket = prev
+  }
+})
+
 test('browser-cdp: a failed fresh observation invalidates the old DOM snapshot', async () => {
   const fake = makeFakeCdp()
   const browser = new BrowserCDP({
@@ -880,10 +1130,15 @@ test('browser-cdp: password-word buttons stay normal controls instead of sensiti
     querySelectorAll(sel) { return String(sel) === '[data-dsh-ref]' ? [] : [el] },
     getElementById() { return null }, activeElement: el, title: 'Login', body: { innerText: 'Show password' },
   }
+  const win = {
+    addEventListener() {},
+    removeEventListener() {},
+  }
   const run = (expr) => new Function(
-    'document', 'getComputedStyle', 'innerWidth', 'innerHeight', 'devicePixelRatio', 'scrollX', 'scrollY', 'location',
+    'window', 'document', 'getComputedStyle', 'innerWidth', 'innerHeight', 'devicePixelRatio', 'scrollX', 'scrollY', 'location',
+    'setTimeout', 'clearTimeout',
     `return ${expr}`,
-  )(doc, () => ({ display: 'block', visibility: 'visible', opacity: '1' }), 1000, 800, 1, 0, 0, { href: 'https://example.com/' })
+  )(win, doc, () => ({ display: 'block', visibility: 'visible', opacity: '1' }), 1000, 800, 1, 0, 0, { href: 'https://example.com/' }, setTimeout, clearTimeout)
   const fake = makeFakeCdp()
   const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
   await browser.observe(fgChrome, { observationId: 'obs_btn' })

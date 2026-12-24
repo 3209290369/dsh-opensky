@@ -240,20 +240,28 @@ export function toOpenAIMessages(messages, imageData) {
 
 const FINISH_KINDS = { tool_calls: 'tool-calls', function_call: 'tool-calls', stop: 'stop', length: 'max-tokens', content_filter: 'error' }
 
-// Yield complete `data:` payloads from an SSE response. Handles standard
-// multi-line `data:` events, flushes a final line that has no trailing newline,
-// and never lets one malformed/keepalive data line poison a later standalone
-// JSON event on gateways that omit blank lines between events.
-export async function* sseData(res, onFirstByte) {
+const SSE_DONE = Symbol('sse-done')
+const MAX_SSE_BUFFER = 1024 * 1024
+
+// Shared SSE line parser. Raw mode preserves string payloads for sseData()'s
+// public/test contract; parsed mode parses each complete JSON event once so
+// streaming consumers do not parse the same payload a second time.
+async function* sseStream(res, onFirstByte, parseJson) {
   let buf = ''
   let pendingData = ''
   let first = true
   let done = false
+  const tooLarge = (len) => {
+    const err = Error(`SSE response line is too large (${len} > ${MAX_SSE_BUFFER} bytes)`)
+    err.code = 'SSE_LINE_TOO_LARGE'
+    return err
+  }
   const consume = function* (final) {
     if (final) buf += '\n'
     let nl
     while ((nl = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, nl).trim()
+      if (line.length > MAX_SSE_BUFFER) throw tooLarge(line.length)
       buf = buf.slice(nl + 1)
       if (!line) { pendingData = ''; continue }
       if (!line.startsWith('data:')) continue
@@ -262,12 +270,12 @@ export async function* sseData(res, onFirstByte) {
       // `[DONE]` is the terminal SSE event. Some gateways keep the HTTP
       // connection open after sending it, so stop reading instead of waiting
       // for EOF (which would hang the live loop until its timeout).
-      if (data === '[DONE]') { pendingData = ''; done = true; yield data; return }
+      if (data === '[DONE]') { pendingData = ''; done = true; yield parseJson ? SSE_DONE : data; return }
       const payload = pendingData ? pendingData + '\n' + data : data
       try {
-        JSON.parse(payload)
+        const parsed = JSON.parse(payload)
         pendingData = ''
-        yield payload
+        yield parseJson ? parsed : payload
         continue
       } catch {}
       // If previous (possibly partial/keepalive) data does not combine with
@@ -275,9 +283,9 @@ export async function* sseData(res, onFirstByte) {
       // pending fragment instead of poisoning every later event.
       if (pendingData) {
         try {
-          JSON.parse(data)
+          const parsed = JSON.parse(data)
           pendingData = ''
-          yield data
+          yield parseJson ? parsed : data
           continue
         } catch {}
       }
@@ -288,10 +296,25 @@ export async function* sseData(res, onFirstByte) {
   for await (const piece of res) {
     if (first) { first = false; onFirstByte?.() }
     buf += piece
-    yield* consume(false)
-    if (done) return
+    if (buf.indexOf('\n') >= 0) {
+      yield* consume(false)
+      if (done) return
+    }
+    if (buf.length > MAX_SSE_BUFFER) throw tooLarge(buf.length)
   }
   if (!done) yield* consume(true)
+}
+
+// Yield complete `data:` payloads from an SSE response. Handles standard
+// multi-line `data:` events, flushes a final line that has no trailing newline,
+// and never lets one malformed/keepalive data line poison a later standalone
+// JSON event on gateways that omit blank lines between events.
+export function sseData(res, onFirstByte) {
+  return sseStream(res, onFirstByte, false)
+}
+
+function sseJson(res, onFirstByte) {
+  return sseStream(res, onFirstByte, true)
 }
 
 /**
@@ -379,10 +402,8 @@ export class FastOpenAIClient {
         usedToolIndices.add(i)
         return i
       }
-      for await (const data of sseData(res, onFirstByte)) {
-        if (data === '[DONE]') { yield { type: 'done' }; continue }
-        let json
-        try { json = JSON.parse(data) } catch { continue }
+      for await (const json of sseJson(res, onFirstByte)) {
+        if (json === SSE_DONE) { yield { type: 'done' }; continue }
         if (json.error) throw new Error(json.error.message || JSON.stringify(json.error).slice(0, 300))
         if (json.usage) yield { type: 'usage', usage: json.usage }
         const choice = json.choices?.[0]
@@ -681,10 +702,8 @@ export class GoogleGenerativeAIClient {
     }
     let toolSeq = 0
     try {
-      for await (const data of sseData(res, onFirstByte)) {
-        if (data === '[DONE]') { yield { type: 'done' }; continue }
-        let json
-        try { json = JSON.parse(data) } catch { continue }
+      for await (const json of sseJson(res, onFirstByte)) {
+        if (json === SSE_DONE) { yield { type: 'done' }; continue }
         if (json.usageMetadata) yield { type: 'usage', usage: json.usageMetadata }
         if (json.error) {
           const err = new Error(json.error.message || JSON.stringify(json.error).slice(0, 300))
@@ -1009,10 +1028,8 @@ export class ResponsesClient {
       return tb
     }
     try {
-      for await (const data of sseData(res)) {
-        if (data === '[DONE]') continue
-        let ev
-        try { ev = JSON.parse(data) } catch { continue }
+      for await (const ev of sseJson(res)) {
+        if (ev === SSE_DONE) continue
         const type = ev.type
           if (sawTerminal && (type === 'response.completed' || type === 'response.incomplete' ||
             type?.startsWith('response.output_') || type?.startsWith('response.function_call_arguments.'))) {
@@ -1103,6 +1120,50 @@ export class ResponsesClient {
 }
 
 /**
+ * Relay an external model stream through an abort race. This keeps the relay's
+ * own cleanup prompt even when an adapter ignores `signal` and its async
+ * generator is suspended on an unresolved await. The underlying iterator's
+ * return() is called without awaiting; a non-compliant generator cannot be
+ * force-interrupted inside JavaScript, but it no longer holds this relay open.
+ */
+export async function* abortableRelay(stream, signal) {
+  const iterator = stream?.[Symbol.asyncIterator]
+    ? stream[Symbol.asyncIterator]()
+    : stream?.[Symbol.iterator]?.()
+  if (!iterator || typeof iterator.next !== 'function') throw Error('The model stream is not iterable.')
+  let rejectAbort = null
+  const abortPending = new Promise((_, reject) => { rejectAbort = reject })
+  abortPending.catch(() => {})
+  const onAbort = () => {
+    try { rejectAbort?.(signal?.reason ?? Error('aborted')) } catch {}
+  }
+  if (signal) {
+    if (signal.aborted) onAbort()
+    else signal.addEventListener('abort', onAbort, { once: true })
+  }
+  let completed = false
+  try {
+    for (;;) {
+      if (signal?.aborted) throw signal.reason ?? Error('aborted')
+      const pending = Promise.resolve(iterator.next())
+      pending.catch(() => {})
+      const step = signal ? await Promise.race([pending, abortPending]) : await pending
+      if (signal?.aborted) throw signal.reason ?? Error('aborted')
+      if (step?.done) { completed = true; return }
+      yield step?.value
+    }
+  } finally {
+    if (signal) signal.removeEventListener('abort', onAbort)
+    if (!completed) {
+      try {
+        const result = iterator.return?.()
+        if (result && typeof result.catch === 'function') result.catch(() => {})
+      } catch {}
+    }
+  }
+}
+
+/**
  * Hedge a direct stream against gateway stalls.
  *
  * The primary stream starts immediately. If it emits nothing within hedgeMs
@@ -1145,11 +1206,35 @@ export async function* hedgedStream({ options, primary, alternate = null, altern
     }
   }
   const opened = []
+  let rejectSourceAbort = null
+  const sourceAbort = new Promise((_, reject) => { rejectSourceAbort = reject })
+  sourceAbort.catch(() => {})
+  const onSourceAbort = () => {
+    try { rejectSourceAbort?.(source?.reason ?? Error('aborted')) } catch {}
+  }
+  if (source) {
+    if (source.aborted) onSourceAbort()
+    else source.addEventListener('abort', onSourceAbort, { once: true })
+  }
+  const wait = (pending) => source ? Promise.race([pending, sourceAbort]) : pending
+  const detachSourceAbort = () => {
+    try { source?.removeEventListener?.('abort', onSourceAbort) } catch {}
+  }
   const open = (cand, kind) => {
     const { ac, cleanup } = makeSignal()
-    const o = { ...options, provider: cand.provider, model: cand.model, signal: ac.signal }
-    if (cand.reasoningEffort !== undefined) o.reasoningEffort = cand.reasoningEffort
-    const it = cand.client.stream(o)[Symbol.asyncIterator]()
+    let it
+    try {
+      const o = { ...options, provider: cand.provider, model: cand.model, signal: ac.signal }
+      if (cand.reasoningEffort !== undefined) o.reasoningEffort = cand.reasoningEffort
+      it = cand.client.stream(o)[Symbol.asyncIterator]()
+    } catch (e) {
+      // The stream never opened, so this entry will not be in `opened` when
+      // the generator's finally block runs. Detach the source abort listener
+      // here or it leaks until the caller's signal aborts.
+      try { ac.abort(e) } catch {}
+      cleanup()
+      throw e
+    }
     const entry = { ac, cleanup, it, kind, name: `${cand.provider}/${cand.model}`, provider: cand.provider, model: cand.model, closed: false }
     opened.push(entry)
     return entry
@@ -1176,6 +1261,7 @@ export async function* hedgedStream({ options, primary, alternate = null, altern
   let first = null
   let second = null
   try {
+    throwIfAborted()
     first = open(primary, 'primary')
     let pending = advance(first)
     if (hedgeMs > 0) {
@@ -1184,11 +1270,15 @@ export async function* hedgedStream({ options, primary, alternate = null, altern
         hedgeTimer = setTimeout(() => { hedgeTimer = null; resolve({ timedOut: true }) }, hedgeMs)
         hedgeTimer.unref?.()
       })
-      const raced = await Promise.race([
-        pending.then((r) => ({ timedOut: false, r })),
-        timeout,
-      ])
-      if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null }
+      let raced
+      try {
+        raced = await wait(Promise.race([
+          pending.then((r) => ({ timedOut: false, r })),
+          timeout,
+        ]))
+      } finally {
+        if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null }
+      }
       if (!raced.timedOut) {
         // Primary produced its first event in time: commit to it.
         if (raced.r.error) throw raced.r.error
@@ -1205,27 +1295,46 @@ export async function* hedgedStream({ options, primary, alternate = null, altern
           : alternate ? [alternate] : []
         let nextAlt = 0
         const openNext = () => {
-          let cand = primary
-          let kind = 'retry'
-          if (nextAlt < candidates.length) {
-            cand = candidates[nextAlt]
-            kind = 'alternate'
-            nextAlt++
+          for (;;) {
+            let cand = primary
+            let kind = 'retry'
+            if (nextAlt < candidates.length) {
+              cand = candidates[nextAlt]
+              kind = 'alternate'
+              nextAlt++
+            } else if (nextAlt > 0) {
+              return null
+            }
+            try {
+              const entry = open(cand, kind)
+              try { onHedge?.({ afterMs: hedgeMs, primary: first.name, hedge: entry.name, kind: entry.kind }) } catch {}
+              return entry
+            } catch (e) {
+              if (kind === 'alternate') {
+                try {
+                  onHedgeError?.({
+                    name: `${cand.provider}/${cand.model}`,
+                    provider: cand.provider,
+                    model: cand.model,
+                    error: e?.message || String(e),
+                  })
+                } catch {}
+                continue
+              }
+              return null
+            }
           }
-          second = open(cand, kind)
-          try { onHedge?.({ afterMs: hedgeMs, primary: first.name, hedge: second.name, kind: second.kind }) } catch {}
-          return second
         }
-        openNext()
+        second = openNext()
         let firstPending = pending
-        let secondPending = advance(second)
+        let secondPending = second ? advance(second) : NEVER
         let firstAlive = true
-        let secondAlive = true
+        let secondAlive = !!second
         let winner = null
         let lastError = null
         while (!winner) {
           throwIfAborted()
-          const race = await Promise.race([firstPending, secondPending])
+          const race = await wait(Promise.race([firstPending, secondPending]))
           throwIfAborted()
           const isFirst = race.entry === first
           if (race.value == null) {
@@ -1241,9 +1350,15 @@ export async function* hedgedStream({ options, primary, alternate = null, altern
               // Primary may still be pending: keep the race alive with the next
               // configured fallback instead of waiting only on the stalled primary.
               throwIfAborted()
-              openNext()
-              secondPending = advance(second)
-              secondAlive = true
+              const next = openNext()
+              if (next) {
+                second = next
+                secondPending = advance(next)
+                secondAlive = true
+              } else {
+                secondPending = NEVER
+                secondAlive = false
+              }
               continue
             }
             if (!firstAlive && !secondAlive) {
@@ -1262,20 +1377,21 @@ export async function* hedgedStream({ options, primary, alternate = null, altern
         }
       }
     } else {
-      const r = await pending
+      const r = await wait(pending)
       if (r.error) throw r.error
       if (r.done) return
       yield r.value
       pending = advance(first)
     }
     for (;;) {
-      const r = await pending
+      const r = await wait(pending)
       if (r.error) throw r.error
       if (r.done) break
       yield r.value
       pending = advance(r.entry)
     }
   } finally {
+    detachSourceAbort()
     for (const e of opened) close(e)
   }
 }
