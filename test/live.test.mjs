@@ -1,11 +1,13 @@
 // Unit tests for the Opensky-style live runner (live.js) with fake llm / engine / driver.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { LiveRunner, desktopDeclaration, formatStepResults, extractGoalConstraints } from '../live.js'
 import { AppShortcutCache } from '../app-shortcuts.js'
+import { ShortcutRegistry } from '../runtime/shortcut-registry.js'
+import { autoOmitUnchanged, nextAutoOmitStreak, MAX_AUTO_OMIT_STREAK } from '../runtime/live-shot-policy.js'
 
 const ROUTE = { provider: 'deepseek', model: 'deepseek-v4', reasoningEffort: 'high' }
 
@@ -424,6 +426,8 @@ test('desktopDeclaration schema matches the nested tool contract', () => {
   assert.equal(desktopDeclaration.name, 'desktop')
   assert.deepEqual(desktopDeclaration.parameters.required, ['steps'])
   assert.deepEqual(desktopDeclaration.parameters.properties.steps.items.required, ['action', 'effect'])
+  assert.match(desktopDeclaration.description, /Batch ALL predictable actions/)
+  assert.match(desktopDeclaration.parameters.properties.steps.description, /Prefer putting ALL known steps/)
 })
 
 test('formatStepResults merges notes and marks', () => {
@@ -512,6 +516,7 @@ test('live.log records progress without retaining the goal, reasoning or raw arg
         yield { type: 'reasoning-delta', index: 0, text: 'thinking about it' }
         yield { type: 'block-start', index: 1, blockType: 'tool-call' }
         yield { type: 'tool-call-delta', index: 1, id: 'c1', name: 'desktop', argumentsDelta: '{"steps":[{"action":"click","x":1,"y":2,"effect":"none"}]}' }
+        yield { type: 'usage', usage: { input_tokens: 10, completion_tokens: 5 } }
         yield { type: 'finish', reason: { kind: 'tool-calls' } }
       })()
     },
@@ -523,10 +528,18 @@ test('live.log records progress without retaining the goal, reasoning or raw arg
   const lines = readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
   const model = lines.find((l) => l.type === 'round-model')
   assert.equal(model.reasoningLen, 'thinking about it'.length)
+  assert.equal(model.tokens, 15)
+  assert.equal(model.inputTokens, 10)
+  assert.equal(model.outputTokens, 5)
+  assert.equal(model.images, 1)
   assert.doesNotMatch(JSON.stringify(lines), /thinking about it|a private task|"args"|Clicked/)
   const receipt = lines.find(l => l.type === 'round-actions')
   assert.deepEqual(receipt.actions, [['click']])
   assert.equal(receipt.results[0].status, 'returned')
+  assert.equal(receipt.perf.calls, 1)
+  for (const key of ['callMs', 'stepsMs', 'zoomMs', 'settleMs', 'refreshMs']) {
+    assert.equal(typeof receipt.perf[key], 'number', `round-actions perf.${key} should be numeric`)
+  }
   assert.ok(lines.some((l) => l.type === 'run-end' && l.reason === 'max-rounds'))
 })
 
@@ -701,7 +714,7 @@ test('numbered Set-of-Mark snapshot feeds the same ids into the prompt and contr
   assert.match(firstText, /Numbered controls drawn in blue/)
   assert.match(firstText, /#4 发送 \(160,220\) \[button\]/)
   const toolText = calls[1].messages.find((m) => m.role === 'tool').content[0].text
-  assert.match(toolText, /#4 发送 \(160,220\) \[button\]/)
+  assert.match(toolText, /UIA unchanged: 1 controls \(same IDs as screenshot badges/)
   assert.match(toolText, /click by \{"action":"click","id":N/)
   assert.equal(runs[0][0].id, 4)
 })
@@ -976,7 +989,8 @@ test('live snapshots mint Observation IDs, bind calls to them, and return a fres
   const secondTool = calls[2].messages.filter((m) => m.role === 'tool').at(-1).content[0].text
   assert.match(secondTool, /StaleObservation/)
   assert.match(secondTool, /Observation ID: obs_3_1003/)
-  assert.match(secondTool, /\{e3_1\}/)
+  assert.match(secondTool, /UIA unchanged: 1 controls \(same IDs as screenshot badges/)
+  assert.equal(guard.observation.items[0].token, 'e3_1', 'the fresh observation still mints a new token when unchanged rows are omitted')
   assert.deepEqual(guard.observation.snapshot, {
     width: 1600,
     height: 900,
@@ -1096,6 +1110,178 @@ test('read-only zoom result attaches the enlarged crop without recapturing the f
   assert.equal(toolMsg.content[1].type, 'image')
   assert.equal(toolMsg.content[1].attachment.bytes, 13)
   assert.equal(toolMsg.content.length, 2)
+})
+
+test('screenshot:"none" omits full images while updating the frame, and screenshot:"always" reattaches it on demand', async () => {
+  const calls = []
+  const attachments = fakeAttachments()
+  const driver = fakeDriver()
+  const llm = {
+    stream(options) {
+      calls.push(options)
+      const n = calls.length
+      return (async function* () {
+        if (n === 1) {
+          yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: '{"screenshot":"none","steps":[{"action":"type","text":"2+2","effect":"none"}]}' }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        if (n === 2) {
+          yield { type: 'tool-call-delta', index: 0, id: 'c2', name: 'desktop', argumentsDelta: '{"screenshot":"always","steps":[{"action":"get_state","effect":"none"}]}' }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'text-delta', index: 0, text: '完成' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const runner = new LiveRunner({
+    llm, route: ROUTE, attachments, engine: fakeEngine([]), driver,
+  })
+  const out = await runner.run('输入并检查', {})
+  assert.equal(out.reason, 'done')
+  assert.equal(driver.snaps, 2, 'screenshot:none still refreshes the internal observation frame')
+  assert.equal(attachments.blocks.length, 2, 'on-demand screenshot reuses the captured frame without recapture')
+  const noneTool = calls[1].messages.filter((m) => m.role === 'tool').at(-1)
+  assert.equal(noneTool.content.length, 1, 'tool result text only: no image block')
+  assert.match(noneTool.content[0].text, /Full screenshot omitted for this call \(screenshot:"none"\)/)
+  const noneImages = calls[1].messages.flatMap((m) => Array.isArray(m.content) ? m.content : []).filter((b) => b.type === 'image')
+  assert.equal(noneImages.length, 0, 'next model request drops old and omitted full screenshots')
+  const alwaysTool = calls[2].messages.filter((m) => m.role === 'tool').at(-1)
+  assert.match(alwaysTool.content[0].text, /Read-only; current screenshot attached without a new capture\./)
+  const alwaysImages = alwaysTool.content.filter((b) => b.type === 'image')
+  assert.equal(alwaysImages.length, 1)
+  assert.equal(alwaysImages[0].attachment.attachmentId, 'att-2')
+  const requestImages = calls[2].messages.flatMap((m) => Array.isArray(m.content) ? m.content : []).filter((b) => b.type === 'image')
+  assert.deepEqual(requestImages.map((b) => b.attachment.attachmentId), ['att-2'], 'after an omitted round, only the on-demand frame is kept (no stale initial image)')
+  assert.equal(out.stats.requestImages, 2, 'initial frame request + one on-demand reattach; omitted round contributes none')
+})
+
+test('auto keyframe skips up to three unchanged duplicates in a row, restores on the fourth, and always bypasses skipping', async () => {
+  const calls = []
+  const attachments = fakeAttachments()
+  const driver = {
+    snaps: 0,
+    async snap() { driver.snaps++; return { jpeg: Buffer.from('same-frame') } },
+  }
+  const llm = {
+    stream(options) {
+      calls.push(options)
+      const n = calls.length
+      return (async function* () {
+        if (n <= 5) {
+          const args = n === 5
+            ? '{"screenshot":"always","steps":[{"action":"press","text":"ctrl+c","effect":"none"}]}'
+            : '{"steps":[{"action":"press","text":"ctrl+c","effect":"none"}]}'
+          yield { type: 'tool-call-delta', index: 0, id: `c${n}`, name: 'desktop', argumentsDelta: args }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'text-delta', index: 0, text: '完成' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const runner = new LiveRunner({
+    llm, route: ROUTE, attachments, engine: fakeEngine([]), driver, keepImages: 2,
+  })
+  const out = await runner.run('重复按键', {})
+  assert.equal(out.reason, 'done')
+  assert.equal(driver.snaps, 6, 'every call still takes an internal screenshot')
+  assert.equal(attachments.blocks.length, 1, 'unchanged frames share the initial stored image')
+  const round = (i) => calls[i].messages.filter((m) => m.role === 'tool').at(-1)
+  const imagesIn = (i) => calls[i].messages.flatMap((m) => Array.isArray(m.content) ? m.content : []).filter((b) => b.type === 'image')
+  for (const i of [1, 2, 3]) {
+    assert.equal(round(i).content.length, 1, `round ${i} omits the duplicate image`)
+    assert.match(round(i).content[0].text, new RegExp(`automatic keyframe omitted the duplicate image \\(${i}/${MAX_AUTO_OMIT_STREAK} consecutive unchanged frames skipped\\)`))
+    assert.equal(imagesIn(i).length, 0, `request after omitted round ${i} carries no full image`)
+  }
+  assert.match(round(4).content[0].text, /A fresh screenshot of the screen after those actions is attached\./)
+  assert.deepEqual(round(4).content.filter((b) => b.type === 'image').map((b) => b.attachment.attachmentId), ['att-1'])
+  assert.equal(imagesIn(4).length, 1, 'fourth identical auto call restores the image after a three-frame streak')
+  assert.match(round(5).content[0].text, /A fresh screenshot of the screen after those actions is attached\./)
+  assert.deepEqual(round(5).content.filter((b) => b.type === 'image').map((b) => b.attachment.attachmentId), ['att-1'], 'screenshot:"always" disables automatic skipping')
+  assert.equal(out.stats.requestImages, 3, 'initial frame + restored frame + forced unchanged frame; three skipped rounds contribute none')
+})
+
+test('auto keyframe streak resets when a changed frame arrives and starts again from one on the new image', async () => {
+  const calls = []
+  const attachments = fakeAttachments()
+  const frames = ['A', 'A', 'A', 'B', 'B', 'B']
+  const driver = {
+    snaps: 0,
+    async snap() { driver.snaps++; return { jpeg: Buffer.from(frames[driver.snaps - 1] || 'B') } },
+  }
+  const llm = {
+    stream(options) {
+      calls.push(options)
+      return (async function* () {
+        if (calls.length <= 5) {
+          yield { type: 'tool-call-delta', index: 0, id: `c${calls.length}`, name: 'desktop', argumentsDelta: '{"steps":[{"action":"press","text":"ctrl+c","effect":"none"}]}' }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          return
+        }
+        yield { type: 'text-delta', index: 0, text: '完成' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const runner = new LiveRunner({ llm, route: ROUTE, attachments, engine: fakeEngine([]), driver, keepImages: 2 })
+  const out = await runner.run('先重复再变化', {})
+  assert.equal(out.reason, 'done')
+  const round = (i) => calls[i].messages.filter((m) => m.role === 'tool').at(-1)
+  assert.match(round(1).content[0].text, /\(1\/3 consecutive unchanged frames skipped\)/)
+  assert.match(round(2).content[0].text, /\(2\/3 consecutive unchanged frames skipped\)/)
+  assert.match(round(3).content[0].text, /A fresh screenshot of the screen after those actions is attached\./)
+  assert.deepEqual(round(3).content.filter((b) => b.type === 'image').map((b) => b.attachment.attachmentId), ['att-2'])
+  assert.match(round(4).content[0].text, /\(1\/3 consecutive unchanged frames skipped\)/)
+  assert.match(round(5).content[0].text, /\(2\/3 consecutive unchanged frames skipped\)/)
+  assert.equal(attachments.blocks.length, 2, 'changed frame stored a second image; repeated B frames reuse it')
+  assert.equal(out.stats.requestImages, 2, 'initial A frame and changed B frame only')
+})
+
+test('auto keyframe helper allows a bounded consecutive omit streak and resets on explicit none or other frames', () => {
+  assert.equal(MAX_AUTO_OMIT_STREAK, 3)
+  const prev = { shown: true, ref: 'a', fg: { hwnd: '1', title: 'Calc' } }
+  const next = { ref: 'a', repeatImage: true, fg: { hwnd: '1', title: 'Calc' } }
+  assert.equal(nextAutoOmitStreak(prev, next, { result: 'ok' }), 1)
+  assert.equal(autoOmitUnchanged(prev, next, { result: 'ok' }), true)
+  const omitted = { ...prev, shown: false, imageOmitted: true, imageOmittedReason: 'unchanged', omittedStreak: 1 }
+  assert.equal(nextAutoOmitStreak(omitted, next, {}), 2)
+  assert.equal(nextAutoOmitStreak({ ...omitted, omittedStreak: 2 }, next, {}), 3)
+  assert.equal(nextAutoOmitStreak({ ...omitted, omittedStreak: MAX_AUTO_OMIT_STREAK }, next, {}), 0, 'the fourth consecutive unchanged frame restores the image')
+  assert.equal(nextAutoOmitStreak({ ...prev, shown: false, imageOmitted: true, omittedStreak: 1 }, next, {}), 0, 'explicit screenshot:none does not start an auto streak')
+  assert.equal(nextAutoOmitStreak({ ...omitted, imageOmittedReason: 'none' }, next, {}), 0)
+  for (const [p, n, r] of [
+    [{ ...prev, shown: false }, next, {}],
+    [{ ...prev, imageOmitted: true }, next, {}],
+    [{ ...prev, ref: 'old' }, next, {}],
+    [prev, { ...next, repeatImage: false }, {}],
+    [prev, { ...next, fg: { hwnd: '2', title: 'Calc' } }, {}],
+    [prev, { ...next, fg: { hwnd: '1', title: 'Other' } }, {}],
+    [prev, next, { stale: true }],
+    [prev, next, { interrupted: true }],
+    [prev, next, { reflection: { pause: true } }],
+    [omitted, { ...next, repeatImage: false }, {}],
+    [omitted, next, { stale: true }],
+  ]) assert.equal(autoOmitUnchanged(p, n, r), false)
+})
+
+test('omitted screenshots stay out of request copies while retaining fast-stream imageData', () => {
+  const runner = new LiveRunner({
+    llm: {}, route: ROUTE, attachments: fakeAttachments(), engine: fakeEngine([]), driver: fakeDriver(),
+    fastStream: () => {}, keepImages: 1,
+  })
+  runner.lastSnap = { ref: 'att-1', imageOmitted: true, repeatImage: false }
+  runner.imageData.set('att-1', 'base64-1')
+  const messages = [
+    { role: 'user', content: [{ type: 'image', attachment: 'att-1' }] },
+    { role: 'tool', content: [{ type: 'text', text: 'done' }, { type: 'image', attachment: 'att-old' }] },
+  ]
+  runner.pruneOldImages(messages)
+  assert.equal(messages.flatMap((m) => m.content).filter((b) => b.type === 'image').length, 0)
+  assert.equal(runner.imageData.has('att-1'), true, 'omitted current frame still has bytes for a later reuse/always call')
 })
 
 test('external HUD/Esc stop signal pauses the run immediately', async () => {
@@ -1444,6 +1630,55 @@ test('background shortcut scan enriches the cached card once and falls back when
   assert.equal(fallback.includes('Live UIA shortcuts'), false)
   assert.equal(cache2.beginDynamicScan(app), null, 'recent failure backs off instead of spamming scans')
   cache2.dispose()
+})
+
+test('background shortcut scan merges UIA, MSAA and DOM sources and keeps their provenance', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-live-sources-'))
+  const registry = new ShortcutRegistry({ dataDir: dir })
+  const cache = new AppShortcutCache({ dataDir: dir, registry })
+  const app = { title: '豆包 - Microsoft Edge', process: 'msedge', exe: 'msedge.exe', hwnd: '555' }
+  let seenFg = null
+  const browser = {
+    enabled: true,
+    shortcutCandidates(fg) {
+      seenFg = fg
+      return [
+        { keys: 'Ctrl+Shift+S', use: '网页另存为', role: 'button', source: 'dom' },
+        { keys: 'Ctrl+Shift+V', use: '页面粘贴', role: 'searchbox', source: 'dom' },
+      ]
+    },
+  }
+  const driver = {
+    async shortcuts() {
+      return {
+        shortcuts: [
+          { keys: 'Ctrl+Shift+U', use: '查看源码', role: 'menuitem', source: 'uia' },
+          { keys: 'Alt+F', use: '文件菜单', role: 'menuitem', source: 'msaa' },
+          { keys: 'Ctrl+Shift+S', use: '另存为', role: 'splitbutton', source: 'msaa' },
+        ],
+        scanned: 20, expanded: 0, ms: 5, msaa: 2, sources: ['uia', 'msaa'],
+      }
+    },
+  }
+  const runner = new LiveRunner({
+    llm: {}, route: ROUTE, attachments: fakeAttachments(), engine: fakeEngine([]),
+    driver, shortcutCache: cache, browser,
+  })
+  runner.scheduleShortcutScan(app)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.deepEqual(seenFg, { hwnd: '555', title: '豆包 - Microsoft Edge' })
+  const entry = cache.get(app)
+  assert.deepEqual(entry.dynamic.map((d) => [d.keys, d.source]), [
+    ['Ctrl+Shift+U', 'uia'], ['Alt+F', 'msaa'], ['Ctrl+Shift+S', 'msaa'], ['Ctrl+Shift+V', 'dom'],
+  ])
+  assert.match(entry.text, /Live UIA shortcuts: Ctrl\+Shift\+U=查看源码; Alt\+F=文件菜单; Ctrl\+Shift\+S=另存为; Ctrl\+Shift\+V=页面粘贴$/)
+  const persisted = registry.dynamicFor(app)
+  assert.equal(persisted.fresh, true)
+  assert.deepEqual(persisted.dynamic.map((d) => [d.keys, d.source]), [
+    ['Ctrl+Shift+U', 'uia'], ['Alt+F', 'msaa'], ['Ctrl+Shift+S', 'msaa'], ['Ctrl+Shift+V', 'dom'],
+  ])
+  cache.dispose()
+  rmSync(dir, { recursive: true, force: true })
 })
 
 test('shortcut scan for a stale foreground window is dropped and retried without cooldown', async () => {
@@ -1881,7 +2116,7 @@ test('internal live pause (external stop) cancels an in-flight desktop RPC', asy
 
 test('post-action settling trusts a completed final stability check only on the same single screen', async () => {
   for (const [count, interrupted, configured, expected] of [
-    [1, false, null, true], [2, false, null, false], [1, true, null, false], [1, false, 500, false],
+    [1, false, null, true], [2, false, null, false], [1, true, null, false], [1, false, 500, true],
   ]) {
     const engine = { exclusive: fn => fn(), async runSteps() {
       return { result: 'Clicked', notes: [], marks: [], mutated: true, interrupted, stableAtEnd: true }

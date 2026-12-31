@@ -1,5 +1,6 @@
 {
   "mode": "borrow",
+  "typeMode": "auto",
   "review": "matters",
   "security": { "allowedApps": [], "denyApps": [], "appPolicies": {} },
   "browser": { "enabled": true, "cdpUrl": "http://127.0.0.1:9222", "maxElements": 24 },

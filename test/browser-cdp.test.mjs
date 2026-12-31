@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import net from 'node:net'
 import { readFileSync } from 'node:fs'
-import { BrowserCDP, matchPageTarget, browserTitleHint, isBrowserChromeChord, buildKeyDef, openWebSocket } from '../browser-cdp.js'
+import { BrowserCDP, matchPageTarget, browserTitleHint, isBrowserChromeChord, buildKeyDef, openWebSocket, normalizeDomShortcutCandidates } from '../browser-cdp.js'
 import { validate } from '../commands.js'
 import { Guard } from '../guard.js'
 import { Engine } from '../engine.js'
@@ -13,7 +13,7 @@ const fgChrome = {
   rect: [0, 0, 1200, 900], dpi: 96,
 }
 
-function makeFakeCdp({ elements, text = '你好 世界', password = false, focus = null } = {}) {
+function makeFakeCdp({ elements, text = '你好 世界', password = false, focus = null, shortcuts = [] } = {}) {
   const methods = []
   let page = null
   const socket = {
@@ -34,7 +34,7 @@ function makeFakeCdp({ elements, text = '你好 世界', password = false, focus
             { ref: prefix + '1', role: 'button', name: '发送', focused: false, sensitive: false, inView: true, x: 100, y: 200 },
             { ref: prefix + '2', role: 'textbox', name: '输入框', focused: false, sensitive: false, inView: true, x: 50, y: 60 },
           ]
-          page = { ok: true, title: '豆包', url: 'https://www.doubao.com/chat/', viewport: { width: 1000, height: 800, dpr: 1, scrollX: 0, scrollY: 0 }, elements: list, text, interactiveCount: list.length }
+          page = { ok: true, visibility: 'visible', title: '豆包', url: 'https://www.doubao.com/chat/', viewport: { width: 1000, height: 800, dpr: 1, scrollX: 0, scrollY: 0 }, elements: list, shortcuts, text, interactiveCount: list.length }
           value = page
         } else if (expr.includes('visibilityState') && expr.includes('location.href')) {
           value = { vis: 'visible', title: '豆包', href: 'https://www.doubao.com/chat/' }
@@ -125,6 +125,80 @@ test('browser-cdp: page-level shortcuts use CDP, browser chrome shortcuts stay o
   assert.equal(isBrowserChromeChord('primary+-'), true)
   assert.equal(isBrowserChromeChord('primary+shift+='), true)
   assert.deepEqual(buildKeyDef('ctrl+a'), { key: 'a', code: 'KeyA', vk: 65, text: 'a', modifiers: 2 })
+})
+
+test('browser-cdp: DOM shortcut hints normalize aria-keyshortcuts and title suffixes safely', () => {
+  const out = normalizeDomShortcutCandidates([
+    { name: '保存', role: 'button', aria: 'Control+Shift+S Meta+S' },
+    { name: '搜索', role: 'button', hint: 'Ctrl+K' },
+    { name: '帮助', role: 'button', hint: '?' },
+    { name: '地址栏', role: 'textbox', aria: 'Control + L' },
+    { name: '重复', role: 'button', hint: 'Ctrl+K' },
+    { name: '坏组合', role: 'button', aria: 'Ctrl++A' },
+    { name: '单键', role: 'button', aria: 'S' },
+    { name: '方向', role: 'button', aria: 'ArrowUp' },
+    { name: '刷新', role: 'button', aria: 'F5' },
+  ])
+  assert.deepEqual(out, [
+    { keys: 'Ctrl+Shift+S', use: '保存', role: 'button', source: 'dom' },
+    { keys: 'Meta+S', use: '保存', role: 'button', source: 'dom' },
+    { keys: 'Ctrl+K', use: '搜索', role: 'button', source: 'dom' },
+    { keys: 'Ctrl+L', use: '地址栏', role: 'textbox', source: 'dom' },
+    { keys: 'F5', use: '刷新', role: 'button', source: 'dom' },
+  ])
+})
+
+test('browser-cdp: shortcutCandidates returns the latest observation DOM hints only for the matching foreground', async () => {
+  const fake = makeFakeCdp({
+    shortcuts: [
+      { name: '保存', role: 'button', aria: 'Control+Shift+S', hint: '' },
+      { name: '搜索', role: 'button', aria: '', hint: 'Ctrl+K' },
+    ],
+  })
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  assert.deepEqual(browser.shortcutCandidates(fgChrome), [], 'no observation yet')
+  await browser.observe(fgChrome, { observationId: 'obs_dom_sc' })
+  assert.deepEqual(browser.shortcutCandidates(fgChrome), [
+    { keys: 'Ctrl+Shift+S', use: '保存', role: 'button', source: 'dom' },
+    { keys: 'Ctrl+K', use: '搜索', role: 'button', source: 'dom' },
+  ])
+  assert.deepEqual(browser.shortcutCandidates({ hwnd: '999', title: '其他 - Google Chrome' }), [], 'other foreground never reads this DOM observation')
+})
+
+test('browser-cdp: OBSERVE_JS collects visible aria-keyshortcuts and title chord hints', async () => {
+  const makeEl = (tag, attrs, { hidden = false, text = '' } = {}) => ({
+    tagName: tag, type: '', isContentEditable: false, value: '', innerText: text, textContent: text,
+    getAttribute(n) { return Object.hasOwn(attrs, n) ? attrs[n] : null },
+    setAttribute() {}, removeAttribute() {},
+    getBoundingClientRect() {
+      return hidden ? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 } : { left: 10, top: 10, right: 110, bottom: 40, width: 100, height: 30 }
+    },
+  })
+  const saveEl = makeEl('BUTTON', { 'aria-label': '保存', 'aria-keyshortcuts': 'Control+Shift+S' }, { text: '保存' })
+  const searchEl = makeEl('BUTTON', { title: '搜索 (Ctrl+K)' }, { text: '搜索' })
+  const hiddenEl = makeEl('BUTTON', { 'aria-label': '隐藏', 'aria-keyshortcuts': 'Ctrl+H' }, { hidden: true })
+  const plainEl = makeEl('BUTTON', { 'aria-label': '普通按钮' }, { text: '普通按钮' })
+  const doc = {
+    activeElement: null, title: 'Test', body: { innerText: 'ok' }, getElementById() { return null },
+    querySelector() { return null },
+    querySelectorAll(sel) {
+      if (String(sel) === '[data-dsh-ref]' || !String(sel).includes('aria-keyshortcuts')) return []
+      return [saveEl, searchEl, hiddenEl, plainEl]
+    },
+  }
+  const fake = makeFakeCdp()
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  await browser.observe(fgChrome, { observationId: 'obs_dom_js' })
+  const observeExpr = fake.methods.filter((m) => m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('aria-keyshortcuts') && String(m.params?.expression || '').includes('const prefix')).pop()?.params.expression
+  const run = (expr) => new Function(
+    'document', 'getComputedStyle', 'innerWidth', 'innerHeight', 'devicePixelRatio', 'scrollX', 'scrollY', 'location',
+    `return ${expr}`,
+  )(doc, () => ({ display: 'block', visibility: 'visible', opacity: '1' }), 1000, 800, 1, 0, 0, { href: 'https://example.com/' })
+  const page = run(observeExpr)
+  assert.deepEqual(page.shortcuts, [
+    { name: '保存', role: 'button', aria: 'Control+Shift+S', hint: '' },
+    { name: '搜索', role: 'button', aria: '', hint: 'Ctrl+K' },
+  ])
 })
 
 test('browser-cdp: observe binds DOM refs to the screenshot observation, clicks via CDP, stale refs fail closed', async () => {
@@ -700,7 +774,7 @@ test('browser-cdp: typeRef rejects non-text inputs such as checkbox without muta
 })
 
 test('browser-cdp: clear-value fallback writes through the native value setter for framework-controlled inputs', () => {
-  const src = readFileSync(new URL('../browser-cdp.js', import.meta.url), 'utf8')
+  const src = [readFileSync(new URL('../browser-cdp.js', import.meta.url), 'utf8'), readFileSync(new URL('../runtime/cdp-actions.js', import.meta.url), 'utf8'), readFileSync(new URL('../runtime/cdp-actions-click.js', import.meta.url), 'utf8'), readFileSync(new URL('../runtime/cdp-dom-scripts.js', import.meta.url), 'utf8')].join('\n')
   assert.match(src, /Object\.getOwnPropertyDescriptor\(proto, 'value'\)/)
   assert.match(src, /desc\.set\.call\(el, value\)/)
   assert.match(src, /typeof HTMLInputElement !== 'undefined'/)
@@ -783,6 +857,87 @@ test('live: Browser DOM hint is added to the prompt and bound to the same screen
   assert.match(hint, /b1_1:button "发送"/)
   assert.match(hint, /b1_2:textbox "输入框"\[输入框\]/)
   assert.equal(browser.current(fgChrome).screenObsId, 'obs_live_7')
+})
+
+test('browser-cdp: live browser hints reuse the verified page attachment while re-reading DOM each snapshot', async () => {
+  const fake = makeFakeCdp()
+  let fetches = 0
+  const fetchImpl = async (...args) => { fetches++; return fake.fetchImpl(...args) }
+  const browser = new BrowserCDP({ disabled: false, fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  const runner = new LiveRunner({
+    llm: {}, route: { provider: 'p', model: 'm' }, attachments: {},
+    engine: { guard: null }, driver: { foreground: async () => fgChrome }, browser,
+  })
+  const domObserves = () => fake.methods.filter((m) =>
+    m.method === 'Runtime.evaluate' && String(m.params?.expression || '').includes('const prefix = "b')).length
+  const first = await runner.browserHint('obs_reuse_1', fgChrome)
+  assert.match(first, /^Browser DOM \(CDP, DOM-first/)
+  assert.equal(fetches, 1)
+  assert.equal(domObserves(), 1)
+  const before = fake.methods.length
+  const second = await runner.browserHint('obs_reuse_2', fgChrome)
+  assert.match(second, /^Browser DOM \(CDP, DOM-first/)
+  assert.equal(fetches, 1, 'repeated live hints must not re-list CDP targets when the verified attachment is still visible')
+  assert.equal(domObserves(), 2, 'each live hint still runs a fresh DOM observation')
+  assert.equal(fake.methods.length - before, 1, 'a reused live hint needs only the single DOM observation round-trip')
+  assert.equal(browser.current(fgChrome).screenObsId, 'obs_reuse_2')
+})
+
+test('browser-cdp: a reused attachment whose fresh scan reports a hidden or different page falls back to a full fresh attach', async () => {
+  const browser = new BrowserCDP({ disabled: false, log: () => {} })
+  const att = {
+    id: 'page-1', title: '豆包', pageTitle: '豆包', url: 'https://www.doubao.com/chat/',
+    wsUrl: 'ws://127.0.0.1:9222/devtools/page/page-1', hwnd: fgChrome.hwnd, fgTitle: fgChrome.title,
+    fg: fgChrome, at: 1,
+  }
+  browser.conn = { closed: false }
+  browser.attached = att
+  const attachCalls = []
+  browser.attachForForeground = async (fg, opts) => {
+    attachCalls.push(opts)
+    browser.conn = { closed: false }
+    browser.attached = att
+    return att
+  }
+  let scans = 0
+  browser.rawEvaluate = async () => {
+    scans++
+    if (scans === 1) return { ok: true, visibility: 'hidden', title: '豆包', url: att.url, elements: [] }
+    return { ok: true, visibility: 'visible', title: '新页面', url: 'https://example.com/', elements: [] }
+  }
+  // Fresh attach validates the new visible page itself; the first tentative
+  // scan is discarded because it reported a hidden page.
+  const page = await browser.observe(fgChrome, { fresh: true, freshAttach: false, observationId: 'obs_fb' })
+  assert.equal(scans, 2)
+  assert.equal(attachCalls.length, 1)
+  assert.equal(attachCalls[0].fresh, true)
+  assert.equal(page.title, '新页面')
+  assert.equal(browser.current(fgChrome).screenObsId, 'obs_fb')
+})
+
+test('browser-cdp: invalidate drops a late observation and bindScreenObservation requires the matching token', async () => {
+  const fake = makeFakeCdp()
+  const browser = new BrowserCDP({ disabled: false, fetchImpl: fake.fetchImpl, openSocket: fake.openSocket, log: () => {} })
+  const original = browser.rawEvaluate.bind(browser)
+  let enteredResolve; let release
+  const entered = new Promise((r) => { enteredResolve = r })
+  const gate = new Promise((r) => { release = r })
+  browser.rawEvaluate = async (expr, opts) => {
+    if (String(expr).includes('const prefix = "b')) { enteredResolve(); await gate }
+    return original(expr, opts)
+  }
+  const pending = browser.observe(fgChrome, { fresh: true, observationId: null })
+  await entered
+  browser.invalidate()
+  release()
+  assert.equal(await pending, null, 'a scan invalidated mid-flight must not install a new observation')
+  assert.equal(browser.current(fgChrome), null)
+  browser.rawEvaluate = original
+  const live = await browser.observe(fgChrome, { fresh: true, observationId: null })
+  assert.ok(live?.obsId)
+  assert.equal(browser.bindScreenObservation('obs_x', 'wrong-token'), false)
+  assert.equal(browser.bindScreenObservation('obs_x', live.obsId), true)
+  assert.equal(browser.current(fgChrome).screenObsId, 'obs_x')
 })
 
 test('engine: click by label prefers the live Browser DOM lane over UIA/mouse when a CDP page is attached', async () => {
@@ -1104,14 +1259,14 @@ test('browser-cdp: same-title foreground switch invalidates cached DOM and shift
 })
 
 test('browser-cdp: programmatic scrolling is instant so smooth-scroll pages cannot shift click coordinates mid-animation', () => {
-  const src = readFileSync(new URL('../browser-cdp.js', import.meta.url), 'utf8')
+  const src = [readFileSync(new URL('../browser-cdp.js', import.meta.url), 'utf8'), readFileSync(new URL('../runtime/cdp-actions.js', import.meta.url), 'utf8'), readFileSync(new URL('../runtime/cdp-actions-click.js', import.meta.url), 'utf8'), readFileSync(new URL('../runtime/cdp-dom-scripts.js', import.meta.url), 'utf8')].join('\n')
   const scrolls = src.match(/scrollIntoView\(\{[^}]*\}\)/g) || []
   assert.ok(scrolls.length >= 2)
   for (const call of scrolls) assert.match(call, /behavior:\s*'instant'/, `scrollIntoView must bypass CSS smooth scroll: ${call}`)
 })
 
 test('browser-cdp: ref clicks scroll partially visible elements and aim at the visible intersection centre', () => {
-  const src = readFileSync(new URL('../browser-cdp.js', import.meta.url), 'utf8')
+  const src = [readFileSync(new URL('../browser-cdp.js', import.meta.url), 'utf8'), readFileSync(new URL('../runtime/cdp-actions.js', import.meta.url), 'utf8'), readFileSync(new URL('../runtime/cdp-actions-click.js', import.meta.url), 'utf8'), readFileSync(new URL('../runtime/cdp-dom-scripts.js', import.meta.url), 'utf8')].join('\n')
   assert.match(src, /r\.left < 0 \|\| r\.top < 0 \|\| r\.right > innerWidth \|\| r\.bottom > innerHeight/)
   assert.match(src, /const vx0 = Math\.max\(0, r\.left\), vy0 = Math\.max\(0, r\.top\)/)
   assert.match(src, /x: \(vx0 \+ vx1\) \/ 2, y: \(vy0 \+ vy1\) \/ 2/)

@@ -2,9 +2,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { FastOpenAIClient, parseProviderFromPatch, toOpenAIMessages, toGeminiContents, ResponsesClient, findProviderConfig, profileDirs } from '../fast-client.js'
 
 test('parseProviderFromPatch reads the llm-pi-ai provider route scalars', () => {
@@ -48,6 +49,31 @@ test('profileDirs honors DSH_PROFILE_DIR before default home discovery', () => {
   } finally {
     if (old === undefined) delete process.env.DSH_PROFILE_DIR
     else process.env.DSH_PROFILE_DIR = old
+  }
+})
+
+test('profileDirs resolves the profile directory from an installed vendor runtime path', async () => {
+  const profile = join(mkdtempSync(join(tmpdir(), 'opensky-vendor-profile-')), 'profiles', 'desktop')
+  const runtime = join(profile, 'vendor', 'dsh-opensky', 'runtime')
+  mkdirSync(runtime, { recursive: true })
+  const old = process.env.DSH_PROFILE_DIR
+  delete process.env.DSH_PROFILE_DIR
+  try {
+    for (const file of ['fast-client-credentials.js', 'fast-client-patch.js']) {
+      copyFileSync(new URL(`../runtime/${file}`, import.meta.url), join(runtime, file))
+    }
+    writeFileSync(join(profile, 'cordis.patch.yml'), '- id: llm-pi-ai\n  name: "@deepseek-ai/dsh-llm-pi-ai"\n  config:\n    providers:\n      c:\n        apiKeyEnv: C_KEY\n        api: openai-responses\n        baseURL: https://api.example.test/v1\n')
+    const mod = await import(pathToFileURL(join(runtime, 'fast-client-credentials.js')).href)
+    assert.equal(mod.profileDirFromRuntime(runtime), profile)
+    assert.equal(mod.profileDirFromRuntime(join(profile, 'vendor', 'dsh-opensky')), profile)
+    assert.equal(mod.profileDirFromRuntime(join(profile, 'vendor', 'dsh-opensky', 'runtime', 'nested')), profile)
+    assert.equal(mod.profileDirFromRuntime(join(profile, 'node_modules', 'dsh-opensky', 'runtime')), null)
+    assert.equal(mod.profileDirFromRuntime(join(profile, 'vendor', 'other-plugin', 'runtime')), null)
+    assert.deepEqual(mod.profileDirs(), [profile])
+    assert.equal(mod.findProviderConfig('c').baseURL, 'https://api.example.test/v1')
+  } finally {
+    if (old !== undefined) process.env.DSH_PROFILE_DIR = old
+    rmSync(join(profile, '..', '..'), { recursive: true, force: true })
   }
 })
 

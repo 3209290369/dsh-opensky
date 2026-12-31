@@ -22,7 +22,7 @@ console.log('plugin name:', name)
 const toolList = [...registered.keys()].join(', ')
 console.log('registered tools:', toolList)
 console.log('systemPrompt sections:', sections.map((s) => `${s.name}@${s.order}`).join(', '))
-if (!registered.has('opensky_command') || !registered.has('opensky_live')) throw Error('tools not registered')
+if (!registered.has('opensky_command') || !registered.has('opensky_live') || !registered.has('opensky_act')) throw Error('tools not registered')
 if (registered.has('opensky_desktop')) throw Error('the old turn-based opensky_desktop tool must be removed')
 
 const exec = { name: 'opensky_command', callId: 'c1', agent: undefined, signal: new AbortController().signal }
@@ -52,7 +52,7 @@ if (!rejectedStore) throw Error('missing attachment store was not reported')
 console.log('live tool description mentions triggers:', /操作电脑/.test(live.description) && /dsh-opensky/.test(live.description))
 if (!/操作电脑/.test(live.description) || !/dsh-opensky/.test(live.description)) throw Error('trigger wording missing from live tool description')
 const promptText = sections.map((s) => s.text || '').join('\n')
-if (!/直接调用 opensky_live/.test(promptText)) throw Error('system prompt does not route 操作电脑/dsh-opensky to opensky_live')
+if (!/直接调用 opensky_act/.test(promptText)) throw Error('system prompt does not route 操作电脑/dsh-opensky to opensky_act')
 if (/opensky_desktop/.test(promptText)) throw Error('system prompt still mentions opensky_desktop')
 
 try { disposer?.() } catch {}

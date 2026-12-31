@@ -71,7 +71,7 @@ function mockDriver({ changed = true, now } = {}) {
   return driver
 }
 
-function makeEngine({ driver, review = 'matters', approve, dir, now, signal, overlay } = {}) {
+function makeEngine({ driver, review = 'matters', approve, dir, now, signal, overlay, observationTtl } = {}) {
   const approvals = []
   const overlays = []
   const guard = new Guard({
@@ -80,6 +80,7 @@ function makeEngine({ driver, review = 'matters', approve, dir, now, signal, ove
     review,
     settle: 0,
     now,
+    ...(observationTtl !== undefined ? { observationTtl } : {}),
     approve: async (proposal) => {
       approvals.push(proposal)
       return approve ? approve(proposal) : 'allowed'
@@ -533,15 +534,16 @@ test('number map expires after 20 seconds', async () => {
   await assert.rejects(() => engine.runCommand('click 1'), /expired/)
 })
 
-test('numbered click keeps the 20 s numbers TTL instead of the 8 s observation TTL', async () => {
+test('numbered click keeps the 20 s numbers TTL instead of a shorter observation TTL', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
   let clock = 0
   const driver = mockDriver({ changed: true, now: () => clock })
-  // The approval panel takes 4 s of the same budget.
-  const { engine, guard } = makeEngine({ driver, dir, now: () => clock, approve: async () => { clock += 4000; return 'allowed' } })
+  // The approval panel takes 4 s of the same budget; observation TTL is set to
+  // 8 s so the 20 s numbered-control promise still has to outlive it.
+  const { engine, guard } = makeEngine({ driver, dir, now: () => clock, observationTtl: 8000, approve: async () => { clock += 4000; return 'allowed' } })
   await engine.runCommand('show numbers')
   clock = 9000
-  // Other observation-bound actions still expire at the default 8 s TTL.
+  // Other observation-bound actions still expire at the configured 8 s TTL.
   await assert.rejects(guard.verifyObservation(guard.observation), /expired/)
   // 9 s after "show numbers" (already > 8 s), then 13 s after the panel: both
   // still inside the 20 s numbered-control promise.
@@ -551,7 +553,7 @@ test('numbered click keeps the 20 s numbers TTL instead of the 8 s observation T
   assert.deepEqual(driver.calls.at(-1), ['click', { x: 440, y: 215, button: 'left', count: 1 }])
 })
 
-test('screenshot-id click keeps the 8 s observation TTL after approval', async () => {
+test('screenshot-id click keeps the 45 s default observation TTL after approval', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
   let clock = 0
   const driver = mockDriver({ changed: true, now: () => clock })
@@ -559,17 +561,35 @@ test('screenshot-id click keeps the 8 s observation TTL after approval', async (
   // the approval label, but the item carries no show-numbers badge number.
   const { engine, approvals } = makeEngine({
     driver, dir, review: 'all', now: () => clock,
-    approve: async () => { clock += 8500; return 'allowed' },
+    approve: async () => { clock += 45500; return 'allowed' },
   })
   await engine.guard.map({ fresh: true })
   await assert.rejects(
     engine.runSteps([{ action: 'click', id: 1, effect: 'none' }], { verify: false }),
-    /observation expired/,
+    /observation expired \(45500 ms > 45000 ms TTL\)/,
   )
-  assert.equal(clock, 8500)
+  assert.equal(clock, 45500)
   assert.equal(approvals.length, 1)
   assert.equal(approvals[0].step.number, 1)
   assert.equal(driver.calls.some(([action]) => action === 'click'), false)
+})
+
+test('observation TTL defaults to 45 s and clamps explicit values and env overrides', () => {
+  const mk = (extra = {}) => new Guard({ driver: mockDriver(), bounds: BOUNDS, review: 'never', settle: 0, ...extra })
+  const saved = process.env.DSH_OPENSKY_OBS_TTL_MS
+  delete process.env.DSH_OPENSKY_OBS_TTL_MS
+  try {
+    assert.equal(mk().obsTtl, 45000, 'a 30-40 s slow model round must not outlive the default observation')
+    assert.equal(mk({ observationTtl: 12000 }).obsTtl, 12000)
+    assert.equal(mk({ observationTtl: 499 }).obsTtl, 45000, 'below 500 ms falls back to the default')
+    assert.equal(mk({ observationTtl: 60001 }).obsTtl, 45000, 'above 60 s falls back to the default')
+    process.env.DSH_OPENSKY_OBS_TTL_MS = '15000'
+    assert.equal(mk().obsTtl, 15000, 'env override applies when no explicit value is set')
+    assert.equal(mk({ observationTtl: 9000 }).obsTtl, 9000, 'explicit value wins over the env var')
+  } finally {
+    if (saved === undefined) delete process.env.DSH_OPENSKY_OBS_TTL_MS
+    else process.env.DSH_OPENSKY_OBS_TTL_MS = saved
+  }
 })
 
 test('absolute-path open approval survives a slow approval panel', async () => {
@@ -725,7 +745,7 @@ test('record saves an Opensky GIF; copy_region keeps a crop file and clipboard',
   assert.match(r[1].out, /Opensky-\d+\.gif$/)
 
   const cp = await engine.runSteps([{ action: 'copy_region', effect: 'none', x: 100, y: 100, w: 200, h: 200 }])
-  assert.equal(cp.result, 'Screenshot copied')
+  assert.equal(cp.result, 'Screenshot copied to clipboard (image only; to check document text use ocr or zoom, not copy_region)')
   assert.ok(driver.calls.find((c) => c[0] === 'clipboard'))
   const cropCall = driver.calls.find((c) => c[0] === 'crop')
   assert.deepEqual(cropCall[1], { x: 100, y: 100, w: 200, h: 200 })
@@ -747,6 +767,37 @@ test('user input after our last action pauses with You took control', async () =
   driver.idleMs = 1000 // idle for the whole 1000ms since our input → nobody touched anything
   const ok = await engine.runSteps([step])
   assert.equal(ok.result, 'Clicked')
+})
+
+test('Notepad open refreshes the own-input baseline after its internal Ctrl+N press', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  let clock = 0
+  const driver = mockDriver({ changed: true, now: () => clock })
+  const guard = new Guard({ driver, bounds: BOUNDS, review: 'never', settle: 0, now: () => clock })
+  guard.dataDir = dir
+  const engine = new Engine({ driver, guard, dataDir: dir, overlay: () => false })
+  await engine.runSteps([{ action: 'click', effect: 'none', x: 440, y: 215 }]) // our last input at clock 0
+  const base = { hwnd: '400', pid: 40, title: '旧标签 - Notepad', process: 'Notepad', exe: 'C:\\Windows\\System32\\Notepad.exe' }
+  let fgNow = { ...base }
+  clock = 1000
+  driver.idleMs = 1000
+  driver.openVerified = async () => ({ ...fgNow })
+  driver.foreground = async () => ({ ...fgNow })
+  driver.uia = async () => [{ role: 'document', name: '无标题' }, { role: 'text', name: '0 个字符' }]
+  driver.invoke = async () => true
+  driver.press = async (key) => {
+    if (key !== 'ctrl+n') return true
+    clock = 1500 // Notepad has restored old tabs, so the helper presses Ctrl+N itself
+    driver.idleMs = 0
+    fgNow = { ...base, title: '无标题 - Notepad' }
+    return true
+  }
+  const opened = await engine.runSteps([{ action: 'open', text: 'notepad', effect: 'none' }])
+  assert.match(opened.result, /Opened Notepad with a fresh blank tab/)
+  assert.equal(guard.lastOwnAt, 1500, 'the open step records the helper key press as our own input')
+  clock = 2500 // model latency before the next call; the only input was our Ctrl+N at 1500
+  driver.idleMs = 1000
+  await assert.doesNotReject(() => guard.checkTakeover(), 'our own Ctrl+N must not pause the next call as a takeover')
 })
 
 test('pointer moved far from where we left it counts as takeover', async () => {
@@ -1388,6 +1439,48 @@ test('batch reflection classifies BlockedByDialog when a dialog appears', async 
   assert.equal(out.reflection.action, 'InspectDialog')
   assert.equal(out.reflection.evidence.dialog.appeared, true)
   assert.match(out.notes[0], /^BlockedByDialog:/)
+  assert.match(out.notes[0], /Prefer clicking the matching button by exact text/)
+  assert.match(out.notes[0], /use the grid coordinates only as a fallback/)
+})
+
+test('BlockedByDialog exposes save prompt text and actionable button grid coordinates', () => {
+  const before = {
+    controls: [{ role: 'tabitem', name: '238×47+156. 已修改。' }],
+    fg: { hwnd: '14485526', title: '*238×47+156 - Notepad', process: 'Notepad' },
+  }
+  const after = {
+    controls: [
+      { role: 'tabitem', name: '238×47+156. 已修改。' },
+      { role: 'window', name: '弹出窗口', x: 110, y: 98, w: 916, h: 1244 },
+      { role: 'window', name: '记事本', x: 110, y: 98, w: 916, h: 1244 },
+      { role: 'text', name: '记事本', x: 195, y: 563, w: 123, h: 54 },
+      { role: 'text', name: '是否要将更改保存到 238×47+156.txt?', x: 195, y: 641, w: 746, h: 75 },
+      { role: 'button', name: '保存', x: 109, y: 441, w: 83, h: 33 },
+      { role: 'button', name: '不保存', x: 190, y: 441, w: 83, h: 33 },
+      { role: 'button', name: '取消', x: 260, y: 441, w: 83, h: 33 },
+    ],
+    fg: { hwnd: '14485526', title: '*238×47+156 - Notepad', process: 'Notepad' },
+  }
+  const dialog = Guard.prototype.dialogOf.call({}, before, after)
+  assert.equal(dialog.appeared, true)
+  assert.equal(dialog.prompt, '是否要将更改保存到 238×47+156.txt?')
+  assert.deepEqual(dialog.buttons, [
+    { name: '保存', x: 109, y: 441 },
+    { name: '不保存', x: 190, y: 441 },
+    { name: '取消', x: 260, y: 441 },
+  ])
+  assert.match(dialog.hint, /Prompt: "是否要将更改保存到 238×47\+156\.txt\?"/)
+  assert.match(dialog.hint, /不保存 \(190,441\)/)
+  assert.match(dialog.hint, /Prefer clicking the matching button by exact text/)
+  assert.match(dialog.hint, /blue numbered id in the fresh screenshot/)
+  assert.match(dialog.hint, /use the grid coordinates only as a fallback/)
+
+  // A pre-existing toolbar Save button must not mask the dialog's newly added buttons.
+  const withToolbar = { ...before, controls: [...before.controls, { role: 'button', name: '保存', x: 900, y: 20 }] }
+  const withToolbarAfter = { controls: [...after.controls, { role: 'button', name: '保存', x: 900, y: 20 }], fg: after.fg }
+  const alt = Guard.prototype.dialogOf.call({}, withToolbar, withToolbarAfter)
+  assert.equal(alt.appeared, true)
+  assert.deepEqual(alt.buttons.map((b) => b.name), ['保存', '不保存', '取消'])
 })
 
 test('blind combo click into unseen UI is stopped at execution layer', async () => {
@@ -1515,6 +1608,66 @@ test('borrow mode keeps UIA InvokePattern and ValuePattern in the background (no
   )
   assert.equal(sets.length, 1, 'descriptive sensitive label is refused even without the host sensitive flag')
   assert.equal(borrows, 0, 'background UIA actions never borrow foreground or cursor')
+})
+
+test('auto typeMode fills an empty focused UIA field through background ValuePattern', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  const sets = []
+  driver.setValue = async (iid, text, opts) => { sets.push({ iid, text, opts }); return true }
+  driver.focus = async () => ({ hwnd: '100', rect: [0, 0, 1000, 1000], field: { name: '搜索框', role: 'edit', automationId: 'searchBox', editable: true } })
+  const { engine, guard } = makeEngine({ driver, dir, review: 'never' })
+  engine.typeMode = 'auto'
+  guard.adoptSnapshot([
+    { id: 1, name: '搜索框', role: 'edit', x: 100, y: 200, w: 300, h: 40, settable: true, valueEmpty: true, focused: true, automationId: 'searchBox', iid: 'e1' },
+  ], { hwnd: '100', title: 'Test Window', process: 'test.exe', pid: 1, rect: [0, 0, 1000, 1000] })
+  const out = await engine.runSteps([{ action: 'type', text: 'hello', effect: 'none' }], { skipReview: true, verify: false })
+  assert.equal(sets.length, 1)
+  assert.deepEqual(sets[0], { iid: 'e1', text: 'hello', opts: { borrow: false, targetHwnd: '100' } })
+  assert.equal(driver.calls.filter((c) => c[0] === 'type').length, 0, 'keyboard typing is skipped when ValuePattern succeeds')
+  assert.match(out.result, /Typed 5 characters \(background ValuePattern into "搜索框"\)/)
+  assert.equal(guard.observation, null, 'stale valueEmpty observation is cleared after background fill')
+})
+
+test('auto typeMode falls back to keyboard for non-empty fields, mismatches and failures', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'opensky-'))
+  const driver = mockDriver()
+  let setResult = true
+  const sets = []
+  driver.setValue = async (iid, text, opts) => { sets.push({ iid, text, opts }); return setResult }
+  driver.focus = async () => ({ hwnd: '100', rect: [0, 0, 1000, 1000], field: { name: '搜索框', role: 'edit', automationId: 'searchBox', editable: true } })
+  const { engine, guard } = makeEngine({ driver, dir, review: 'never' })
+  engine.typeMode = 'auto'
+  const fg = { hwnd: '100', title: 'Test Window', process: 'test.exe', pid: 1, rect: [0, 0, 1000, 1000] }
+  const typed = () => driver.calls.filter((c) => c[0] === 'type').map((c) => c[1]).join('')
+
+  guard.adoptSnapshot([
+    { id: 1, name: '搜索框', role: 'edit', x: 100, y: 200, w: 300, h: 40, settable: true, valueEmpty: true, focused: true, automationId: 'otherBox', iid: 'e1' },
+  ], fg)
+  await engine.runSteps([{ action: 'type', text: 'ab', effect: 'none' }], { skipReview: true, verify: false })
+  assert.equal(sets.length, 0, 'automationId mismatch does not use background fill')
+  assert.equal(typed(), 'ab')
+
+  guard.adoptSnapshot([
+    { id: 1, name: '搜索框', role: 'edit', x: 100, y: 200, w: 300, h: 40, settable: true, focused: true, automationId: 'searchBox', iid: 'e1' },
+  ], fg)
+  await engine.runSteps([{ action: 'type', text: 'cd', effect: 'none' }], { skipReview: true, verify: false })
+  assert.equal(sets.length, 0, 'non-empty (no valueEmpty flag) field keeps keyboard append semantics')
+  assert.equal(typed(), 'abcd')
+
+  guard.adoptSnapshot([
+    { id: 1, name: '搜索框', role: 'edit', x: 100, y: 200, w: 300, h: 40, settable: true, valueEmpty: true, focused: true, automationId: 'searchBox', iid: 'e1' },
+  ], fg)
+  setResult = false
+  await engine.runSteps([{ action: 'type', text: 'ef', effect: 'none' }], { skipReview: true, verify: false })
+  assert.equal(sets.length, 1, 'ValuePattern was attempted once')
+  assert.equal(typed(), 'abcdef', 'failed background fill falls back to keyboard typing')
+
+  setResult = true
+  engine.typeMode = 'keyboard'
+  await engine.runSteps([{ action: 'type', text: 'gh', effect: 'none' }], { skipReview: true, verify: false })
+  assert.equal(sets.length, 1, 'keyboard typeMode never calls setValue')
+  assert.equal(typed(), 'abcdefgh')
 })
 
 test('setValue without ValuePattern support throws a clear click+type fallback message', async () => {

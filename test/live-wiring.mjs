@@ -115,6 +115,36 @@ if (probe.reason !== 'done' || probe.rounds !== 2 || !receipt || receipt.isError
 }
 console.log('two-round desktop get_state → tool receipt OK')
 
+// opensky_act must run directly against the real helper without any inner LLM:
+// first read-only call attaches a real screenshot, the next call reuses the
+// observation (no extra capture), and another tool touching the desktop
+// invalidates that cached observation so the following call observes fresh.
+const act = registered.get('opensky_act')
+if (!act) throw Error('opensky_act not registered')
+const actSession = {}
+const actExec = (n) => ({
+  name: 'opensky_act', callId: `act-${n}`, signal: new AbortController().signal,
+  agent: { session: actSession },
+})
+const savedBeforeAct = saved.length
+const act1Exec = actExec(1)
+const act1 = await act.execute({ steps: [{ action: 'get_state', effect: 'none' }] }, act1Exec)
+const actProjection = act.projectContent(act1Exec, act1)
+if (!act1.ok || act1.image !== 'attached' || saved.length !== savedBeforeAct + 1) {
+  throw Error(`opensky_act first call failed: ${JSON.stringify(act1)}`)
+}
+if (!actProjection || actProjection[0]?.type !== 'text' || actProjection[1]?.type !== 'image') {
+  throw Error('opensky_act first call projection should be text + image')
+}
+if (!/Observation ID:/.test(actProjection[0].text)) throw Error('opensky_act first result missing Observation ID')
+const act2Exec = actExec(2)
+const act2 = await act.execute({ steps: [{ action: 'get_state', effect: 'none' }] }, act2Exec)
+const actProjection2 = act.projectContent(act2Exec, act2)
+if (actProjection2 !== undefined || saved.length !== savedBeforeAct + 1) {
+  throw Error('opensky_act second read-only call should reuse the observation without capturing another image')
+}
+console.log('opensky_act direct get_state + observation reuse OK')
+
 // opensky_command must also run against the real helper after live mode (and
 // constructs/closes its own BrowserCDP lane without breaking local commands).
 const command = registered.get('opensky_command')
@@ -124,6 +154,12 @@ const cmdOut = await command.execute({ command: 'list workflows' }, {
 })
 if (cmdOut.matched !== true) throw Error('opensky_command list workflows did not match')
 console.log('opensky_command list workflows:', String(cmdOut.result).slice(0, 80))
+const act3 = await act.execute({ steps: [{ action: 'get_state', effect: 'none' }] }, {
+  name: 'opensky_act', callId: 'act-3', signal: new AbortController().signal, agent: { session: actSession },
+})
+if (!act3.ok || act3.image !== 'attached' || saved.length !== savedBeforeAct + 2) {
+  throw Error('opensky_act should discard cached state after another desktop tool ran')
+}
 
 console.log('LIVE WIRING OK')
 process.exit(0)

@@ -2,6 +2,7 @@
 // coordinate-space bug in post-type click detection, and title-change handling.
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { hostSource } from './host-source.mjs'
 import { validate } from '../commands.js'
 import { Guard } from '../guard.js'
 import { Engine, isBuiltinCommand } from '../engine.js'
@@ -733,22 +734,25 @@ test('waitFor change snapshot fallback rejects an uncropped full-frame reply', a
   assert.match(out.message, /region snapshot unavailable/)
 })
 
-test('opensky_live starts the desktop helper only inside the lock after model validation', () => {
-  const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
-  const start = src.indexOf("name: 'opensky_live'")
-  assert.ok(start > 0)
-  const block = src.slice(start, src.indexOf('ctx.systemPrompt.section', start))
-  const assertPos = block.indexOf('await assertImageModel(')
-  const lockPos = block.indexOf('await withDesktopLock(')
-  const ensurePos = block.indexOf('await ensureDriver()')
-  assert.ok(assertPos > 0 && lockPos > assertPos && ensurePos > lockPos,
-    `expected assertImageModel < withDesktopLock < ensureDriver, got ${assertPos}, ${lockPos}, ${ensurePos}`)
+test('opensky_live validates the image model before entering the desktop lock and starting the helper', () => {
+  const src = readFileSync(new URL('../runtime/tool-live.js', import.meta.url), 'utf8')
+  const prepare = readFileSync(new URL('../runtime/tool-live-prepare.js', import.meta.url), 'utf8')
+  const assertPos = prepare.indexOf('await assertImageModel(')
+  const streamPos = prepare.indexOf('await buildFastStream(')
+  const prepareCall = src.indexOf('await prepareLiveCall(')
+  const lockPos = src.indexOf('await host.withDesktopLock(')
+  const ensurePos = src.indexOf('await host.ensureDriver()')
+  assert.ok(assertPos > 0 && streamPos > assertPos,
+    `expected assertImageModel before buildFastStream in prepare module, got ${assertPos}, ${streamPos}`)
+  assert.ok(prepareCall > 0 && lockPos > prepareCall && ensurePos > lockPos,
+    `expected prepareLiveCall < withDesktopLock < ensureDriver, got ${prepareCall}, ${lockPos}, ${ensurePos}`)
 })
 
 test('setup.js does not create timestamped .bak manifests', () => {
   const src = readFileSync(new URL('../setup.js', import.meta.url), 'utf8')
-  assert.doesNotMatch(src, /writeFileSync\(temp\s*\+\s*['"]\.bak['"]/)
-  assert.match(src, /fs\.writeFileSync\(temp, after, \{ flag: 'wx' \}\)/)
+  const helper = readFileSync(new URL('../runtime/setup-manifest.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(src + helper, /writeFileSync\(temp\s*\+\s*['"]\.bak['"]/)
+  assert.match(helper, /fs\.writeFileSync\(temp, after, \{ flag: 'wx' \}\)/)
 })
 
 test('browser scroll reports the actual clamped distance instead of the requested delta', async () => {
@@ -774,7 +778,7 @@ test('browser scroll reports the actual clamped distance instead of the requeste
 })
 
 test('desktop helper prewarm goes through withDesktopLock and re-checks disposed', () => {
-  const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  const src = readFileSync(new URL('../runtime/plugin-host.js', import.meta.url), 'utf8')
   const start = src.indexOf('prewarmTimer = setTimeout(')
   assert.ok(start > 0)
   const block = src.slice(start, src.indexOf('prewarmTimer.unref', start))
@@ -782,7 +786,7 @@ test('desktop helper prewarm goes through withDesktopLock and re-checks disposed
 })
 
 test('win-host truncates long non-sensitive control names instead of dropping them', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   const marker = 'static string UiaDisplayName(string name, string autoId, bool editable, bool sensitive)'
   const start = src.indexOf(marker)
   assert.ok(start > 0, 'win-host displayName normalisation must exist')
@@ -814,7 +818,7 @@ test('cancelling the tool signal immediately cancels pending driver RPCs', () =>
 })
 
 test('ensureDriver short-circuits before spawning a helper once disposed', () => {
-  const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  const src = readFileSync(new URL('../runtime/plugin-host.js', import.meta.url), 'utf8')
   const start = src.indexOf('async function ensureDriver()')
   const end = src.indexOf('function makeApprover', start)
   assert.ok(start > 0 && end > start)
@@ -827,7 +831,11 @@ test('ensureDriver short-circuits before spawning a helper once disposed', () =>
 })
 
 test('opensky_live and opensky_command skip borrowRelease and reset borrow state after cancellation', () => {
-  const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  const src = [
+    readFileSync(new URL('../runtime/tool-command.js', import.meta.url), 'utf8'),
+    readFileSync(new URL('../runtime/tool-live.js', import.meta.url), 'utf8'),
+    readFileSync(new URL('../runtime/tool-live-borrow.js', import.meta.url), 'utf8'),
+  ].join('\n')
   assert.match(src, /if \(config\.mode === 'borrow'\) \{\s*if \(!commandSignal\.aborted && !drv\.cancelled && typeof drv\.borrowRelease === 'function'\)/)
   assert.match(src, /if \(config\.mode === 'borrow'\) \{\s*if \(mayRestoreDesktop\(out, helperStop, signal\) && !drv\.cancelled && typeof drv\.borrowRelease === 'function'\)/)
   assert.equal((src.match(/await drv\.borrowReset\(\)/g) || []).length, 2)
@@ -871,10 +879,12 @@ test('already-cancelled opensky_live returns before route resolution or preconne
 })
 
 test('fastStream honours retryWithDsh=false instead of retrying via the DSH model', () => {
-  const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  const src = readFileSync(new URL('../runtime/live-transport.js', import.meta.url), 'utf8')
   const start = src.indexOf('fastStream = (opts)')
   assert.ok(start > 0)
-  const block = src.slice(start, src.indexOf('const cancelledOut =', start))
+  const end = src.indexOf('return { fastStream, transport }', start)
+  assert.ok(end > start)
+  const block = src.slice(start, end)
   const bail = block.indexOf('if (err?.retryWithDsh === false) throw err')
   const dsh = block.indexOf('abortableRelay(llm.stream(dshOptions)')
   assert.ok(bail > 0 && dsh > bail, 'retryWithDsh=false must throw before the DSH fallback')
@@ -1015,7 +1025,7 @@ test('waitFor cancellation interrupts the polling interval promptly', async () =
 })
 
 test('host invoke normalizes unsupported InvokePattern errors to a locale-independent message', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   const start = src.indexOf("'invoke' {")
   assert.ok(start > 0)
   const block = src.slice(start, start + 1800)
@@ -1075,7 +1085,7 @@ test('live saveFrame reuses host-encoded snapshot Base64 when available', async 
 })
 
 test('win-host capture worker uses the thread pool and invalidates late captures on clear', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.doesNotMatch(src, /new System\.Threading\.Thread\(/)
   assert.doesNotMatch(src, /new System\.Threading\.ManualResetEvent/)
   assert.match(src, /ThreadPool\.QueueUserWorkItem/)
@@ -1089,8 +1099,8 @@ test('win-host capture worker uses the thread pool and invalidates late captures
   assert.match(src, /#else\s+int rowBytes = W \* 3;[\s\S]{0,260}Marshal\.Copy\(IntPtr\.Add\(settleFrame\.Bits, sy \* stride\), row, 0, rowBytes\);/)
   assert.match(src, /settleValid = false;\s*if \(settleFrame == null \|\| settleFrame\.Disposed/)
   assert.match(src, /if \(!BitBlt\(ddc, 0, 0, Width, Height, cdc, sx, sy, 0x00CC0020\)\)/)
-  assert.match(src, /public static bool SnapAdoptSample\(int x, int y, int w, int h, int maxEdge = 0\)/)
-  assert.match(src, /public static void SnapStart\(int x, int y, int w, int h, int maxEdge = 0\)/)
+  assert.match(src, /public static bool SnapAdoptSample\(int x, int y, int w, int h, int maxEdge = 0, bool beforeDiff = false, int brx = 0, int bry = 0, int brw = 0, int brh = 0, bool settleCheck = false\)/)
+  assert.match(src, /public static void SnapStart\(int x, int y, int w, int h, int maxEdge = 0, bool beforeDiff = false, int brx = 0, int bry = 0, int brw = 0, int brh = 0, bool settleCheck = false\)/)
   assert.match(src, /PreScaleInto\(bmp, nw, nh\)/)
   assert.match(src, /static byte\[\] preScaleBuf = null;/)
   assert.match(src, /bool pre = preScaledGen == snapGen && preScaledW == nw && preScaledH == nh/)
@@ -1106,14 +1116,14 @@ test('win-host capture worker uses the thread pool and invalidates late captures
   assert.match(src, /byte\* sp = srcBase \+ yy \* sstride \+ a \* 4;/)
   assert.match(src, /static unsafe void BoxScaleBgra24\(IntPtr sbits, int sstride, int sw, int sh, byte\[\] dst, int dstride, int nw, int nh\)/)
   assert.match(src, /#else\s+static void BoxScale24\(IntPtr sbits, int sstride, int sw, int sh, byte\[\] dst, int dstride, int nw, int nh\)/)
-  assert.match(src, /\[OSK\]::SnapAdoptSample\(\[int\]\$cap\.x, \[int\]\$cap\.y, \[int\]\$cap\.w, \[int\]\$cap\.h, \$maxEdge\)/)
+  assert.match(src, /\[OSK\]::SnapAdoptSample\(\[int\]\$cap\.x, \[int\]\$cap\.y, \[int\]\$cap\.w, \[int\]\$cap\.h, \$maxEdge, \$wantBD, \$brx, \$bry, \$brw, \$brh, \$wantSettle\)/)
   assert.match(src, /public static void WarmSettleSample\(int x, int y, int w, int h\)/)
   assert.match(src, /\[OSK\]::WarmSettleSample\(\[int\]\$scap\.x, \[int\]\$scap\.y, \[int\]\$scap\.w, \[int\]\$scap\.h\)/)
   assert.match(src, /if \(\$req\.reuseSample\) \{/)
   assert.match(src, /\$cap = Get-CaptureRect \$fg \$cropMode \$mon[\s\S]{0,160}\[OSK\]::SettleSample\(\$sx, \$sy, \$sw, \$sh\)/)
   assert.match(src, /bool direct = rect\.X == settleX && rect\.Y == settleY &&\s*rect\.Width == settleFrame\.Width && rect\.Height == settleFrame\.Height;/)
   assert.match(src, /!ReferenceEquals\(pBmp, snapBuf\) && !ReferenceEquals\(pBmp, settleFrame\)/)
-  assert.match(src, /if \(-not \$adopted\) \{ \[OSK\]::SnapStart\(\[int\]\$cap\.x, \[int\]\$cap\.y, \[int\]\$cap\.w, \[int\]\$cap\.h, \$maxEdge\) \}/)
+  assert.match(src, /if \(-not \$adopted\) \{ \[OSK\]::SnapStart\(\[int\]\$cap\.x, \[int\]\$cap\.y, \[int\]\$cap\.w, \[int\]\$cap\.h, \$maxEdge, \$wantBD, \$brx, \$bry, \$brw, \$brh, \$wantSettle\) \}/)
   assert.match(src, /uiaEls\.Count > 512/)
   assert.match(src, /NewGuid\(\)\.ToString\(["']N["']\)/)
   const mark = src.slice(src.indexOf('public static void MarkStart'), src.indexOf('public static int[] MarkFinish'))
@@ -1131,7 +1141,7 @@ test('win-host capture worker uses the thread pool and invalidates late captures
 })
 
 test('win-host reuses a settle sample only for the foreground window that was sampled', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /function Test-SettleOwner\(\$fg\) \{/)
   assert.match(src, /\$script:settleOwner = \[pscustomobject\]@\{[\s\S]{0,220}hwnd = \[string\]\$fg\.hwnd/)
   assert.match(src, /if \(\[string\]\$fg\.hwnd -ne \[string\]\$so\.hwnd\) \{ return \$false \}/)
@@ -1140,7 +1150,7 @@ test('win-host reuses a settle sample only for the foreground window that was sa
 })
 
 test('win-host shares capture request resolution and reuses per-thread hash buffers', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /function Resolve-CaptureRequest\(\$req\) \{/)
   assert.match(src, /return \[pscustomobject\]@\{ mode = \$cropMode; explicitMon = \$explicitMon; mraw = \$mraw \}/)
   assert.equal((src.match(/\$cropReq = Resolve-CaptureRequest \$req/g) || []).length, 2)
@@ -1153,7 +1163,7 @@ test('win-host shares capture request resolution and reuses per-thread hash buff
 })
 
 test('win-host pre-filters numbered controls before visibility probes and normalizes UIA roles in C#', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /ProgrammaticName\.Replace\("ControlType\.", ""\)\.ToLowerInvariant\(\)/)
   assert.match(src, /try \{ scan = ScanUia\(hwnd, maxNodes, maxItems, budget, useCache\); \} catch \{ scan = null; \}/)
   assert.match(src, /function Uia-Items\(\[int\]\$maxNodes, \[int\]\$maxItems, \[long\]\$hwnd, \[switch\]\$NoCache, \[int\]\$BudgetMs = 100, \[switch\]\$Prewarm\) \{\s*return \[OSK\]::ScanUiaItems\(\[long\]\$hwnd, \$maxNodes, \$maxItems, \$BudgetMs, \[bool\]\(-not \$NoCache\), \[bool\]\$Prewarm\)\s*\}/)
@@ -1166,7 +1176,7 @@ test('win-host pre-filters numbered controls before visibility probes and normal
 })
 
 test('win-host C# UIA walker preserves cache fallback, budget caps and display-name filtering', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /public static UiaScanResult ScanUia\(long hwnd, int maxNodes, int maxItems, int budgetMs, bool useCache\)/)
   assert.match(src, /walker\.GetFirstChild\(el, cache\)[\s\S]{0,300}res\.cacheAvailable = false/)
   assert.match(src, /try \{ info = child\.Cached; \}[\s\S]{0,200}itemCached = false; info = child\.Current;/)
@@ -1207,7 +1217,7 @@ test('win-host C# UIA walker preserves cache fallback, budget caps and display-n
 })
 
 test('win-host UIA handle registry and cleanup run in C#', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /public class UiaHandleEntry \{[\s\S]*?public object el \{ get; set; \}[\s\S]*?public DateTime at \{ get; set; \}[\s\S]*?public bool sensitive \{ get; set; \}/)
   assert.match(src, /static readonly Dictionary<string, UiaHandleEntry> uiaEls = new Dictionary<string, UiaHandleEntry>\(\);/)
   assert.match(src, /public static void PruneUiaHandles\(\)/)
@@ -1227,7 +1237,7 @@ test('win-host UIA handle registry and cleanup run in C#', () => {
 })
 
 test('win-host stable-id assignment and hot UIA helpers avoid PowerShell New-Object allocations', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /function Assign-StableIds\(\$items, \$prev\) \{\s*return \[OSK\]::AssignStableIds\(\$items, \$prev\)\s*\}/)
   assert.match(src, /\$raw = \[System\.Collections\.ArrayList\]::new\(\)/)
   assert.match(src, /\$out = \[OSK\]::BuildNumberedItems\(\$raw, \$maxItems, \$bx, \$by, \$bw, \$bh, \[long\]\$hwnd, \[bool\]\$prefiltered\)/)
@@ -1239,7 +1249,7 @@ test('win-host stable-id assignment and hot UIA helpers avoid PowerShell New-Obj
 })
 
 test('win-host stable-id assignment runs in C# and reads JSON PSObject prev items', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
+  const src = hostSource().replace(/\r\n/g, '\n')
   assert.match(src, /using System\.Management\.Automation;/)
   assert.match(src, /public static List<NumberedOutItem> AssignStableIds\(object itemsArg, object prevArg\)/)
   assert.match(src, /static System\.Collections\.IEnumerable StableSeq\(object value\) \{[\s\S]{0,300}if \(value is string \|\| value is System\.Collections\.IDictionary\) return new object\[\] \{ value \};/)
@@ -1252,11 +1262,11 @@ test('win-host stable-id assignment runs in C# and reads JSON PSObject prev item
   assert.match(src, /while \(next <= 60 && used\[next\]\) next\+\+;\s*if \(next <= 60\) \{ list\[ii\]\.id = next; used\[next\] = true; next\+\+; \}/)
   assert.match(src, /\$items = @\(\[OSK\]::AssignStableIds\(\$items, \$prevList\)\)/)
   assert.match(src, /\[void\]\[OSK\]::AssignStableIds\(\$warmItems, \$null\)/)
-  assert.match(src, /Add-CachedType -Source \$cs -Name 'osk' -ReferencedAssemblies System\.Core, System\.Drawing, System\.Windows\.Forms, UIAutomationClient, UIAutomationTypes, System\.Management\.Automation, WindowsBase -Unsafe/)
+  assert.match(src, /Add-CachedType -Source \$cs -Name 'osk' -ReferencedAssemblies System\.Core, System\.Drawing, System\.Windows\.Forms, Accessibility, UIAutomationClient, UIAutomationTypes, System\.Management\.Automation, WindowsBase -Unsafe/)
 })
 
 test('win-host foreground info, monitor list and snapshot signature stay on hot C# path', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /public class ForegroundInfo \{[\s\S]*?public string hwnd \{ get; set; \}[\s\S]*?public string defaultBrowser \{ get; set; \}/)
   assert.match(src, /public static ForegroundInfo GetForegroundInfo\(string defaultBrowser\)/)
   assert.match(src, /bool secure = desk\.Length > 0 && !string\.Equals\(desk, "Default", StringComparison\.OrdinalIgnoreCase\);/)
@@ -1270,7 +1280,7 @@ test('win-host foreground info, monitor list and snapshot signature stay on hot 
 })
 
 test('win-host snapshot visibility pre-filter and item signature run in C#', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /public static List<UiaOutItem> FilterVisibleItems\(System\.Collections\.IEnumerable scan, int bx, int by, int bw, int bh, long hwnd, bool multiOwner\)/)
   assert.match(src, /if \(!multiOwner && hwnd != 0\) \{\s*string qn = it\.name \?\? "";\s*if \(qn\.Length == 0 \|\| qn\.Length > 48\) continue;\s*int qw = it\.w, qh = it\.h;\s*if \(qw < 8 \|\| qh < 8\) continue;\s*if \(\(double\)qw \* qh > \(double\)bw \* bh \* 0\.8\) continue;\s*int qcx = it\.x \+ \(int\)Math\.Round\(qw \/ 2\.0\);\s*int qcy = it\.y \+ \(int\)Math\.Round\(qh \/ 2\.0\);\s*if \(qcx < bx \|\| qcy < by \|\| qcx > bx \+ bw \|\| qcy > by \+ bh\) continue;\s*\}/)
   assert.match(src, /int cx = \(int\)Math\.Round\(\(double\)it\.x \+ \(double\)it\.w \/ 2\.0\);\s*int cy = \(int\)Math\.Round\(\(double\)it\.y \+ \(double\)it\.h \/ 2\.0\);\s*bool visible = true;\s*try \{ visible = PointVisibleFromWindow\(hwnd, cx, cy\); \} catch \{ visible = false; \}\s*if \(!visible\) continue;/)
@@ -1286,7 +1296,7 @@ test('win-host snapshot visibility pre-filter and item signature run in C#', () 
 })
 
 test('win-host numbered-item filtering and assembly run in C# with the same dedupe and window contract', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /public class NumberedOutItem \{[\s\S]*?public int id \{ get; set; \}[\s\S]*?public string name \{ get; set; \}[\s\S]*?public string role \{ get; set; \}[\s\S]*?public bool focused \{ get; set; \}[\s\S]*?public int x \{ get; set; \}[\s\S]*?public int y \{ get; set; \}[\s\S]*?public int w \{ get; set; \}[\s\S]*?public int h \{ get; set; \}[\s\S]*?public bool invoke \{ get; set; \}[\s\S]*?public bool settable \{ get; set; \}[\s\S]*?public bool sensitive \{ get; set; \}[\s\S]*?public bool isPassword \{ get; set; \}[\s\S]*?public string automationId \{ get; set; \}[\s\S]*?public string iid \{ get; set; \}[\s\S]*?public string source \{ get; set; \}[\s\S]*?public long window \{ get; set; \}/)
   assert.match(src, /public static List<NumberedOutItem> BuildNumberedItems\(System\.Collections\.IEnumerable raw, int maxItems, int bx, int by, int bw, int bh, long hwnd, bool prefiltered\)/)
   assert.match(src, /int cx = it\.x \+ \(int\)Math\.Round\(w \/ 2\.0\);\s*int cy = it\.y \+ \(int\)Math\.Round\(h \/ 2\.0\);/)
@@ -1301,7 +1311,7 @@ test('win-host numbered-item filtering and assembly run in C# with the same dedu
 })
 
 test('win-host monitor/capture geometry and numbered-item scan orchestration run in C#', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /public class MonitorSelection \{[\s\S]*?public int left \{ get; set; \}[\s\S]*?public string mode \{ get; set; \}[\s\S]*?public List<MonitorInfo> monitors \{ get; set; \}/)
   assert.match(src, /public class CaptureRectInfo \{[\s\S]*?public int x \{ get; set; \}[\s\S]*?public string mode \{ get; set; \}/)
   assert.match(src, /public static MonitorSelection ResolveMonitorSpec\(object specArg, object fgArg\)/)
@@ -1320,7 +1330,7 @@ test('win-host monitor/capture geometry and numbered-item scan orchestration run
 })
 
 test('win-host snapshot scan and render avoid extra PowerShell array and string copies', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /public class SnapJpegResult \{[\s\S]*?public int width \{ get; set; \}[\s\S]*?public int height \{ get; set; \}[\s\S]*?public string jpeg \{ get; set; \}[\s\S]*?public int bytes \{ get; set; \}[\s\S]*?public string error \{ get; set; \}/)
   assert.match(src, /static void ReadNumberedItemArrays\(object itemsArg, out int\[\] xs, out int\[\] ys, out int\[\] ws, out int\[\] hs, out int\[\] ids\)/)
   assert.match(src, /static SnapJpegResult SnapPendingJpegCore\(int maxEdge, int quality, int\[\] xs, int\[\] ys, int\[\] ws, int\[\] hs, int\[\] ids\)/)
@@ -1343,7 +1353,7 @@ test('SnapJpegMarkedOut renders fallback JPEG and rejects malformed numbered ite
   const script = [
     "$ErrorActionPreference = 'Stop'",
     `$raw = [IO.File]::ReadAllText('${hostPath}')`,
-    "$cut = $raw.LastIndexOf('while ($true) {')",
+    "$cut = $raw.IndexOf('foreach ($hostModule')",
     "if ($cut -lt 0) { throw 'host prefix marker missing' }",
     `$prefix = $raw.Substring(0, $cut).Replace('Join-Path $PSScriptRoot ''powershell-type-cache.ps1''', '''${cachePath}''')`,
     'Invoke-Expression $prefix',
@@ -1373,7 +1383,7 @@ test('SnapJpegMarkedOut renders fallback JPEG and rejects malformed numbered ite
 })
 
 test('win-host DXGI capture keeps GDI fallback, skips pointer-only frames and reads output descriptors safely', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
+  const src = hostSource().replace(/\r\n/g, '\n')
   assert.match(src, /static class DxgiGrabber/)
   assert.match(src, /public static bool TryCaptureScaled\(Rectangle r, int nw, int nh, byte\[\] dst, int dstride\)/)
   assert.match(src, /bool ok = mapped\.pData != IntPtr\.Zero;/)
@@ -1419,7 +1429,7 @@ test('win-host DXGI capture keeps GDI fallback, skips pointer-only frames and re
   assert.match(src, /o\[0\] = \(s0 & 0x00FFFFFFu\) \| \(\(s1 & 0xFFu\) << 24\);/)
   assert.match(src, /if \(rem > 0\) \{[\s\S]{0,180}\*tp\+\+ = \(byte\)s; \*tp\+\+ = \(byte\)\(s >> 8\); \*tp\+\+ = \(byte\)\(s >> 16\);/)
   assert.match(src, /#else\s+static void CopyStagingTo\(DibFrame dst, D3D11_MAPPED_SUBRESOURCE mapped, int offX, int offY\)/)
-  assert.match(src, /Add-CachedType -Source \$cs -Name 'osk' -ReferencedAssemblies System\.Core, System\.Drawing, System\.Windows\.Forms, UIAutomationClient, UIAutomationTypes, System\.Management\.Automation, WindowsBase -Unsafe/)
+  assert.match(src, /Add-CachedType -Source \$cs -Name 'osk' -ReferencedAssemblies System\.Core, System\.Drawing, System\.Windows\.Forms, Accessibility, UIAutomationClient, UIAutomationTypes, System\.Management\.Automation, WindowsBase -Unsafe/)
   const cacheSrc = readFileSync(new URL('../scripts/powershell-type-cache.ps1', import.meta.url), 'utf8')
   assert.match(cacheSrc, /\[switch\]\$Unsafe/)
   assert.match(cacheSrc, /CompilerOptions = '\/unsafe \/define:UNSAFE'/)
@@ -1429,9 +1439,10 @@ test('win-host DXGI capture keeps GDI fallback, skips pointer-only frames and re
 
 test('setup uses the shared manifest and removes its scratch directory safely', () => {
   const src = readFileSync(new URL('../setup.js', import.meta.url), 'utf8')
+  const verify = readFileSync(new URL('../runtime/setup-verify.js', import.meta.url), 'utf8')
   assert.match(src, /from '\.\/runtime\/manifest\.js'/)
-  assert.doesNotMatch(src, /rmdirSync\(join\(scratch, 'frames'\)\)/)
-  assert.match(src, /rmSync\(scratch, \{ recursive: true, force: true/)
+  assert.doesNotMatch(src + verify, /rmdirSync\(join\(scratch, 'frames'\)\)/)
+  assert.match(verify, /rmSync\(scratch, \{ recursive: true, force: true/)
   const manifest = readFileSync(new URL('../runtime/manifest.js', import.meta.url), 'utf8')
   assert.match(manifest, /'runtime\/manifest\.js'/)
   assert.match(manifest, /'scripts\/powershell-type-cache\.ps1'/)
@@ -1503,7 +1514,7 @@ test('browser CDP typing does not convert a following Send click into OS Enter',
 })
 
 test('live output schema declares the stats object returned by LiveRunner', () => {
-  const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  const src = readFileSync(new URL('../runtime/plugin-contracts-live-output.js', import.meta.url), 'utf8')
   const start = src.indexOf('const liveOutput =')
   const end = src.indexOf('render(_args, value)', start)
   assert.ok(start > 0 && end > start)
@@ -1512,7 +1523,7 @@ test('live output schema declares the stats object returned by LiveRunner', () =
 })
 
 test('win-host SnapWait caches timeout and state mark finish is guaranteed via finally', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /static bool pTimedOut = false;/)
   assert.match(src, /if \(pTimedOut\) return false;/)
   assert.match(src, /if \(left <= 0\) \{ pTimedOut = true; break; \}/)
@@ -1546,15 +1557,26 @@ test('isSensitiveFocusField shares policy label rules for recorded focus metadat
 })
 
 test('ui askPanel watchdog exists and selftests use a bounded runner', () => {
-  const src = readFileSync(new URL('../ui.js', import.meta.url), 'utf8')
-  assert.match(src, /watchdog = setTimeout\(\(\) => \{[\s\S]{0,160}done\('timeout'\)/)
-  assert.match(src, /clearTimeout\(watchdog\)/)
-  assert.match(src, /function runSelftest\([\s\S]{0,400}setTimeout\(/)
+  const approvalSrc = readFileSync(new URL('../runtime/ui-approval.js', import.meta.url), 'utf8')
+  const processSrc = readFileSync(new URL('../runtime/ui-powershell.js', import.meta.url), 'utf8')
+  assert.match(approvalSrc, /watchdog = setTimeout\(\(\) => \{[\s\S]{0,160}done\('timeout'\)/)
+  assert.match(approvalSrc, /clearTimeout\(watchdog\)/)
+  assert.match(processSrc, /function runSelftest\([\s\S]{0,400}setTimeout\(/)
 })
 
 test('workflow focus sensitivity reuses policy helper and dead matchValue is gone', () => {
-  const workflows = readFileSync(new URL('../workflows.js', import.meta.url), 'utf8')
-  const policy = readFileSync(new URL('../policy.js', import.meta.url), 'utf8')
+  const workflows = [
+    readFileSync(new URL('../workflows.js', import.meta.url), 'utf8'),
+    readFileSync(new URL('../runtime/workflow-recorder.js', import.meta.url), 'utf8'),
+    readFileSync(new URL('../runtime/workflow-record-focus.js', import.meta.url), 'utf8'),
+  ].join('\n')
+  const policy = [
+    readFileSync(new URL('../policy.js', import.meta.url), 'utf8'),
+    readFileSync(new URL('../runtime/policy-config.js', import.meta.url), 'utf8'),
+    readFileSync(new URL('../runtime/policy-sensitive.js', import.meta.url), 'utf8'),
+    readFileSync(new URL('../runtime/policy-identity.js', import.meta.url), 'utf8'),
+    readFileSync(new URL('../runtime/policy-evaluate.js', import.meta.url), 'utf8'),
+  ].join('\n')
   assert.match(workflows, /isSensitiveFocusField/)
   assert.doesNotMatch(policy, /function matchValue/)
 })
@@ -1580,7 +1602,7 @@ test('URL open policy follows the detected default browser and fails closed when
   assert.equal(guard.policyFor({ exe: 'doubao.exe' }, { action: 'open', text: url }).allowed, true)
   const unknown = new Guard({ driver: {}, bounds: BOUNDS, review: 'never', settle: 0, security: { allowedApps: ['chrome'] } })
   assert.throws(() => unknown.policyFor({ exe: 'doubao.exe' }, { action: 'open', text: url }), /allowedApps/)
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /function Get-DefaultBrowserExe/)
   assert.match(src, /return \[OSK\]::GetForegroundInfo\(\[string\]\$br\)/)
   assert.match(src, /defaultBrowser = defaultBrowser \?\? ""/)
@@ -1707,7 +1729,7 @@ test('SSE parser rejects oversized lines instead of buffering without bound', as
 })
 
 test('tinyWebSocket caps handshake headers and fragmented message bytes', () => {
-  const src = readFileSync(new URL('../browser-cdp.js', import.meta.url), 'utf8')
+  const src = readFileSync(new URL('../runtime/cdp-websocket-tiny.js', import.meta.url), 'utf8')
   assert.match(src, /MAX_WS_HEADER = 64 \* 1024/)
   assert.match(src, /MAX_WS_MESSAGE = 64 \* 1024 \* 1024/)
   assert.match(src, /upgrade header too large/)
@@ -1814,7 +1836,7 @@ test('guard.stays rejects a same-window focus change or an unverifiable focus pr
 })
 
 test('win-host default browser lookup uses a short TTL and quickly retries unknown results', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /\$script:defaultBrowserReadAt = \[DateTime\]::MinValue/)
   assert.match(src, /\$script:defaultBrowserTtlMs = 5000/)
   assert.match(src, /\$script:defaultBrowserRetryMs = 1000/)
@@ -1824,7 +1846,7 @@ test('win-host default browser lookup uses a short TTL and quickly retries unkno
 })
 
 test('win-host does not queue a new capture worker while the old capture is still busy', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /static bool pWorkerBusy = false;/)
   assert.match(src, /if \(pWorkerBusy\) \{[\s\S]{0,220}pErr = "previous screen capture is still running";[\s\S]{0,160}return;/)
   assert.match(src, /finally \{\s*lock \(pSync\) \{\s*pWorkerBusy = false;/)
@@ -2573,7 +2595,7 @@ test('OS typing does not fall back to the pre-borrow field when final focus has 
 })
 
 test('win-host RPC loop splices large base64 jpeg fields after JSON serialization', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   const loop = src.slice(src.lastIndexOf('while ($true) {'))
   assert.match(loop, /if \(\$null -ne \$res -and \$res\.PSObject\.Properties\['jpeg'\]\) \{/)
   assert.match(loop, /if \(\$jv -is \[string\] -and \$jv\.Length -gt 2048\) \{\s*\$jpeg = \$jv\s*\$res\.jpeg = '__OSK_JPEG__'/)

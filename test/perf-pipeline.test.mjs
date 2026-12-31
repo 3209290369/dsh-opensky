@@ -172,4 +172,18 @@ test('diffBatchState diffs whole view and target region in one diffMarkPair call
   assert.equal(wholeCalls, 1)
   assert.equal(out2.pixelChanged, true)
   assert.equal(out2.targetChanged, false)
+  let pairWholeCalls = 0
+  const wholePairDriver = {
+    async diffMark() { throw Error('whole-only pair should not fall back to diffMark') },
+    async diffMarkPair(rect) {
+      pairWholeCalls += 1
+      assert.equal(rect, null)
+      return { mismatch: false, changed: 3, total: 100, target: { mismatch: false, changed: 0, total: 0 } }
+    },
+  }
+  const out3 = await new Guard({ driver: wholePairDriver, bounds: { x: 0, y: 0, width: 1000, height: 1000 } })
+    .diffBatchState({ mark: {} }, null)
+  assert.equal(pairWholeCalls, 1, 'whole-only batches use the before-mark pair RPC too')
+  assert.equal(out3.pixelChanged, true)
+  assert.equal(out3.targetChanged, null)
 })

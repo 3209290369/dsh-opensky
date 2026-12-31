@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { hostSource } from './host-source.mjs'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { mkdtempSync, writeFileSync, existsSync, unlinkSync, readFileSync, utimesSync } from 'node:fs'
@@ -104,7 +105,7 @@ test('validate rejects type calls that specify both browser_ref and browser_text
 })
 
 test('win-host diffmark treats an explicit zero-size rect as no change instead of the whole mark', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   const block = src.slice(src.indexOf("'diffmark' {"), src.indexOf("'zoom' {"))
   assert.match(block, /An explicit empty\/invalid rect is not a request for the whole mark/)
   assert.match(block, /if \(\$rw -le 0 -or \$rh -le 0\) \{ return \[pscustomobject\]@\{ mismatch = \$false; changed = 0; total = 1 \} \}/)
@@ -161,6 +162,165 @@ test('waitFor success stops a later pointer step in the same batch from reusing 
   assert.equal(clicks, 0, 'a coordinate click after waitFor must not run against the pre-wait screenshot')
   assert.equal(out.stale, true)
   assert.match(out.notes.join('\n'), /interface already changed earlier in this batch/)
+})
+
+test('waitFor title re-binds a strict batch to a same-process #32770 dialog and continues keyboard steps', async () => {
+  const base = { hwnd: '100', pid: 40, title: '无标题 - Notepad', process: 'Notepad', exe: 'Notepad.exe', rect: [0, 0, 800, 600], dpi: 96 }
+  const dialog = { hwnd: '200', pid: 40, title: '另存为', process: '#32770', exe: 'Notepad.exe', rect: [100, 100, 600, 400], dpi: 96 }
+  let fgNow = { ...base }
+  const pressed = []
+  const typed = []
+  const driver = {
+    async foreground() { return { ...fgNow } },
+    async window(spec) {
+      return String(spec?.hwnd ?? '') === String(fgNow.hwnd)
+        ? { ...fgNow, exists: true, visible: true, foreground: true }
+        : { exists: false }
+    },
+    async press(key) { pressed.push(key); return true },
+    async type(text) { typed.push(text); return true },
+  }
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 800, height: 600 }, review: 'never', settle: 0, now: () => 5000 })
+  const obs = guard.installObservation({ fg: base, items: [], itemsAt: 5000 })
+  const engine = new Engine({ driver, guard, dataDir: mkdtempSync(join(tmpdir(), 'eng-waitfor-rebind-')), overlay: () => {} })
+  engine.waitFor = async () => {
+    fgNow = { ...dialog }
+    return { ok: true, ms: 4, message: 'waitFor satisfied after 4ms (title contains "另存为"): title matched' }
+  }
+  const out = await engine.runSteps([
+    { action: 'type', text: 'focus196 test\nhello\n12345', effect: 'none' },
+    { action: 'press', text: 'ctrl+shift+s', effect: 'none' },
+    { action: 'waitFor', expect: { title: '另存为' }, timeoutMs: 2500, intervalMs: 80, effect: 'none' },
+    { action: 'press', text: 'ctrl+a', effect: 'none' },
+    { action: 'type', text: 'C:\\Users\\User\\Desktop\\focus196-test.txt', effect: 'none' },
+    { action: 'press', text: 'enter', effect: 'none' },
+  ], { skipReview: true, verify: false, requireObservation: true, observationId: obs.id, taskWindow: { hwnd: '100' } })
+  assert.deepEqual(pressed, ['ctrl+shift+s', 'ctrl+a', 'enter'])
+  assert.equal(typed[0], 'focus196 test\nhello\n12345')
+  assert.equal(typed.slice(1).join(''), 'C:\\Users\\User\\Desktop\\focus196-test.txt')
+  assert.equal(out.stale, undefined)
+  assert.equal(out.interrupted, undefined)
+  assert.match(out.result, /waitFor satisfied after 4ms/)
+  assert.match(out.notes.join('\n'), /waitFor rebound: foreground switched to dialog "另存为" \(hwnd 200\)/)
+  assert.equal(guard.obsSeq, 2, 'one rebound observation was minted for the dialog')
+})
+
+test('waitFor title waits for a #32770 dialog to finish showing before re-binding', async () => {
+  const base = { hwnd: '100', pid: 40, title: '无标题 - Notepad', process: 'Notepad', exe: 'Notepad.exe', rect: [0, 0, 800, 600], dpi: 96 }
+  const preShow = { hwnd: '200', pid: 40, title: '另存为', process: '#32770', exe: 'Notepad.exe', rect: [110, 110, 520, 330], dpi: 96 }
+  const settledDialog = { ...preShow, rect: [100, 100, 600, 400] }
+  let fgNow = { ...base }
+  let phase = 0
+  const pressed = []
+  const typed = []
+  const driver = {
+    async foreground() {
+      if (phase > 0) {
+        phase++
+        if (phase === 3) fgNow = { ...settledDialog }
+      }
+      return { ...fgNow }
+    },
+    async window(spec) {
+      if (String(spec?.hwnd ?? '') !== String(fgNow.hwnd)) return { exists: false }
+      const visible = String(fgNow.hwnd) !== '200' || phase >= 4
+      return { ...fgNow, exists: true, visible, foreground: true }
+    },
+    async press(key) { pressed.push(key); return true },
+    async type(text) { typed.push(text); return true },
+  }
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 1200, height: 900 }, review: 'never', settle: 0, now: () => 5000 })
+  const obs = guard.installObservation({ fg: base, items: [], itemsAt: 5000 })
+  const engine = new Engine({ driver, guard, dataDir: mkdtempSync(join(tmpdir(), 'eng-waitfor-settle-')), overlay: () => {} })
+  engine.waitFor = async () => {
+    phase = 1
+    fgNow = { ...preShow }
+    return { ok: true, ms: 3, message: 'waitFor satisfied after 3ms (title contains "另存为"): title matched' }
+  }
+  const out = await engine.runSteps([
+    { action: 'type', text: 'focus196 test\nhello\n12345', effect: 'none' },
+    { action: 'press', text: 'ctrl+shift+s', effect: 'none' },
+    { action: 'waitFor', expect: { title: '另存为' }, timeoutMs: 2500, intervalMs: 80, effect: 'none' },
+    { action: 'press', text: 'ctrl+a', effect: 'none' },
+    { action: 'type', text: 'C:\\Users\\User\\Desktop\\focus196-test.txt', effect: 'none' },
+    { action: 'press', text: 'enter', effect: 'none' },
+  ], { skipReview: true, verify: false, requireObservation: true, observationId: obs.id, taskWindow: { hwnd: '100' } })
+  assert.deepEqual(pressed, ['ctrl+shift+s', 'ctrl+a', 'enter'], 'keyboard steps continue only after the dialog settles')
+  assert.equal(typed[0], 'focus196 test\nhello\n12345')
+  assert.equal(typed.slice(1).join(''), 'C:\\Users\\User\\Desktop\\focus196-test.txt')
+  assert.equal(out.stale, undefined)
+  assert.match(out.notes.join('\n'), /waitFor rebound: foreground switched to dialog "另存为" \(hwnd 200\)/)
+})
+
+test('waitFor title keeps the fail-closed path when a #32770 dialog never becomes visible', async () => {
+  const base = { hwnd: '100', pid: 40, title: '无标题 - Notepad', process: 'Notepad', exe: 'Notepad.exe', rect: [0, 0, 800, 600], dpi: 96 }
+  const hidden = { hwnd: '200', pid: 40, title: '另存为', process: '#32770', exe: 'Notepad.exe', rect: [110, 110, 520, 330], dpi: 96 }
+  let fgNow = { ...base }
+  const pressed = []
+  const driver = {
+    async foreground() { return { ...fgNow } },
+    async window(spec) {
+      return String(spec?.hwnd ?? '') === '200'
+        ? { ...hidden, exists: true, visible: false, foreground: true }
+        : { ...fgNow, exists: true, visible: true, foreground: true }
+    },
+    async press(key) { pressed.push(key); return true },
+    async type() { return true },
+  }
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 1200, height: 900 }, review: 'never', settle: 0, now: Date.now })
+  const obs = guard.installObservation({ fg: base, items: [], itemsAt: guard.now() })
+  const engine = new Engine({ driver, guard, dataDir: mkdtempSync(join(tmpdir(), 'eng-waitfor-hidden-')), overlay: () => {} })
+  engine.waitFor = async () => {
+    fgNow = { ...hidden }
+    return { ok: true, ms: 2, message: 'waitFor satisfied after 2ms (title contains "另存为"): title matched' }
+  }
+  const started = Date.now()
+  const out = await engine.runSteps([
+    { action: 'type', text: 'hi', effect: 'none' },
+    { action: 'press', text: 'ctrl+shift+s', effect: 'none' },
+    { action: 'waitFor', expect: { title: '另存为' }, timeoutMs: 2500, intervalMs: 80, effect: 'none' },
+    { action: 'press', text: 'ctrl+a', effect: 'none' },
+    { action: 'type', text: 'C:\\Temp\\x.txt', effect: 'none' },
+    { action: 'press', text: 'enter', effect: 'none' },
+  ], { skipReview: true, verify: false, requireObservation: true, observationId: obs.id, taskWindow: { hwnd: '100' } })
+  assert.deepEqual(pressed, ['ctrl+shift+s'], 'no keyboard step runs on a dialog that never became visible')
+  assert.equal(out.stale, true)
+  assert.match(out.notes.join('\n'), /StaleObservation/)
+  assert.ok(Date.now() - started >= 800, `settle polling is bounded near its deadline (${Date.now() - started}ms)`)
+})
+
+test('waitFor title never re-binds to a foreign-process window or a non-dialog window', async () => {
+  const base = { hwnd: '100', pid: 40, title: '无标题 - Notepad', process: 'Notepad', exe: 'Notepad.exe', rect: [0, 0, 800, 600], dpi: 96 }
+  for (const other of [
+    { hwnd: '300', pid: 99, title: '另存为', process: '#32770', exe: 'Other.exe', rect: [100, 100, 600, 400], dpi: 96 },
+    { hwnd: '201', pid: 40, title: '另存为', process: 'Notepad', exe: 'Notepad.exe', rect: [100, 100, 600, 400], dpi: 96 },
+  ]) {
+    let fgNow = { ...base }
+    const pressed = []
+    const driver = {
+      async foreground() { return { ...fgNow } },
+      async press(key) { pressed.push(key); return true },
+      async type() { return true },
+    }
+    const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 800, height: 600 }, review: 'never', settle: 0, now: () => 5000 })
+    const obs = guard.installObservation({ fg: base, items: [], itemsAt: 5000 })
+    const engine = new Engine({ driver, guard, dataDir: mkdtempSync(join(tmpdir(), 'eng-waitfor-rebind-neg-')), overlay: () => {} })
+    engine.waitFor = async () => {
+      fgNow = { ...other }
+      return { ok: true, ms: 2, message: 'waitFor satisfied after 2ms (title contains "另存为"): title matched' }
+    }
+    const out = await engine.runSteps([
+      { action: 'type', text: 'hi', effect: 'none' },
+      { action: 'press', text: 'ctrl+shift+s', effect: 'none' },
+      { action: 'waitFor', expect: { title: '另存为' }, timeoutMs: 2500, intervalMs: 80, effect: 'none' },
+      { action: 'press', text: 'ctrl+a', effect: 'none' },
+      { action: 'type', text: 'C:\\Temp\\x.txt', effect: 'none' },
+      { action: 'press', text: 'enter', effect: 'none' },
+    ], { skipReview: true, verify: false, requireObservation: true, observationId: obs.id, taskWindow: { hwnd: '100' } })
+    assert.deepEqual(pressed, ['ctrl+shift+s'], 'no keyboard step may run on an unrelated window')
+    assert.equal(out.stale, true)
+    assert.match(out.notes.join('\n'), /StaleObservation/)
+  }
 })
 
 test('observation verification fails closed when the observation itself lacks pid/process/rect/dpi', async () => {
@@ -761,7 +921,7 @@ test('validate enforces the same browser_ref rules for camelCase browserRef', ()
 })
 
 test('win-host snap reports the virtual-screen clamped rect used for capture', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /public static int\[\] ClampRect\(int x, int y, int w, int h\)/)
   assert.match(src, /\$cr = \[OSK\]::ClampRect\(\[int\]\$req\.rect\[0\], \[int\]\$req\.rect\[1\], \[int\]\$req\.rect\[2\], \[int\]\$req\.rect\[3\]\)/)
   assert.match(src, /\$cx = \[int\]\$cr\[0\]; \$cy = \[int\]\$cr\[1\]/)
@@ -771,11 +931,13 @@ test('win-host snap reports the virtual-screen clamped rect used for capture', (
 test('WindowsDriver snap forwards an explicit region rect to the host', async () => {
   const d = new WindowsDriver({ dataDir: mkdtempSync(join(tmpdir(), 'opensky-drv-')) })
   let seen = null
-  d.call = async (action, args) => { seen = { action, args }; return { jpeg: '' } }
-  await d.snap({ maxEdge: 360, quality: 25, rect: { x: 10, y: 20, width: 300, height: 400 } })
+  d.call = async (action, args) => { seen = { action, args }; return { jpeg: '', timings: { prep: 1, capture: 2, render: 3 } } }
+  const out = await d.snap({ maxEdge: 360, quality: 25, rect: { x: 10, y: 20, width: 300, height: 400 } })
   assert.equal(seen.action, 'snap')
   assert.deepEqual(seen.args.rect, [10, 20, 300, 400])
   assert.equal(seen.args.maxEdge, 360)
+  assert.equal(seen.args.timings, true)
+  assert.deepEqual(out.timings, { prep: 1, capture: 2, render: 3 })
 })
 
 test('WorkflowRecorder skips typing when focus is a sensitive field', () => {
@@ -1026,6 +1188,58 @@ test('zoomRegion coerces numeric string coordinates before adding width/height',
   assert.match(out, /Zoomed region/)
   assert.deepEqual(got, { x: 100, y: 150, w: 200, h: 120 })
 })
+test('zoomRegion previews a target window whole or as a window-local grid region', async () => {
+  let got = null, policyInfo = null
+  const engine = Object.create(Engine.prototype)
+  engine.driver = {
+    async window({ hwnd }) { return { exists: true, visible: true, iconic: false, hwnd, pid: 777, title: '计算器', exe: 'CalculatorApp.exe', rect: [100, 200, 800, 600] } },
+    async zoom({ rect }) { got = rect; return { jpeg: Buffer.from('winjpeg'), width: 800, height: 600 } },
+  }
+  engine.guard = {
+    lastZoom: null, toPx: (x, y) => ({ x, y }),
+    policyFor: (info) => { policyInfo = info; return { allowed: true } },
+  }
+  const full = await engine.zoomRegion({ action: 'zoom', hwnd: '777', effect: 'none' }, () => {})
+  assert.match(full, /Window preview "计算器" \(hwnd 777\) whole window/)
+  assert.deepEqual(got, { x: 100, y: 200, w: 800, h: 600 })
+  assert.equal(engine.guard.lastZoom.hwnd, '777')
+  const sub = await engine.zoomRegion({ action: 'zoom', hwnd: '777', x: 100, y: 200, w: 300, h: 400, effect: 'none' }, () => {})
+  assert.match(sub, /region x=100 y=200 w=300 h=400/)
+  assert.deepEqual(got, { x: 180, y: 320, w: 240, h: 240 })
+  assert.deepEqual(engine.guard.lastZoom.grid, { x: 100, y: 200, w: 300, h: 400 })
+  assert.equal(policyInfo.hwnd, '777')
+})
+
+test('zoomRegion guards target windows and previews explicit screen rects', async () => {
+  const make = (info) => {
+    let zoomed = 0
+    const engine = Object.create(Engine.prototype)
+    engine.driver = {
+      async window() { return info },
+      async zoom({ rect }) { zoomed++; return { jpeg: Buffer.from('r'), width: rect.w, height: rect.h } },
+    }
+    engine.guard = { lastZoom: null, toPx: (x, y) => ({ x, y }), policyFor: () => ({ allowed: true }) }
+    return { engine, zooms: () => zoomed }
+  }
+  const host = make({ exists: true, visible: true, hwnd: '9', title: 'DSH', exe: 'DeepSeek Harness.exe', pid: 9, rect: [0, 0, 600, 400] })
+  assert.match(await host.engine.zoomRegion({ action: 'zoom', hwnd: '9', effect: 'none' }, () => {}), /SensitiveWindowBlocked/)
+  assert.equal(host.zooms(), 0)
+  const hidden = make({ exists: true, visible: true, iconic: true, hwnd: '8', title: '记事本', pid: 8, rect: [10, 10, 300, 200] })
+  assert.match(await hidden.engine.zoomRegion({ action: 'zoom', hwnd: '8', effect: 'none' }, () => {}), /minimized or hidden/)
+  const missing = make({ exists: false, hwnd: '7' })
+  assert.match(await missing.engine.zoomRegion({ action: 'zoom', hwnd: '7', effect: 'none' }, () => {}), /was not found/)
+  const denied = make({ exists: true, visible: true, hwnd: '6', title: '记事本', pid: 6, rect: [10, 10, 300, 200] })
+  denied.engine.guard.policyFor = () => { throw Error('AppPolicyBlocked: denied') }
+  assert.match(await denied.engine.zoomRegion({ action: 'zoom', hwnd: '6', effect: 'none' }, () => {}), /Zoom failed: AppPolicyBlocked/)
+  const rects = make(null)
+  let got = null
+  rects.engine.driver.zoom = async ({ rect }) => { got = rect; return { jpeg: Buffer.from('r'), width: rect.w, height: rect.h } }
+  const out = await rects.engine.zoomRegion({ action: 'zoom', rect: { x: 10, y: 20, w: 300, h: 200 }, effect: 'none' }, () => {})
+  assert.match(out, /Captured screen region x=10 y=20 w=300 h=200/)
+  assert.deepEqual(got, { x: 10, y: 20, w: 300, h: 200 })
+  assert.equal(rects.engine.guard.lastZoom.hwnd, undefined)
+})
+
 test('waitFor change detection marks the current monitor view', async () => {
   let markArgs = null
   const engine = Object.create(Engine.prototype)
@@ -1537,6 +1751,24 @@ test('reflectBatch does not report NoVisibleChange when pixel mark evidence is u
   assert.equal(out.stop, false)
 })
 
+test('reflectBatch skips pixel diff when before/after already show a visible change', async () => {
+  let diffCalls = 0
+  const driver = { diffMark: async () => { diffCalls += 1; return { changed: 1, total: 10, mismatch: false } } }
+  const guard = new Guard({ driver, bounds: { x: 0, y: 0, width: 1000, height: 1000 }, review: 'never', settle: 0 })
+  const base = {
+    obsId: 'o1', at: 1,
+    fg: { hwnd: '1', process: 'App', title: 'app' },
+    focus: { hwnd: '1', field: null },
+    controls: [], uiaHash: 'same', uiaCount: 2,
+    mark: { left: 0, top: 0, width: 1000, height: 1000 },
+  }
+  const out = await guard.reflectBatch(base, { ...base, obsId: 'o2', at: 2, uiaHash: 'new', uiaCount: 3 }, [{ action: 'click', x: 10, y: 10, effect: 'none' }])
+  assert.equal(diffCalls, 0)
+  assert.equal(out.reflection.classification, 'Changed')
+  assert.match(out.message, /UIA 2->3/)
+  assert.equal(out.reflection.evidence.pixel.pixelChanged, false)
+})
+
 test('browser DOM focus rejects read-only fields', async () => {
   const browser = Object.create(BrowserCDP.prototype)
   browser.resolveRef = () => ({})
@@ -1792,7 +2024,7 @@ test('workflow lock release never deletes a lock owned by another process', () =
 })
 
 test('win-host TypeText turns lone CR into Enter and treats CRLF as a single Enter', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.doesNotMatch(src, /if \(c == '\\r'\) continue;/, 'lone CR must not be dropped')
   const m = /public static void TypeText\(string s\) \{([\s\S]*?)\n  \}/.exec(src)
   assert.ok(m, 'TypeText exists')
@@ -1801,7 +2033,7 @@ test('win-host TypeText turns lone CR into Enter and treats CRLF as a single Ent
 })
 
 test('win-host KeyEvent marks PrintScreen and NumLock as extended keys', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   const m = /static bool Extended\(ushort vk\) \{([\s\S]*?)\n  \}/.exec(src)
   assert.ok(m, 'Extended() helper exists')
   assert.match(m[1], /vk == 0x2C/, 'PrintScreen must carry KEYEVENTF_EXTENDEDKEY')
@@ -1995,7 +2227,7 @@ test('BrowserCDP.scrollBy marks failed wheel dispatch as ambiguousInput', async 
 })
 
 test('host setvalue keeps success even if restoring the background window fails', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   const start = src.indexOf("'setvalue' {")
   assert.ok(start > 0)
   const block = src.slice(start, start + 2200)
@@ -2094,6 +2326,7 @@ test('driver shortcuts runs in a one-shot process and never occupies the RPC hos
   let spawned = null
   const driver = new WindowsDriver({
     dataDir: dir,
+    host: 'powershell',
     spawnImpl: (file, args, opts) => {
       spawned = { file, args, opts }
       queueMicrotask(() => {
@@ -2115,6 +2348,35 @@ test('driver shortcuts runs in a one-shot process and never occupies the RPC hos
   assert.equal(out.shortcuts[0].keys, 'Ctrl+S')
   assert.equal(out.scanned, 4)
   assert.equal(out.expanded, 1)
+})
+
+test('driver shortcuts defaults to the native one-shot flag when a native binary exists', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'drv-shortcut-rust-'))
+  const child = new EventEmitter()
+  child.stdout = new PassThrough()
+  child.stderr = new PassThrough()
+  child.stdin = new PassThrough()
+  let spawned = null
+  let stdinRaw = ''
+  child.stdin.on('data', (c) => { stdinRaw += c.toString() })
+  const driver = new WindowsDriver({
+    dataDir: dir,
+    nativeBin: process.execPath,
+    spawnImpl: (file, args, opts) => {
+      spawned = { file, args, opts }
+      queueMicrotask(() => {
+        child.stdout.write(JSON.stringify({ shortcuts: [], scanned: 1, expanded: 0, ms: 12 }) + '\n')
+        child.emit('close', 0)
+      })
+      return child
+    },
+  })
+  const out = await driver.shortcuts({ hwnd: '77', maxMs: 800 })
+  assert.equal(spawned.file, process.execPath)
+  assert.deepEqual(spawned.args, ['--shortcuts'])
+  assert.deepEqual(JSON.parse(stdinRaw.trim()), { maxItems: 160, maxNodes: 600, maxMs: 800, hwnd: '77' })
+  assert.equal(out.scanned, 1)
+  assert.equal(driver.child, null)
 })
 
 test('driver stop cancels a pending one-shot shortcut scan', async () => {
@@ -2193,7 +2455,7 @@ test('guard signature distinguishes browser refs, browser text and window bindin
 })
 
 test('win-host scan and snapshot reuse bind the measured foreground hwnd and JPEG options', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /function Get-NumberedItems\(\[int\]\$maxItems, \$cap = \$null, \[long\]\$hwnd = 0, \[long\[\]\]\$extraHwnds = @\(\), \[switch\]\$Prewarm, \[int\]\$ScanCap = 0\)/)
   assert.match(src, /if \(\$ScanCap -le 0\) \{ \$ScanCap = \[Math\]::Min\(\$scanCapLimit, \[Math\]::Max\(12, \$maxItems \+ 10\)\) \}/)
   assert.match(src, /\$scan = if \(\$Prewarm\) \{ Uia-Items 300 \$ScanCap \$lh -Prewarm -BudgetMs 900 \} else \{ Uia-Items 300 \$ScanCap \$lh \}\s*\$scanItems = @\(\$scan\)\s*if \(\$scanItems\.Count -ge \$ScanCap\) \{ \$hitCap = \$true \}\s*\$filtered = \[OSK\]::FilterVisibleItems\(\$scanItems, \$bx, \$by, \$bw, \$bh, \$lh, \[bool\]\$multiOwner\)\s*if \(\$filtered\.Count -gt 0\) \{ \$raw\.AddRange\(\$filtered\) \}/)
@@ -2235,7 +2497,7 @@ test('win-host scan and snapshot reuse bind the measured foreground hwnd and JPE
 })
 
 test('win-host warm action prewarms capture and scan without consuming the cold-scan budget', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /if \(uiaWarmed \|\| prewarm\) budget = budgetMs; else uiaWarmed = true;/)
   assert.match(src, /'warm' \{[\s\S]{0,1800}Get-NumberedItems 30 \$null \(\[long\]\$fg\.hwnd\) @\(\) -Prewarm[\s\S]{0,700}SnapPendingHashes\(\)[\s\S]{0,260}SnapPendingJpeg\(900, 68/)
 })
@@ -2273,7 +2535,7 @@ test('waitForForegroundChange surfaces abort checks instead of waiting out the t
 })
 
 test('win-host focused-field password label heuristic excludes document nodes', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.doesNotMatch(src, /-not \$isPass -and \(\$role -eq 'edit' -or \$role -eq 'document'\)/)
   assert.match(src, /-not \$isPass -and \(\$role -eq 'edit' -or \$role -eq 'combobox'\)/)
   // UIA item formatting and focus reports share one expanded sensitive-field heuristic.
@@ -2318,7 +2580,7 @@ test('first-step workflow setValue verifies the recorded window before writing t
 })
 
 test('win-host shortcut scanner accepts every named key the Node chord validator accepts', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   const line = src.split(/\r?\n/).find((l) => l.includes('$s -notmatch'))
   assert.ok(line, 'Normalize-AccelText validator must exist')
   for (const key of ['capslock', 'numlock', 'scrolllock', 'pause', 'menu', 'insert', 'printscreen']) {
@@ -2327,7 +2589,7 @@ test('win-host shortcut scanner accepts every named key the Node chord validator
 })
 
 test('win-host invoke keeps success even if restoring the background window fails', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   const block = src.slice(src.indexOf("'invoke' {"), src.indexOf("'setvalue' {"))
   assert.match(block, /\$pat\.Invoke\(\)/)
   assert.match(block, /if \(\$borrow\) \{ try \{ Start-Sleep -Milliseconds 60; \[OSK\]::RestoreAfterBackground\(\$target\) \} catch \{\} \}/)
@@ -2473,7 +2735,7 @@ test('strict mode blocks stale move and region actions before reusing old coordi
 })
 
 test('win-host borrow keeps a newly opened foreground through later steps and clears failed borrow state', () => {
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   assert.match(src, /bHaveInvokeFg = false, bHoldRestore = false;/)
   const begin = src.slice(src.indexOf('public static bool BorrowBegin'), src.indexOf('public static int BorrowEnd'))
   assert.ok(begin.length > 0)
@@ -2580,7 +2842,7 @@ test('press RPC timeout covers max repeat/hold and host key-up is wrapped in fin
   // 20 * (3 keys * 16 ms + 2000 ms hold) + 19 * 50 ms gap = 41910 ms + 5 s margin.
   assert.equal(seen.timeoutMs, 46910)
   assert.ok(seen.timeoutMs >= 42000, 'timeout must exceed the worst valid key chord duration')
-  const src = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const src = hostSource()
   const chord = src.slice(src.indexOf('public static void KeyChordEx'), src.indexOf('public static string CropPng'))
   assert.match(chord, /try \{[\s\S]*while \(down < vks\.Length\)[\s\S]*\} finally \{[\s\S]*KeyEvent\(\(ushort\)vks\[i\], false\)/)
 })
@@ -2595,12 +2857,16 @@ test('cancelled/taken-over borrow state is reset without restoring stale focus o
   assert.deepEqual(await d.borrowReset(), { reset: true })
   assert.equal(seen.action, 'borrow_reset')
   assert.equal(seen.opts.borrowCleanup, true)
-  const host = readFileSync(new URL('../scripts/win-host.ps1', import.meta.url), 'utf8')
+  const host = hostSource()
   const reset = host.slice(host.indexOf('public static void BorrowReset'), host.indexOf('// Background InvokePattern'))
   assert.ok(reset.length > 0)
   assert.match(reset, /bUserFg = IntPtr\.Zero;[\s\S]*bTargetFg = IntPtr\.Zero;[\s\S]*bHaveOrigCursor = false;[\s\S]*bHoldRestore = false;/)
   assert.match(host, /'borrow_reset' \{[\s\S]*\[OSK\]::BorrowReset\(\)/)
-  const index = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  const index = [
+    readFileSync(new URL('../runtime/tool-command.js', import.meta.url), 'utf8'),
+    readFileSync(new URL('../runtime/tool-live.js', import.meta.url), 'utf8'),
+    readFileSync(new URL('../runtime/tool-live-borrow.js', import.meta.url), 'utf8'),
+  ].join('\n')
   const resetCalls = index.match(/drv\.borrowReset\(\)/g) || []
   assert.ok(resetCalls.length >= 2, 'both opensky_command and opensky_live cleanup paths must call borrowReset on cancel/stop')
 })
@@ -2625,7 +2891,10 @@ test('guard.before skips markScreen/captureFrame for copy_region and record', as
 
 test('drag documentation matches absolute endpoint semantics', () => {
   const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8')
-  const decl = readFileSync(new URL('../live.js', import.meta.url), 'utf8')
+  const decl = [
+    readFileSync(new URL('../live.js', import.meta.url), 'utf8'),
+    readFileSync(new URL('../runtime/live-contract.js', import.meta.url), 'utf8'),
+  ].join('\n')
   assert.match(readme, /drag 拖动.*起点 `\(x,y\)`、终点 `\(w,h\)`/)
   assert.doesNotMatch(readme, /drag 拖动.*终点 `\(x\+w, y\+h\)`/)
   assert.match(decl, /drag \(x,y start → w,h end\)/)
@@ -3193,7 +3462,14 @@ test('non-strict local pointer actions still validate target window policy', asy
   await assert.rejects(() => denied.assertPointerTargets({ action: 'setValue', item: { target: { window: '200' } } }), /denyApps/)
   const allowed = new Guard({ driver, bounds: { x: 0, y: 0, width: 1000, height: 1000 }, review: 'never', settle: 0 })
   await assert.doesNotReject(() => allowed.assertPointerTargets({ action: 'click', x: 500, y: 500, effect: 'none' }))
-  const engineSrc = readFileSync(new URL('../engine.js', import.meta.url), 'utf8')
+  const engineSrc = [
+    readFileSync(new URL('../engine.js', import.meta.url), 'utf8'),
+    ...['engine-core.js', 'engine-core-borrow.js', 'engine-core-runtime.js', 'engine-core-window.js', 'engine-core-steps.js', 'engine-wait.js', 'engine-zoom.js', 'engine-steps.js', 'engine-perform.js', 'engine-commands.js',
+      'engine-perform-pointer.js', 'engine-perform-open.js', 'engine-perform-click.js', 'engine-perform-motion.js',
+      'engine-perform-input.js', 'engine-perform-press.js',
+      'engine-perform-type.js', 'engine-perform-type-browser.js', 'engine-perform-type-focus.js', 'engine-perform-type-os.js', 'engine-perform-set-value.js', 'engine-perform-media.js']
+      .map((name) => readFileSync(new URL(`../runtime/${name}`, import.meta.url), 'utf8')),
+  ].join('\n')
   assert.match(engineSrc, /if \(!strict && \['click', 'double_click', 'right_click', 'drag', 'scroll', 'move', 'setValue'\]\.includes\(current\.action\) && typeof this\.guard\.assertPointerTargets === 'function'\)/)
 })
 
@@ -3227,7 +3503,14 @@ test('cross-window APP_POLICY_BLOCKED is returned as a skipped-step note instead
 })
 
 test('coordinate click UIA invoke only uses controls owned by the observed foreground window', () => {
-  const src = readFileSync(new URL('../engine.js', import.meta.url), 'utf8')
+  const src = [
+    readFileSync(new URL('../engine.js', import.meta.url), 'utf8'),
+    ...['engine-core.js', 'engine-core-borrow.js', 'engine-core-runtime.js', 'engine-core-window.js', 'engine-core-steps.js', 'engine-wait.js', 'engine-zoom.js', 'engine-steps.js', 'engine-perform.js', 'engine-commands.js',
+      'engine-perform-pointer.js', 'engine-perform-open.js', 'engine-perform-click.js', 'engine-perform-motion.js',
+      'engine-perform-input.js', 'engine-perform-press.js',
+      'engine-perform-type.js', 'engine-perform-type-browser.js', 'engine-perform-type-focus.js', 'engine-perform-type-os.js', 'engine-perform-set-value.js', 'engine-perform-media.js']
+      .map((name) => readFileSync(new URL(`../runtime/${name}`, import.meta.url), 'utf8')),
+  ].join('\n')
   assert.match(src, /const obsWindow = ctx\?\.obsWindow \?\? target \?\? null/)
   assert.match(src, /String\(candidate\.target\.window\) === String\(obsWindow\)/)
   assert.match(src, /obsWindow: roundObs\?\.window \|\| this\.guard\.observation\?\.window \|\| null/)

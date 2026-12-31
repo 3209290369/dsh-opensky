@@ -57,11 +57,15 @@ test('concurrent installer cannot remove the lock or the previous version', t =>
   assert.equal(fs.readFileSync(join(ctx.vendor, 'main'), 'utf8'), 'old')
 })
 
-test('package manifest declares DSH 0.3 compatibility metadata', () => {
+test('package manifest declares DSH 0.4 compatibility metadata', () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   assert.equal(pkg.engines.node, '>=20')
-  assert.equal(pkg.engines.dsh, '>=0.2.2-rc.1 <0.4.0-0')
+  assert.equal(pkg.engines.dsh, '>=0.2.2-rc.1 <0.5.0-0')
   assert.equal(pkg.dsh.manifestVersion, 1)
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml')
   assert.deepEqual(pkg.dsh.bundle.platforms, ['win32'])
+  assert.equal(pkg.version, '2.1.4')
+  assert.equal(pkg.files.includes('native/'), false, 'package files must not pull in native/openskyd/target build artifacts')
+  assert.ok(pkg.files.includes('native/openskyd/src/'))
+  assert.ok(pkg.files.includes('scripts/'))
 })

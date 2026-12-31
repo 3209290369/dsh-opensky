@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { LiveRunner } from '../live.js'
+import { planRound } from '../live-round.js'
+import { actions, tool, validate } from '../commands.js'
 
 const click = JSON.stringify({ steps: [{ action: 'click', x: 50, y: 50, effect: 'none' }] })
 function simulate({ args = [], finish = 'tool-calls', first = {}, text = '', extra = [] }) {
@@ -175,4 +177,85 @@ test('first capture permission or storage failure pauses without any model reque
     assert.match(out.error, storage ? /磁盘空间/ : /不允许截图/)
     assert.deepEqual([requests, captures, out.rounds], [0, 1, 0])
   }
+})
+
+test('local repeat/each groups expand into flat guarded steps before execution', async () => {
+  const args = JSON.stringify({
+    steps: [
+      {
+        action: 'each', effect: 'none', values: ['alpha', 'beta'],
+        steps: [
+          { action: 'type', text: '{i}:{item}' },
+          { action: 'press', text: 'tab' },
+        ],
+      },
+      { action: 'repeat', effect: 'none', times: 2, steps: [{ action: 'press', text: 'down' }] },
+    ],
+  })
+  const { executions, out } = await simulate({ args: [args] })
+  assert.equal(out.reason, 'done')
+  assert.equal(executions.length, 1)
+  assert.deepEqual(executions[0].map(s => [s.action, s.text, s.effect]), [
+    ['type', '1:alpha', 'none'],
+    ['press', 'tab', 'none'],
+    ['type', '2:beta', 'none'],
+    ['press', 'tab', 'none'],
+    ['press', 'down', 'none'],
+    ['press', 'down', 'none'],
+  ])
+})
+
+test('local group validation rejects unsafe inner actions, nesting and oversized plans', () => {
+  assert.equal(actions.includes('repeat'), true)
+  assert.equal(actions.includes('each'), true)
+  assert.ok(tool.parameters.properties.steps.items.properties.times)
+  assert.ok(tool.parameters.properties.steps.items.properties.values)
+  assert.equal(tool.parameters.properties.steps.items.properties.steps.maxItems, 6)
+  assert.throws(
+    () => validate([{ action: 'repeat', effect: 'none', times: 2, steps: [{ action: 'open', text: 'notepad' }] }]),
+    /inner step 1 must be one of/,
+  )
+  assert.throws(
+    () => validate([{ action: 'repeat', effect: 'none', times: 1, steps: [{ action: 'repeat', times: 2, steps: [{ action: 'press', text: 'down' }] }] }]),
+    /inner step 1 must be one of/,
+  )
+  assert.throws(
+    () => validate([{ action: 'repeat', effect: 'none', times: 20, steps: [{ action: 'press', text: 'down' }, { action: 'press', text: 'up' }] }]),
+    /expands to 40 actions; limit is 32/,
+  )
+  assert.throws(
+    () => validate([{ action: 'repeat', effect: 'none', times: 21, steps: [{ action: 'press', text: 'down' }] }]),
+    /"times" must be an integer 1–20/,
+  )
+  assert.throws(
+    () => validate([{ action: 'each', effect: 'none', values: [1], steps: [{ action: 'type', text: '{item}' }] }]),
+    /"values" must contain 1–20 strings/,
+  )
+  const inherited = validate([{ action: 'repeat', effect: 'delete', times: 1, steps: [{ action: 'press', text: 'delete' }] }])
+  assert.equal(inherited[0].effect, 'delete')
+  const overridden = validate([{ action: 'repeat', effect: 'delete', times: 1, steps: [{ action: 'press', text: 'delete', effect: 'none' }] }])
+  assert.equal(overridden[0].effect, 'none')
+  const blocked = planRound([{
+    id: 'grp', index: 0, name: 'desktop',
+    args: JSON.stringify({ steps: [{ action: 'repeat', effect: 'none', times: 2, steps: [{ action: 'press', text: 'ctrl+shift+escape' }] }] }),
+  }], 1, () => {})
+  assert.match(blocked.error, /Blocked system shortcut "ctrl\+shift\+escape"/)
+  assert.equal(blocked.calls[0].steps, undefined)
+  for (const chord of ['win+r', 'WIN + R', 'meta+r', 'win+l', 'meta+l', 'win+d', 'meta+d', 'control+alt+del']) {
+    const alias = planRound([{
+      id: 'alias', index: 0, name: 'desktop',
+      args: JSON.stringify({ steps: [{ action: 'press', text: chord }] }),
+    }], 1, () => {})
+    assert.match(alias.error, /Blocked system shortcut/, chord)
+    assert.equal(alias.calls[0].steps, undefined, chord)
+  }
+  const afterOpen = planRound([{
+    id: 'grp2', index: 0, name: 'desktop',
+    args: JSON.stringify({ steps: [
+      { action: 'open', text: 'notepad', effect: 'none' },
+      { action: 'repeat', effect: 'none', times: 2, steps: [{ action: 'press', text: 'down' }] },
+    ] }),
+  }], 1, () => {})
+  assert.match(afterOpen.error, /Inspect the new window/)
+  assert.equal(afterOpen.calls[0].steps, undefined)
 })

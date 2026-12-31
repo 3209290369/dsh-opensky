@@ -9,11 +9,13 @@ $ErrorActionPreference = 'Stop'
 
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName Accessibility
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
 $cs = @'
 using System;
+using Accessibility;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -90,6 +92,18 @@ public class ForegroundInfo {
   public bool secureDesktop { get; set; }
   public string defaultBrowser { get; set; }
 }
+public class VisibleWindowInfo {
+  public string hwnd { get; set; }
+  public string title { get; set; }
+  public int pid { get; set; }
+  public string process { get; set; }
+  public string exe { get; set; }
+  public int[] rect { get; set; }
+  public bool iconic { get; set; }
+  public bool foreground { get; set; }
+  public int dpi { get; set; }
+  public int order { get; set; }
+}
 public class MonitorRect {
   public int left { get; set; }
   public int top { get; set; }
@@ -128,6 +142,18 @@ public class SnapJpegResult {
   public int bytes { get; set; }
   public string error { get; set; }
 }
+public class MsaaShortcutItem {
+  public string keys { get; set; }
+  public string use { get; set; }
+  public string role { get; set; }
+  public string source { get; set; }
+}
+public class MsaaScanResult {
+  public List<MsaaShortcutItem> shortcuts = new List<MsaaShortcutItem>();
+  public int scanned;
+  public bool truncated;
+  public bool stale;
+}
 
 public static class OSK {
   [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
@@ -164,6 +190,8 @@ public static class OSK {
   [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int nCmdShow);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool PostMessageW(IntPtr h, uint msg, IntPtr wParam, IntPtr lParam);
   [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
   [DllImport("user32.dll")] static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
   [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
@@ -218,6 +246,55 @@ public static class OSK {
   public static bool WindowExists(long h) { return h != 0 && IsWindow(new IntPtr(h)); }
   public static bool WindowVisible(long h) { return h != 0 && IsWindowVisible(new IntPtr(h)); }
   public static bool WindowIconic(long h) { return h != 0 && IsIconic(new IntPtr(h)); }
+  public static bool WindowShow(long h, int cmd) { try { return ShowWindow(new IntPtr(h), cmd); } catch { return false; } }
+  public static bool WindowMove(long h, int x, int y, int w, int hh) {
+    try { return SetWindowPos(new IntPtr(h), IntPtr.Zero, x, y, w, hh, 0x0004 | 0x0010); } catch { return false; }
+  }
+  public static bool WindowClose(long h) {
+    try { return PostMessageW(new IntPtr(h), 0x0010, IntPtr.Zero, IntPtr.Zero); } catch { return false; }
+  }
+
+  // Visible top-level windows for listwindows; mirrors native window_ops.rs
+  // (visible + non-cloaked + titled + valid rect; excludes own process, helper
+  // and shell surfaces). Filtering/ordering/limit are applied by the PowerShell
+  // wrapper so both hosts return the same JSON shape.
+  public static List<VisibleWindowInfo> ListVisibleWindows(int ownPid) {
+    var res = new List<VisibleWindowInfo>();
+    long fg = ForegroundLong();
+    var exeCache = new Dictionary<int, string>();
+    int order = 0;
+    try {
+      EnumWindows((h, l) => {
+        if (!IsWindowVisible(h) || IsCloakedWindow(h)) return true;
+        long hv = h.ToInt64();
+        string title = WindowTitle(hv);
+        if (string.IsNullOrWhiteSpace(title)) return true;
+        int pid = WindowPid(hv);
+        if (pid <= 0 || pid == ownPid) return true;
+        string exe;
+        if (!exeCache.TryGetValue(pid, out exe)) {
+          string path = "";
+          try { path = ProcessPath(pid) ?? ""; } catch {}
+          try { exe = path.Length > 0 ? (System.IO.Path.GetFileName(path) ?? "") : ""; } catch { exe = ""; }
+          exeCache[pid] = exe;
+        }
+        if (string.Equals(exe, "openskyd.exe", StringComparison.OrdinalIgnoreCase)) return true;
+        string cls = WindowClass(hv);
+        string lc = (cls ?? "").ToLowerInvariant();
+        if (lc == "progman" || lc == "workerw" || lc == "shell_traywnd" || lc == "shell_secondarytraywnd") return true;
+        int[] rect = WindowRect(hv);
+        if (rect == null || rect.Length < 4 || rect[2] <= 0 || rect[3] <= 0) return true;
+        order++;
+        res.Add(new VisibleWindowInfo {
+          hwnd = hv.ToString(CultureInfo.InvariantCulture), title = title, pid = pid,
+          process = cls ?? "", exe = exe ?? "", rect = rect, iconic = IsIconic(h),
+          foreground = hv == fg, dpi = Dpi(hv), order = order
+        });
+        return true;
+      }, IntPtr.Zero);
+    } catch {}
+    return res;
+  }
 
   // Find a visible top-level window matching process id and/or title substring.
   // Prefers the current foreground window, then the largest non-minimized one.
@@ -1120,6 +1197,10 @@ public static class OSK {
 
   
   static int markX = 0, markY = 0;
+  // Pre-action batch mark copy. Settle/verify mark captures refresh markFrame
+  // in place, so DiffMarkBoth reads this saved batch baseline instead.
+  static DibFrame beforeMarkFrame = null;
+  static int beforeMarkX = 0, beforeMarkY = 0;
 
   // Capture a desktop rectangle into the reusable in-memory buffer (before reference).
   public static int[] MarkScreenRect(int x, int y, int w, int h) {
@@ -1141,6 +1222,23 @@ public static class OSK {
   public static int[] MarkScreen() {
     var b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
     return MarkScreenRect(b.X, b.Y, b.Width, b.Height);
+  }
+
+  // Save a private copy of the current mark as the batch before-mark.
+  public static void SaveBeforeMark() {
+    var src = markFrame;
+    if (src == null || src.Disposed) return;
+    DibFrame copy = null;
+    try {
+      copy = new DibFrame(src.Width, src.Height);
+      copy.CopyFrom(src, 0, 0);
+      var prev = beforeMarkFrame;
+      beforeMarkFrame = copy; beforeMarkX = markX; beforeMarkY = markY;
+      copy = null;
+      if (prev != null) { try { prev.Dispose(); } catch {} }
+    } catch {
+      if (copy != null) { try { copy.Dispose(); } catch {} }
+    }
   }
 
   // Async mark capture: the worker captures while the host scans focus/UIA,
@@ -1232,8 +1330,7 @@ public static class OSK {
     }
     return local;
   }
-  static string DiffBmpRegion(IntPtr bits, int stride, int rx, int ry, int rw, int rh) {
-    var mark = markFrame;
+  static string DiffBmpRegion(IntPtr bits, int stride, DibFrame mark, int markW, int markH, int rx, int ry, int rw, int rh) {
     if (mark == null) return "0,0";
     if (rw <= 0 || rh <= 0) { rx = 0; ry = 0; rw = markW; rh = markH; }
     rx = Math.Max(0, Math.Min(rx, markW)); ry = Math.Max(0, Math.Min(ry, markH));
@@ -1271,22 +1368,76 @@ public static class OSK {
       diffFrame.Refresh(r);
     }
     if (diffFrame.Width != markW || diffFrame.Height != markH) return "size-mismatch";
-    return DiffBmpRegion(diffFrame.Bits, diffFrame.Stride, rx, ry, rw, rh);
+    return DiffBmpRegion(diffFrame.Bits, diffFrame.Stride, markFrame, markW, markH, rx, ry, rw, rh);
   }
 
-  // Whole view + target region from ONE capture: "changed,total,regionChanged,regionTotal".
+  // Diff an already-captured snapshot frame against the saved batch before-mark
+  // (or the current mark) without another GDI capture.
+  static string BeforeDiffFrame(DibFrame frame, Rectangle capRect, int rx, int ry, int rw, int rh) {
+    DibFrame src = beforeMarkFrame;
+    int sx = beforeMarkX, sy = beforeMarkY;
+    if (src == null || src.Disposed) { src = markFrame; sx = markX; sy = markY; }
+    if (src == null || src.Disposed || frame == null) return "nomark";
+    if (capRect.X != sx || capRect.Y != sy || frame.Width != src.Width || frame.Height != src.Height) return "mismatch";
+    string whole = DiffBmpRegion(frame.Bits, frame.Stride, src, src.Width, src.Height, 0, 0, 0, 0);
+    string region = (rw <= 0 || rh <= 0) ? "0,0" : DiffBmpRegion(frame.Bits, frame.Stride, src, src.Width, src.Height, rx, ry, rw, rh);
+    return whole + "," + region;
+  }
+
+  // Snapshot worker computed before-mark diff: "changed,total,regionChanged,regionTotal",
+  // "mismatch", or "nomark".
+  public static string SnapPendingBeforeDiff() {
+    if (!SnapWait()) return "nomark";
+    lock (pSync) { return (pBeforeDiffGen == snapGen && pBeforeDiff != null) ? pBeforeDiff : "nomark"; }
+  }
+
+  // Snapshot worker settle check against the current mark. An unstable frame
+  // becomes the next settle baseline; beforeMarkFrame is never touched.
+  static void PublishMarkFrame(DibFrame frame, Rectangle capRect) {
+    if (frame == null) return;
+    if (markFrame == null || markFrame.Disposed || markFrame.Width != frame.Width || markFrame.Height != frame.Height) {
+      var prev = markFrame;
+      markFrame = new DibFrame(frame.Width, frame.Height);
+      if (prev != null) { try { prev.Dispose(); } catch {} }
+    }
+    markW = frame.Width; markH = frame.Height; markX = capRect.X; markY = capRect.Y;
+    markFrame.CopyFrom(frame, 0, 0);
+  }
+  static string SettleDiffFrame(DibFrame frame, Rectangle capRect) {
+    if (frame == null || markFrame == null || markFrame.Disposed) return "nomark";
+    if (capRect.X != markX || capRect.Y != markY || frame.Width != markW || frame.Height != markH) return "mismatch";
+    string whole = DiffBmpRegion(frame.Bits, frame.Stride, markFrame, markW, markH, 0, 0, 0, 0);
+    var parts = whole.Split(',');
+    long changed = 0, total = 0;
+    if (parts.Length < 2 || !long.TryParse(parts[0], out changed) || !long.TryParse(parts[1], out total)) return "nomark";
+    if (changed > Math.Max(400, Math.Floor(total * 0.0015))) {
+      try { PublishMarkFrame(frame, capRect); } catch { return "nomark"; }
+    }
+    return whole;
+  }
+  public static string SnapPendingSettleDiff() {
+    if (!SnapWait()) return "nomark";
+    lock (pSync) { return (pSettleDiffGen == snapGen && pSettleDiff != null) ? pSettleDiff : "nomark"; }
+  }
+
+  // Whole view + target region from ONE capture against the saved batch
+  // before-mark (or the current mark when no batch mark was saved).
   public static string DiffMarkBoth(int rx, int ry, int rw, int rh) {
-    if (markFrame == null) return "nomark";
-    Rectangle r = new Rectangle(markX, markY, markW, markH);
+    DibFrame src = beforeMarkFrame;
+    int sx = beforeMarkX, sy = beforeMarkY;
+    if (src == null || src.Disposed) { src = markFrame; sx = markX; sy = markY; }
+    if (src == null) return "nomark";
+    int mw = src.Width, mh = src.Height;
+    Rectangle r = new Rectangle(sx, sy, mw, mh);
     if (diffFrame == null || diffFrame.Disposed || diffFrame.Width != r.Width || diffFrame.Height != r.Height) {
       if (diffFrame != null) { try { diffFrame.Dispose(); } catch {} }
       diffFrame = new DibFrame(r);
     } else {
       diffFrame.Refresh(r);
     }
-    if (diffFrame.Width != markW || diffFrame.Height != markH) return "size-mismatch";
-    string whole = DiffBmpRegion(diffFrame.Bits, diffFrame.Stride, 0, 0, 0, 0);
-    string region = (rw <= 0 || rh <= 0) ? "0,0" : DiffBmpRegion(diffFrame.Bits, diffFrame.Stride, rx, ry, rw, rh);
+    if (diffFrame.Width != mw || diffFrame.Height != mh) return "size-mismatch";
+    string whole = DiffBmpRegion(diffFrame.Bits, diffFrame.Stride, src, mw, mh, 0, 0, 0, 0);
+    string region = (rw <= 0 || rh <= 0) ? "0,0" : DiffBmpRegion(diffFrame.Bits, diffFrame.Stride, src, mw, mh, rx, ry, rw, rh);
     return whole + "," + region;
   }
 
@@ -2044,6 +2195,8 @@ public static class OSK {
   // thread starts CopyFromScreen while PowerShell scans UIA on the main thread.
   static DibFrame pBmp = null;
   static string pHash = null; static int pHashGen = -1;
+  static string pBeforeDiff = null; static int pBeforeDiffGen = -1;
+  static string pSettleDiff = null; static int pSettleDiffGen = -1;
   static string pErr = null;
   static readonly object pSync = new object();
   static bool pFinished = true;
@@ -2168,7 +2321,7 @@ public static class OSK {
     try { SettleSample(x, y, w, h); } catch {} finally { settleValid = false; }
   }
 
-  public static void SnapStart(int x, int y, int w, int h, int maxEdge = 0) {
+  public static void SnapStart(int x, int y, int w, int h, int maxEdge = 0, bool beforeDiff = false, int brx = 0, int bry = 0, int brw = 0, int brh = 0, bool settleCheck = false) {
     int gen;
     lock (pSync) {
       gen = ++snapGen;
@@ -2177,6 +2330,7 @@ public static class OSK {
         pRect = new Rectangle(b.X, b.Y, b.Width, b.Height);
         try { if (pBmp != null && !ReferenceEquals(pBmp, snapBuf) && !ReferenceEquals(pBmp, settleFrame)) pBmp.Dispose(); } catch {}
         pBmp = null; pErr = null; pHash = null; pHashGen = -1;
+        pBeforeDiff = null; pBeforeDiffGen = -1; pSettleDiff = null; pSettleDiffGen = -1;
         preScaledGen = -1; preScaledW = 0; preScaledH = 0;
         pFinished = false;
         pTimedOut = false;
@@ -2195,6 +2349,7 @@ public static class OSK {
       }
       Rectangle capRect = pRect;
       int localGen = gen;
+      bool wantBefore = beforeDiff; int rx = brx, ry = bry, rw = brw, rh = brh; bool wantSettle = settleCheck;
       try {
         // Use the thread pool instead of allocating a Thread + ManualResetEvent
         // per snapshot. Completion and publication are serialized by pSync, and
@@ -2219,8 +2374,10 @@ public static class OSK {
             string hs = null;
             try { hs = ComputeHashes(bmp); } catch {}
             if (preTask != null) { try { preTask.Wait(); } catch {} }
+            string bd = wantBefore ? BeforeDiffFrame(bmp, capRect, rx, ry, rw, rh) : null;
+            string sd = wantSettle ? SettleDiffFrame(bmp, capRect) : null;
             lock (pSync) {
-              if (localGen == snapGen) { pBmp = bmp; pHash = hs; pHashGen = localGen; }
+              if (localGen == snapGen) { pBmp = bmp; pHash = hs; pHashGen = localGen; pBeforeDiff = bd; pBeforeDiffGen = wantBefore ? localGen : -1; pSettleDiff = sd; pSettleDiffGen = wantSettle ? localGen : -1; }
               else if (!ReferenceEquals(bmp, snapBuf)) { try { bmp.Dispose(); } catch {} }
             }
           } catch (Exception e) {
@@ -2259,7 +2416,7 @@ public static class OSK {
   // GDI for another full-screen BitBlt, then hash it on the worker while the
   // UIA scan runs on the host thread. Returns false when the sample cannot
   // cover the crop so the caller falls back to a normal SnapStart capture.
-  public static bool SnapAdoptSample(int x, int y, int w, int h, int maxEdge = 0) {
+  public static bool SnapAdoptSample(int x, int y, int w, int h, int maxEdge = 0, bool beforeDiff = false, int brx = 0, int bry = 0, int brw = 0, int brh = 0, bool settleCheck = false) {
     if (!settleValid || settleFrame == null || settleFrame.Disposed) return false;
     long age = DateTime.UtcNow.Ticks - settleAt;
     if (age < 0 || age > 50000000L) { settleValid = false; return false; }
@@ -2297,6 +2454,7 @@ public static class OSK {
       pRect = new Rectangle(rect.X, rect.Y, rect.Width, rect.Height);
       try { if (pBmp != null && !ReferenceEquals(pBmp, snapBuf) && !ReferenceEquals(pBmp, settleFrame)) pBmp.Dispose(); } catch {}
       pBmp = null; pErr = null; pHash = null; pHashGen = -1;
+      pBeforeDiff = null; pBeforeDiffGen = -1; pSettleDiff = null; pSettleDiffGen = -1;
       preScaledGen = -1; preScaledW = 0; preScaledH = 0;
       pFinished = false; pTimedOut = false;
       if (pWorkerBusy) {
@@ -2309,6 +2467,7 @@ public static class OSK {
       settleValid = false;
     }
     int localGen = gen;
+    bool wantBefore = beforeDiff; int rx = brx, ry = bry, rw = brw, rh = brh; bool wantSettle = settleCheck;
     try {
       bool queued = System.Threading.ThreadPool.QueueUserWorkItem(delegate(object state) {
         try {
@@ -2318,8 +2477,10 @@ public static class OSK {
           // Pre-scale runs concurrently with hashing while the host thread
           // scans UIA; wait so pFinished only publishes a complete result.
           if (preTask != null) { try { preTask.Wait(); } catch {} }
+          string bd = wantBefore ? BeforeDiffFrame(bmp, rect, rx, ry, rw, rh) : null;
+          string sd = wantSettle ? SettleDiffFrame(bmp, rect) : null;
           lock (pSync) {
-            if (localGen == snapGen) { pBmp = bmp; pHash = hs; pHashGen = localGen; }
+            if (localGen == snapGen) { pBmp = bmp; pHash = hs; pHashGen = localGen; pBeforeDiff = bd; pBeforeDiffGen = wantBefore ? localGen : -1; pSettleDiff = sd; pSettleDiffGen = wantSettle ? localGen : -1; }
           }
         } catch (Exception e) {
           lock (pSync) { if (localGen == snapGen) pErr = e.Message; }
@@ -2472,7 +2633,7 @@ public static class OSK {
       pFinished = true;
       pTimedOut = false;
       try { if (pBmp != null && !ReferenceEquals(pBmp, snapBuf) && !ReferenceEquals(pBmp, settleFrame)) pBmp.Dispose(); } catch {}
-      pBmp = null; pHash = null; pHashGen = -1; pErr = null;
+      pBmp = null; pHash = null; pHashGen = -1; pBeforeDiff = null; pBeforeDiffGen = -1; pSettleDiff = null; pSettleDiffGen = -1; pErr = null;
       preScaledGen = -1; preScaledW = 0; preScaledH = 0;
     }
   }
@@ -3453,1479 +3614,163 @@ public static class OSK {
     }
     return res ?? new List<NumberedOutItem>();
   }
+
+  // MSAA (IAccessible/oleacc) shortcut lane. Legacy Win32/WinForms apps often
+  // expose menu/toolbar accelerators only through IAccessible.accKeyboardShortcut.
+  // The walk is bounded by nodes/deadline, never expands UI, and only reads
+  // already-exposed menu/button/tab accessible nodes of the foreground window.
+  [DllImport("oleacc.dll")]
+  static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint dwId, ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out object ppvObject);
+  [DllImport("oleacc.dll")]
+  static extern int AccessibleChildren([MarshalAs(UnmanagedType.Interface)] IAccessible paccContainer, int iChildStart, int cChildren, [Out, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 2)] object[] rgvarChildren, out int pcObtained);
+
+  struct MsaaNode {
+    public IAccessible acc;
+    public int childId;
+    public int depth;
+  }
+
+  static IAccessible MsaaRoot(long hwnd) {
+    Guid iid = new Guid("618736e0-3c3d-11cf-810c-00aa00389b71");
+    uint[] objIds = new uint[] { 0xFFFFFFFCu, 0u };
+    for (int i = 0; i < objIds.Length; i++) {
+      object obj = null;
+      int hr = -1;
+      try { hr = AccessibleObjectFromWindow(new IntPtr(hwnd), objIds[i], ref iid, out obj); } catch { obj = null; }
+      if (hr == 0 && obj != null) {
+        IAccessible acc = obj as IAccessible;
+        if (acc != null) return acc;
+      }
+    }
+    return null;
+  }
+
+  static string MsaaRoleName(int roleInt) {
+    try {
+      System.Windows.Forms.AccessibleRole role = (System.Windows.Forms.AccessibleRole)roleInt;
+      if (role == System.Windows.Forms.AccessibleRole.MenuItem) return "menuitem";
+      if (role == System.Windows.Forms.AccessibleRole.PushButton) return "button";
+      if (role == System.Windows.Forms.AccessibleRole.SplitButton ||
+          role == System.Windows.Forms.AccessibleRole.ButtonDropDown ||
+          role == System.Windows.Forms.AccessibleRole.ButtonMenu) return "splitbutton";
+      if (role == System.Windows.Forms.AccessibleRole.PageTab) return "tabitem";
+      if (role == System.Windows.Forms.AccessibleRole.ListItem) return "listitem";
+    } catch {}
+    return "";
+  }
+
+  static string CleanMsaaName(string raw, out string tabKeys) {
+    tabKeys = null;
+    if (string.IsNullOrEmpty(raw)) return "";
+    int tab = raw.IndexOf('\t');
+    if (tab >= 0) {
+      string suffix = raw.Substring(tab + 1).Trim();
+      if (suffix.Length > 0 && suffix.Length <= 24) tabKeys = suffix;
+      raw = raw.Substring(0, tab);
+    }
+    string s = Regex.Replace(raw, "\\s+", " ").Trim();
+    if (s.Length > 72) s = s.Substring(0, 72);
+    return s;
+  }
+
+  public static MsaaScanResult ScanMsaaShortcuts(long hwnd, int maxNodes, int maxItems, int maxMs) {
+    MsaaScanResult result = new MsaaScanResult();
+    if (hwnd == 0 || maxNodes <= 0 || maxItems <= 0 || maxMs <= 0) return result;
+    IntPtr h = new IntPtr(hwnd);
+    if (GetForegroundWindow() != h) { result.stale = true; return result; }
+    IAccessible root = null;
+    try { root = MsaaRoot(hwnd); } catch { root = null; }
+    if (root == null) return result;
+    Stopwatch sw = Stopwatch.StartNew();
+    Stack<MsaaNode> stack = new Stack<MsaaNode>();
+    stack.Push(new MsaaNode { acc = root, childId = 0, depth = 0 });
+    int scanned = 0;
+    while (stack.Count > 0) {
+      if (scanned >= maxNodes || sw.ElapsedMilliseconds >= maxMs) { result.truncated = true; break; }
+      if (GetForegroundWindow() != h) { result.stale = true; break; }
+      MsaaNode node = stack.Pop();
+      if (node.acc == null || node.depth > 8) continue;
+      scanned++;
+      IAccessible acc = node.acc;
+      int id = node.childId;
+      object roleObj = null;
+      try { roleObj = acc.get_accRole(id); } catch {}
+      int roleInt = -2;
+      try { if (roleObj != null) roleInt = Convert.ToInt32(roleObj); } catch {}
+      string role = MsaaRoleName(roleInt);
+      object stateObj = null;
+      try { stateObj = acc.get_accState(id); } catch {}
+      int state = 0;
+      try { if (stateObj != null) state = Convert.ToInt32(stateObj); } catch {}
+      // Closed MSAA menus often report INVISIBLE/OFFSCREEN; keep their shortcuts
+      // (UIA still owns live expansion) while skipping hidden non-menu controls.
+      bool hidden = (state & 0x00000001) != 0 ||
+        (role != "menuitem" && ((state & 0x00008000) != 0 || (state & 0x00010000) != 0));
+      if (role.Length > 0 && !hidden) {
+        string keys = "";
+        try { object ko = acc.get_accKeyboardShortcut(id); keys = ko as string; } catch {}
+        if (keys == null) keys = "";
+        string rawName = "";
+        try { object no = acc.get_accName(id); rawName = no as string; } catch {}
+        if (rawName == null) rawName = "";
+        string tabKeys = null;
+        string use = CleanMsaaName(rawName, out tabKeys);
+        if (string.IsNullOrWhiteSpace(keys) && !string.IsNullOrEmpty(tabKeys)) keys = tabKeys;
+        keys = keys.Trim();
+        if (keys.Length > 0 && keys.Length <= 48 && keys.IndexOf('\n') < 0 && keys.IndexOf('\r') < 0) {
+          if (use.Length == 0) use = "keyboard shortcut";
+          result.shortcuts.Add(new MsaaShortcutItem { keys = keys, use = use, role = role, source = "msaa" });
+          if (result.shortcuts.Count >= maxItems) { result.truncated = true; break; }
+        }
+      }
+      if (node.depth < 8 && scanned < maxNodes) {
+        int childCount = 0;
+        try { childCount = acc.accChildCount; } catch { childCount = 0; }
+        if (childCount > 0) {
+          int childStart = 0;
+          int guard = 0;
+          List<MsaaNode> children = new List<MsaaNode>();
+          while (childStart < childCount && guard < 12) {
+            guard++;
+            int batch = Math.Min(64, childCount - childStart);
+            object[] arr = new object[batch];
+            int obtained = 0;
+            int hr = -1;
+            try { hr = AccessibleChildren(acc, childStart, batch, arr, out obtained); } catch { break; }
+            if ((hr != 0 && hr != 1) || obtained <= 0) break;
+            for (int i = 0; i < obtained; i++) {
+              object c = arr[i];
+              if (c == null) continue;
+              if (c is int) {
+                children.Add(new MsaaNode { acc = acc, childId = (int)c, depth = node.depth + 1 });
+              } else {
+                IAccessible ca = c as IAccessible;
+                if (ca != null) children.Add(new MsaaNode { acc = ca, childId = 0, depth = node.depth + 1 });
+              }
+            }
+            childStart += obtained;
+            if (obtained < batch) break;
+            if (sw.ElapsedMilliseconds >= maxMs || scanned + children.Count >= maxNodes) {
+              result.truncated = true;
+              break;
+            }
+          }
+          for (int i = children.Count - 1; i >= 0; i--) stack.Push(children[i]);
+        }
+      }
+    }
+    result.scanned = scanned;
+    return result;
+  }
 }
 '@
 . (Join-Path $PSScriptRoot 'powershell-type-cache.ps1')
-Add-CachedType -Source $cs -Name 'osk' -ReferencedAssemblies System.Core, System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes, System.Management.Automation, WindowsBase -Unsafe
+Add-CachedType -Source $cs -Name 'osk' -ReferencedAssemblies System.Core, System.Drawing, System.Windows.Forms, Accessibility, UIAutomationClient, UIAutomationTypes, System.Management.Automation, WindowsBase -Unsafe
 [void][OSK]::Init()
 
 # Shared sensitive-field heuristic for UIA items and focused-field reports.
-# The regex lives in C# so ScanUia formatting and focus checks use one copy.
-function Test-SensitiveField([string]$aid, [string]$label) {
-  try { return [OSK]::IsSensitiveField($aid, $label) } catch { return $false }
-}
 
-# Scan warming/budget, handle cleanup/registration and the cached-walk fallback
-# all run in C# OSK.ScanUiaItems; PowerShell only forwards the arguments.
-function Uia-Items([int]$maxNodes, [int]$maxItems, [long]$hwnd, [switch]$NoCache, [int]$BudgetMs = 100, [switch]$Prewarm) {
-  return [OSK]::ScanUiaItems([long]$hwnd, $maxNodes, $maxItems, $BudgetMs, [bool](-not $NoCache), [bool]$Prewarm)
-}
-
-function Normalize-AccelText([string]$raw) {
-  if (-not $raw) { return '' }
-  $s = ($raw -replace '\s+', ' ').Trim().Trim('(', ')')
-  $s = $s -replace '\s*\+\s*', '+'
-  if ($s.EndsWith('++')) { $s = $s.Substring(0, $s.Length - 1) + 'plus' }
-  if ($s.Length -lt 1 -or $s.Length -gt 48) { return '' }
-  if ($s -notmatch '(?i)^(?:(?:ctrl|control|alt|shift|win|windows|meta)\+)*(?:[a-z0-9,./=\[\]\-;''`\\<>]|f(?:[1-9]|1[0-9]|2[0-4])|delete|enter|escape|tab|space|backspace|home|end|pageup|pagedown|left|right|up|down|insert|printscreen|capslock|numlock|scrolllock|pause|menu|plus|minus)$') { return '' }
-  $s = $s -replace '(?i)\b(?:control|ctrl)\b', 'Ctrl'
-  $s = $s -replace '(?i)\bwindows\b', 'Win'
-  $s = $s -replace '(?i)\bwin\b', 'Win'
-  $s = $s -replace '(?i)\balt\b', 'Alt'
-  $s = $s -replace '(?i)\bshift\b', 'Shift'
-  $s = $s -replace '(?i)\bmeta\b', 'Meta'
-  return $s
-}
-
-function Get-OpenMenuElements([object]$rootEl, [int]$procId, [long]$fgHwnd, [hashtable]$known) {
-  $menus = New-Object System.Collections.ArrayList
-  try {
-    $cond = New-Object System.Windows.Automation.PropertyCondition(
-      [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-      [System.Windows.Automation.ControlType]::Menu)
-    $addRoot = {
-      param($scopeEl)
-      try {
-        $first = $scopeEl.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-        if ($null -eq $first) { return }
-        $firstOff = $false
-        try { $firstOff = [bool]$first.Current.IsOffscreen } catch {}
-        $frid = ''
-        try { $frid = ($first.GetRuntimeId() -join '.') } catch {}
-        if ((-not $firstOff) -and $frid -and (-not $known.ContainsKey($frid))) {
-          $known[$frid] = $true
-          [void]$menus.Add($first)
-          return
-        }
-        # First match is hidden/known (e.g. a parent menu): look for an onscreen
-        # newly opened nested submenu as well.
-        foreach ($m in $scopeEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) {
-          $off = $false
-          try { $off = [bool]$m.Current.IsOffscreen } catch {}
-          if ($off) { continue }
-          $rid = ''
-          try { $rid = ($m.GetRuntimeId() -join '.') } catch {}
-          if ($rid -and $known.ContainsKey($rid)) { continue }
-          if ($rid) { $known[$rid] = $true }
-          [void]$menus.Add($m)
-        }
-      } catch {}
-    }
-    & $addRoot $rootEl
-    try {
-      $pc = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $procId)
-      foreach ($w in [System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $pc)) {
-        $wh = 0
-        try { $wh = [long]$w.Current.NativeWindowHandle } catch {}
-        if ($wh -eq $fgHwnd) { continue }
-        try {
-          $wr = ($w.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower()
-          if ($wr -eq 'menu') {
-            $off = $false
-            try { $off = [bool]$w.Current.IsOffscreen } catch {}
-            if (-not $off) {
-              $rid = ''
-              try { $rid = ($w.GetRuntimeId() -join '.') } catch {}
-              if ((-not $rid) -or (-not $known.ContainsKey($rid))) {
-                if ($rid) { $known[$rid] = $true }
-                [void]$menus.Add($w)
-              }
-            }
-          } else {
-            & $addRoot $w
-          }
-        } catch {}
-      }
-    } catch {}
-  } catch {}
-  return $menus
-}
-
-function Walk-UiaShortcuts([object]$el, [int]$depth, [hashtable]$ctx) {
-  if ($depth -gt 8) { return }
-  $child = $null
-  try { $child = $ctx.walker.GetFirstChild($el) } catch {}
-  while ($null -ne $child) {
-    if ($ctx.scanned -ge $ctx.maxNodes -or $ctx.sw.ElapsedMilliseconds -ge $ctx.maxMs) { $ctx.truncated = $true; return }
-    if ([long][OSK]::ForegroundLong() -ne $ctx.fgHwnd) { $ctx.truncated = $true; $ctx.stale = $true; return }
-    $rid = ''
-    try { $rid = ($child.GetRuntimeId() -join '.') } catch {}
-    if ($rid -and $ctx.visited.ContainsKey($rid)) {
-      try { $child = $ctx.walker.GetNextSibling($child) } catch { $child = $null }
-      continue
-    }
-    if ($rid) { $ctx.visited[$rid] = $true }
-    $ctx.scanned = $ctx.scanned + 1
-    $role = ''
-    $expandedHere = $false
-    try {
-      $cur = $child.Current
-      try { $role = ($cur.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower() } catch {}
-      $name = ''
-      try { $name = [string]$cur.Name } catch {}
-      $help = ''
-      try { $help = [string]$cur.HelpText } catch {}
-      $accel = ''
-      try { $accel = [string]$cur.AcceleratorKey } catch {}
-      $access = ''
-      try { $access = [string]$cur.AccessKey } catch {}
-      $display = ($name -replace '\s+', ' ').Trim()
-      $keys = Normalize-AccelText $accel
-      if (-not $keys -and $name) {
-        $rawName = $name
-        if ($rawName -match '^(.*?)\t+([^\t]+)$') {
-          $k = Normalize-AccelText $Matches[2]
-          if ($k) { $keys = $k; $display = ($Matches[1] -replace '\s+', ' ').Trim() }
-        }
-        if (-not $keys -and $rawName -match '^(.*?)\s*\(([^()]{2,40})\)\s*$') {
-          $k = Normalize-AccelText $Matches[2]
-          if ($k) { $keys = $k; $display = ($Matches[1] -replace '\s+', ' ').Trim() }
-        }
-      }
-      if (-not $keys -and $help) {
-        $h = ($help -replace '\s+', ' ').Trim()
-        if ($h -match '^(?:[A-Za-z0-9]+\+)+[A-Za-z0-9]+$|^F(?:[1-9]|1[0-9]|2[0-4])$') { $keys = Normalize-AccelText $h }
-      }
-      if ($keys -and $role -match '^(menuitem|button|splitbutton|tabitem|listitem)$') {
-        $use = $display
-        if (-not $use) { $use = ($help -replace '\s+', ' ').Trim() }
-        if (-not $use -and $access) { $use = 'menu ' + $access }
-        if ($use) {
-          if ($use.Length -gt 72) { $use = $use.Substring(0, 72) }
-          if ($keys.Length -gt 36) { $keys = $keys.Substring(0, 36) }
-          $dedupe = ($keys.ToLowerInvariant() + '|' + $use.ToLowerInvariant())
-          if (-not $ctx.seen.ContainsKey($dedupe) -and $ctx.out.Count -lt $ctx.maxItems) {
-            $ctx.seen[$dedupe] = $true
-            [void]$ctx.out.Add([pscustomobject]@{ keys = $keys; use = $use; role = $role; source = 'uia' })
-          } elseif ($ctx.out.Count -ge $ctx.maxItems) {
-            $ctx.truncated = $true
-          }
-        }
-      }
-      $canExpand = ($role -eq 'menuitem' -or $role -eq 'splitbutton' -or ($role -eq 'button' -and $depth -le 2 -and $access))
-      if ($canExpand -and $depth -lt 7 -and $ctx.expanded.Count -lt 24) {
-        try {
-          $ecp = $child.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
-          if ($null -ne $ecp) {
-            $st = [string]$ecp.Current.ExpandCollapseState
-            if ($st -eq 'Collapsed') {
-              $ecp.Expand()
-              [void]$ctx.expanded.Add($child)
-              $expandedHere = $true
-              try {
-                Start-Sleep -Milliseconds 50
-                # Popup menus may be attached outside the expanded item's subtree
-                # (e.g. XAML flyouts); scan every newly opened menu right now,
-                # while it is still open, then collapse this item again. Also
-                # check the item's own subtree while open for providers that
-                # attach submenu children directly to the MenuItem.
-                foreach ($m in (Get-OpenMenuElements $ctx.rootEl $ctx.fgPid $ctx.fgHwnd $ctx.menus)) {
-                  if ($ctx.sw.ElapsedMilliseconds -lt $ctx.maxMs -and $ctx.scanned -lt $ctx.maxNodes) {
-                    Walk-UiaShortcuts $m 0 $ctx
-                  }
-                }
-                if ($ctx.sw.ElapsedMilliseconds -lt $ctx.maxMs -and $ctx.scanned -lt $ctx.maxNodes) {
-                  Walk-UiaShortcuts $child 0 $ctx
-                }
-              } finally {
-                try { $ecp.Collapse() } catch {}
-              }
-            }
-          }
-        } catch {}
-      }
-    } catch {}
-    $recurse = ($role -match '^(menu|menubar|toolbar|ribbon|tab|tabitem|splitbutton)$') -or
-               (($depth -le 2) -and ($role -match '^(pane|group|window|custom)$'))
-    if (-not $expandedHere -and $recurse) {
-      if ($ctx.sw.ElapsedMilliseconds -lt $ctx.maxMs -and $ctx.scanned -lt $ctx.maxNodes) {
-        Walk-UiaShortcuts $child ($depth + 1) $ctx
-      }
-    }
-    try { $child = $ctx.walker.GetNextSibling($child) } catch { $child = $null }
-  }
-}
-
-# Enumerate visible UIA menu/ribbon accelerators for the foreground (or given)
-# window. Collapsed menu items are expanded via ExpandCollapsePattern (never
-# via mouse/keyboard) and collapsed again promptly and in finally, under strict
-# node/time caps so it cannot stall the live loop.
-function Uia-MenuShortcuts([int]$maxNodes, [int]$maxItems, [int]$maxMs, [long]$hwnd) {
-  $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $empty = [pscustomobject]@{ shortcuts = @(); scanned = 0; expanded = 0; truncated = $false; stale = $false; ms = 0; _menus = 0 }
-  $fgNow = [long]0
-  try { $fgNow = [long][OSK]::ForegroundLong() } catch {}
-  if ($hwnd -eq 0) { $hwnd = $fgNow }
-  if ($hwnd -eq 0) { return $empty }
-  if ($fgNow -ne $hwnd) {
-    # Only scan the foreground window; expanding menus of another app in the
-    # background could mix its accelerators into the requested app's card.
-    $empty.stale = $true
-    $empty.truncated = $true
-    $empty.ms = [int]$sw.ElapsedMilliseconds
-    return $empty
-  }
-  $fgHwnd = $hwnd
-  $fgPid = 0
-  try { $fgPid = [OSK]::WindowPid($fgHwnd) } catch {}
-  $rootEl = $null
-  try { $rootEl = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd) } catch {}
-  if ($null -eq $rootEl) { $empty.ms = [int]$sw.ElapsedMilliseconds; return $empty }
-  if ($fgPid -le 0) { try { $fgPid = [int]$rootEl.Current.ProcessId } catch {} }
-  $ctx = @{
-    out = (New-Object System.Collections.ArrayList); seen = @{}; visited = @{}; menus = @{};
-    expanded = (New-Object System.Collections.ArrayList);
-    scanned = 0; truncated = $false; stale = $false; sw = $sw;
-    maxNodes = $maxNodes; maxItems = $maxItems; maxMs = $maxMs;
-    fgHwnd = $fgHwnd; fgPid = $fgPid; rootEl = $rootEl;
-    walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
-  }
-  try {
-    Walk-UiaShortcuts $rootEl 0 $ctx
-  } finally {
-    for ($i = $ctx.expanded.Count - 1; $i -ge 0; $i--) {
-      try {
-        $e = $ctx.expanded[$i]
-        $p = $e.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
-        if ($null -ne $p -and [string]$p.Current.ExpandCollapseState -ne 'Collapsed') { $p.Collapse() }
-      } catch {}
-    }
-  }
-  return [pscustomobject]@{
-    shortcuts = @($ctx.out); scanned = $ctx.scanned; expanded = $ctx.expanded.Count;
-    truncated = $ctx.truncated; stale = $ctx.stale; ms = [int]$sw.ElapsedMilliseconds
-  }
-}
-
-# Build the numbered Set-of-Mark list for a live snapshot: named, reasonable-size
-# controls inside the captured area, de-duplicated by label + coarse position,
-# preferring InvokePattern-capable controls.
-function Get-NumberedItems([int]$maxItems, $cap = $null, [long]$hwnd = 0, [long[]]$extraHwnds = @(), [switch]$Prewarm, [int]$ScanCap = 0) {
-  # Snapshot lists only use the first $maxItems entries, so start with a small
-  # UIA cap (target + buffer) to avoid walking dozens of surplus native list
-  # items. If the filtered result still falls short and the first scan hit its
-  # cap, rescan once with the full historical cap so completeness is kept.
-  $autoCap = ($ScanCap -le 0)
-  $scanCapLimit = 64
-  if ($ScanCap -le 0) { $ScanCap = [Math]::Min($scanCapLimit, [Math]::Max(12, $maxItems + 10)) }
-  if ($ScanCap -gt $scanCapLimit) { $ScanCap = $scanCapLimit }
-  $hitCap = $false
-  # Bind the UIA scan to the same foreground window that produced the capture
-  # rect; resolving the foreground again here could mix another window's items
-  # into this screenshot if focus changes between measurement and scan.
-  $extraList = @($extraHwnds)
-  $multiOwner = ($extraList.Count -gt 0)
-  $prefiltered = (-not $multiOwner -and [long]$hwnd -ne 0)
-  $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-  $bx = [int]$b.X; $by = [int]$b.Y; $bw = [int]$b.Width; $bh = [int]$b.Height
-  if ($null -ne $cap) { $bx = [int]$cap.x; $by = [int]$cap.y; $bw = [int]$cap.w; $bh = [int]$cap.h }
-  if ($autoCap -and -not $multiOwner) {
-    $budgetMs = 100
-    if ($Prewarm) { $budgetMs = 900 }
-    return [OSK]::ScanNumberedItemsSingle([long]$hwnd, $maxItems, $bx, $by, $bw, $bh, $budgetMs, [bool]$Prewarm)
-  }
-  $raw = [System.Collections.ArrayList]::new()
-  foreach ($h in @($hwnd) + $extraList) {
-    $lh = [long]$h
-    if ($lh -eq 0 -and $raw.Count -gt 0) { continue }
-    $scan = if ($Prewarm) { Uia-Items 300 $ScanCap $lh -Prewarm -BudgetMs 900 } else { Uia-Items 300 $ScanCap $lh }
-    $scanItems = @($scan)
-    if ($scanItems.Count -ge $ScanCap) { $hitCap = $true }
-    $filtered = [OSK]::FilterVisibleItems($scanItems, $bx, $by, $bw, $bh, $lh, [bool]$multiOwner)
-    if ($filtered.Count -gt 0) { $raw.AddRange($filtered) }
-  }
-  # When extra windows are scanned, interleave their raw rows with the
-  # foreground window's rows before applying the global maxItems cap so a
-  # foreground app with many controls cannot starve controls visible on
-  # another monitor.
-  if ($multiOwner -and $raw.Count -gt 0) {
-    $owners = New-Object System.Collections.ArrayList
-    foreach ($h in @($hwnd) + @($extraHwnds)) {
-      $oh = [long]$h
-      if (-not $owners.Contains($oh)) { [void]$owners.Add($oh) }
-    }
-    $groups = @{}
-    foreach ($ow in $owners) { $groups["$ow"] = New-Object System.Collections.ArrayList }
-    foreach ($it in $raw) {
-      $ow = $it.TargetWindowOr([long]$hwnd)
-      $gk = "$ow"
-      if ($groups.ContainsKey($gk)) { [void]$groups[$gk].Add($it) } else { [void]$groups[[string]([long]$hwnd)].Add($it) }
-    }
-    $inter = New-Object System.Collections.ArrayList
-    $ix = 0
-    while ($true) {
-      $any = $false
-      foreach ($ow in $owners) {
-        $arr = $groups["$ow"]
-        if ($ix -lt $arr.Count) { [void]$inter.Add($arr[$ix]); $any = $true }
-      }
-      if (-not $any) { break }
-      $ix++
-    }
-    if ($inter.Count -gt 0) { $raw = $inter }
-  }
-
-  # Single-owner scans already dropped empty, oversized, out-of-bounds and
-  # occluded controls in FilterVisibleItems; only multi-owner/interleaved rows
-  # still need the same checks, which BuildNumberedItems applies in C# along
-  # with de-duplication and output-field assembly.
-  $out = [OSK]::BuildNumberedItems($raw, $maxItems, $bx, $by, $bw, $bh, [long]$hwnd, [bool]$prefiltered)
-  if (-not $Prewarm -and $ScanCap -lt $scanCapLimit -and $out.Count -lt $maxItems -and $hitCap) {
-    return (Get-NumberedItems $maxItems $cap $hwnd $extraHwnds -ScanCap $scanCapLimit)
-  }
-  return $out
-}
-
-# ---- Multi-monitor geometry ----
-function Get-VirtualScreenRect {
-  $v = [System.Windows.Forms.SystemInformation]::VirtualScreen
-  return [pscustomobject]@{ left = [int]$v.X; top = [int]$v.Y; width = [int]$v.Width; height = [int]$v.Height }
-}
-
-function Get-MonitorList {
-  return [OSK]::MonitorList()
-}
-
-# Resolve a monitor spec: auto/foreground (default) = monitor holding the
-# foreground window; primary; all/virtual/desktop = whole virtual desktop;
-# 1..N or \\.\DISPLAYn = one monitor. Explicit unknown values are rejected;
-# only auto/foreground falls back to primary if the foreground monitor cannot
-# be determined.
-function Resolve-MonitorSpec($spec, $fg) {
-  try {
-    return [OSK]::ResolveMonitorSpec($spec, $fg)
-  } catch [System.Management.Automation.MethodInvocationException] {
-    $inner = $_.Exception.InnerException
-    if ($null -ne $inner -and $inner.Message) { throw $inner.Message }
-    throw
-  }
-}
-
-# Decide the capture rectangle for the live snapshot. "full" keeps the whole
-# selected monitor area; "window" tightens to the foreground window; "auto"
-# crops to the foreground window only when it covers a meaningful part of that
-# area but clearly is not a maximized/full-screen window.
-function Get-CaptureRect($fg, [string]$mode, $area = $null) {
-  return [OSK]::GetCaptureRect($fg, $mode, $area)
-}
-
-# Shared crop/monitor normalization for settleSample and snap so both always
-# capture the same rectangle. Explicit monitor requests keep "auto" crop
-# disabled (show the requested whole monitor instead of the foreground window).
-function Resolve-CaptureRequest($req) {
-  $cropMode = 'auto'
-  if ($req.crop -eq 'full' -or $req.crop -eq $false) { $cropMode = 'full' }
-  elseif ($req.crop -eq 'window') { $cropMode = 'window' }
-  $mraw = ''
-  $explicitMon = $false
-  if ($null -ne $req.monitor) {
-    $mraw = ([string]$req.monitor).Trim().ToLowerInvariant()
-    if ($mraw -ne '' -and $mraw -ne 'auto' -and $mraw -ne 'foreground' -and $mraw -ne 'fg') { $explicitMon = $true }
-  }
-  if ($explicitMon -and $cropMode -eq 'auto') { $cropMode = 'full' }
-  return [pscustomobject]@{ mode = $cropMode; explicitMon = $explicitMon; mraw = $mraw }
-}
-
-# Keep Set-of-Mark ids stable across observations: controls that still exist
-# at the same place keep their old number; new controls take the lowest free
-# id. The matching loop runs in C#; prevItems JSON objects are read through
-# PSObject so the snapshot path does not allocate typed arrays in PowerShell.
-function Assign-StableIds($items, $prev) {
-  return [OSK]::AssignStableIds($items, $prev)
-}
-
-function Get-ItemsSignature($items) {
-  return [OSK]::ItemSignature($items)
-}
-
-# ---- Windows built-in OCR (Windows.Media.Ocr, WinRT) ----
-# Loaded lazily on the first OCR request so helper startup stays fast and a
-# machine without the OCR feature never breaks the other actions.
-$script:ocrTried = $false
-$script:ocrReady = $false
-$script:ocrEngine = $null
-$script:ocrTaskGeneric = $null
-
-function Initialize-Ocr {
-  if ($script:ocrTried) { return $script:ocrReady }
-  $script:ocrTried = $true
-  try {
-    Add-Type -AssemblyName System.Runtime.WindowsRuntime
-    $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
-    $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType=WindowsRuntime]
-    $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType=WindowsRuntime]
-    $null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
-    $null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime]
-    $null = [Windows.Globalization.Language, Windows.Foundation, ContentType=WindowsRuntime]
-    $generic = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-      $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-    })[0]
-    if ($null -eq $generic) { return $false }
-    $script:ocrTaskGeneric = $generic
-    $e = $null
-    try { $e = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() } catch {}
-    if ($null -eq $e) {
-      foreach ($tag in @('zh-Hans-CN', 'en-US')) {
-        try {
-          $e = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage((New-Object Windows.Globalization.Language($tag)))
-          if ($null -ne $e) { break }
-        } catch {}
-      }
-    }
-    $script:ocrEngine = $e
-    $script:ocrReady = ($null -ne $e)
-  } catch {
-    $script:ocrReady = $false
-  }
-  return $script:ocrReady
-}
-
-function Await-WinRt($op, $type) {
-  $asTask = $script:ocrTaskGeneric.MakeGenericMethod($type)
-  $netTask = $asTask.Invoke($null, @($op))
-  [void]$netTask.Wait(-1)
-  return $netTask.Result
-}
-
-function Ocr-Screen([int]$maxEdge, $rect = $null) {
-  if (-not (Initialize-Ocr)) { throw 'Screen OCR is not available on this system.' }
-  if ($maxEdge -lt 320) { $maxEdge = 320 }
-  if ($maxEdge -gt 2000) { $maxEdge = 2000 }
-  $pb = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-  $bx = [int]$pb.X; $by = [int]$pb.Y; $bw = [int]$pb.Width; $bh = [int]$pb.Height
-  if ($null -ne $rect) {
-    try {
-      if ($rect -is [array] -and @($rect).Count -ge 4) {
-        $bx = [int]$rect[0]; $by = [int]$rect[1]; $bw = [int]$rect[2]; $bh = [int]$rect[3]
-      } elseif ($null -ne $rect.left -and $null -ne $rect.top) {
-        $bx = [int]$rect.left; $by = [int]$rect.top; $bw = [int]$rect.width; $bh = [int]$rect.height
-      } elseif ($null -ne $rect.x -and $null -ne $rect.y) {
-        $bx = [int]$rect.x; $by = [int]$rect.y; $bw = [int]$rect.width; $bh = [int]$rect.height
-      }
-    } catch {}
-  }
-  if ($bw -lt 1) { $bw = 1 }
-  if ($bh -lt 1) { $bh = 1 }
-  $scale = [Math]::Min(1.0, ($maxEdge / [double][Math]::Max($bw, $bh)))
-  $nw = [Math]::Max(2, [int][Math]::Round($bw * $scale))
-  $nh = [Math]::Max(2, [int][Math]::Round($bh * $scale))
-  $file = Join-Path $env:TEMP ("dsh-opensky-ocr-$PID.png")
-  [OSK]::SaveCapturePng($bx, $by, $bw, $bh, $nw, $nh, $file)
-
-  $out = New-Object System.Collections.ArrayList
-  $stream = $null
-  try {
-    $sf = Await-WinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($file)) ([Windows.Storage.StorageFile])
-    $stream = Await-WinRt ($sf.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-    $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-    $sb = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-    $res = Await-WinRt ($script:ocrEngine.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult])
-    $sx = $bw / [double]$nw
-    $sy = $bh / [double]$nh
-    foreach ($line in $res.Lines) {
-      $minX = 1e9; $minY = 1e9; $maxX = -1.0; $maxY = -1.0
-      $parts = New-Object System.Collections.ArrayList
-      foreach ($word in $line.Words) {
-        $r = $word.BoundingRect
-        if ($r.X -lt $minX) { $minX = $r.X }
-        if ($r.Y -lt $minY) { $minY = $r.Y }
-        if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
-        if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
-        [void]$parts.Add([string]$word.Text)
-      }
-      if ($parts.Count -eq 0 -or $maxX -le $minX) { continue }
-      $txt = ($parts -join ' ')
-      if ($parts.Count -gt 1) {
-        $allSingle = $true
-        foreach ($p in $parts) {
-          if ($p.Length -ne 1 -or $p -notmatch '^[\u4e00-\u9fff]$') { $allSingle = $false; break }
-        }
-        if ($allSingle) { $txt = ($parts -join '') }
-      }
-      $txt = $txt.Trim()
-      if (-not $txt) { continue }
-      if ($txt.Length -gt 80) { $txt = $txt.Substring(0, 80) }
-      [void]$out.Add([pscustomobject]@{
-        text = $txt
-        x = [int][Math]::Round($bx + $minX * $sx)
-        y = [int][Math]::Round($by + $minY * $sy)
-        w = [int][Math]::Round(($maxX - $minX) * $sx)
-        h = [int][Math]::Round(($maxY - $minY) * $sy)
-      })
-      if ($out.Count -ge 80) { break }
-    }
-  } finally {
-    if ($null -ne $stream) { try { $stream.Dispose() } catch {} }
-    try { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue } catch {}
-  }
-  return [pscustomobject]@{
-    lines = @($out)
-    screen = [pscustomobject]@{ left = $bx; top = $by; width = $bw; height = $bh }
-    scaled = [pscustomobject]@{ width = $nw; height = $nh }
-  }
-}
-
-$script:defaultBrowserExe = $null
-$script:defaultBrowserReadAt = [DateTime]::MinValue
-$script:defaultBrowserTtlMs = 5000
-$script:defaultBrowserRetryMs = 1000
-function Get-DefaultBrowserExe {
-  $now = [DateTime]::UtcNow
-  $known = $script:defaultBrowserExe
-  if ($null -ne $known) {
-    $elapsed = ($now - $script:defaultBrowserReadAt).TotalMilliseconds
-    $ttl = $script:defaultBrowserRetryMs
-    if ($known) { $ttl = $script:defaultBrowserTtlMs }
-    # A changed default browser must reach URL policy promptly. A failed or
-    # unknown lookup is retried after a short delay instead of being cached for
-    # the whole helper lifetime.
-    if ($elapsed -ge 0 -and $elapsed -lt $ttl) { return $known }
-  }
-  $exe = ''
-  try {
-    $prog = ''
-    # http and https normally share a ProgId; prefer http and fall back to
-    # https so a missing or per-scheme association does not hide the browser.
-    foreach ($scheme in @('http', 'https')) {
-      try {
-        $choice = Get-ItemProperty -LiteralPath "HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\$scheme\UserChoice" -ErrorAction Stop
-        if ($choice.ProgId) { $prog = [string]$choice.ProgId; break }
-      } catch {}
-    }
-    if ($prog) {
-      $keys = @(
-        "Registry::HKEY_CLASSES_ROOT\$prog\shell\open\command",
-        "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\$prog\shell\open\command",
-        "Registry::HKEY_CURRENT_USER\Software\Classes\$prog\shell\open\command"
-      )
-      foreach ($k in $keys) {
-        try {
-          $rk = Get-Item -LiteralPath $k -ErrorAction Stop
-          $cmd = [string]$rk.GetValue('')
-          if (-not $cmd) { continue }
-          if ($cmd -match '"([^"]+\.exe)"') { $exe = [System.IO.Path]::GetFileName($Matches[1]) }
-          elseif ($cmd -match '([^\s"]+\.exe)') { $exe = [System.IO.Path]::GetFileName($Matches[1]) }
-          if ($exe) { break }
-        } catch {}
-      }
-      if (-not $exe) {
-        if ($prog -match '(?i)ChromeHTML') { $exe = 'chrome.exe' }
-        elseif ($prog -match '(?i)MSEdgeHTM') { $exe = 'msedge.exe' }
-        elseif ($prog -match '(?i)FirefoxURL') { $exe = 'firefox.exe' }
-        elseif ($prog -match '(?i)BraveHTML') { $exe = 'brave.exe' }
-        elseif ($prog -match '(?i)Vivaldi') { $exe = 'vivaldi.exe' }
-        elseif ($prog -match '(?i)Opera') { $exe = 'opera.exe' }
-        elseif ($prog -match '(?i)Chromium') { $exe = 'chromium.exe' }
-      }
-    }
-  } catch {}
-  $script:defaultBrowserExe = $exe
-  $script:defaultBrowserReadAt = $now
-  return $exe
-}
-
-function Get-ForegroundInfo {
-  # The TTL check mirrors Get-DefaultBrowserExe, but stays inline on this hot
-  # path so a warm cache avoids paying a PowerShell function call per snapshot.
-  $br = $script:defaultBrowserExe
-  $refresh = $null -eq $br
-  if (-not $refresh) {
-    $elapsed = ([DateTime]::UtcNow - $script:defaultBrowserReadAt).TotalMilliseconds
-    $ttl = $script:defaultBrowserRetryMs
-    if ($br) { $ttl = $script:defaultBrowserTtlMs }
-    if ($elapsed -lt 0 -or $elapsed -ge $ttl) { $refresh = $true }
-  }
-  if ($refresh) { $br = Get-DefaultBrowserExe }
-  return [OSK]::GetForegroundInfo([string]$br)
-}
-
-$script:focusCache = $null
-function Get-FocusCache {
-  if ($null -eq $script:focusCache) {
-    $cr = New-Object System.Windows.Automation.CacheRequest
-    $ae = [System.Windows.Automation.AutomationElement]
-    $cr.Add($ae::BoundingRectangleProperty)
-    $cr.Add($ae::NameProperty)
-    $cr.Add($ae::ControlTypeProperty)
-    $cr.Add($ae::ClassNameProperty)
-    $cr.Add($ae::AutomationIdProperty)
-    $cr.Add($ae::IsKeyboardFocusableProperty)
-    $cr.Add($ae::HasKeyboardFocusProperty)
-    $cr.Add($ae::NativeWindowHandleProperty)
-    $cr.Add($ae::IsPasswordProperty)
-    $script:focusCache = $cr
-  }
-  return $script:focusCache
-}
-
-function Get-FocusedFieldInfo([long]$HwndHint = 0) {
-  $field = $null
-  try {
-    $el = $null
-    $fh = 0
-    $fgHwnd = 0
-    $fgClass = ''
-    if ($HwndHint -gt 0) { $fgHwnd = $HwndHint } else { try { $fgHwnd = [long][OSK]::ForegroundLong() } catch {} }
-    try { if ($fgHwnd -ne 0) { $fgClass = [string][OSK]::WindowClass($fgHwnd) } } catch {}
-    $chromiumFg = ($fgClass -match '(?i)Chrome_WidgetWin|Electron')
-    try { $fh = [long][OSK]::FocusedHwnd() } catch {}
-    if ($HwndHint -gt 0 -and $fh -ne 0) {
-      # Focus is global, not scoped to the foreground window. If the caller
-      # already measured the foreground and the keyboard focus now belongs to
-      # another process, fail closed instead of reporting that other app's
-      # (possibly non-password) field as this window's focus.
-      $fgPid = 0; $fhPid = 0
-      try { if ($fgHwnd -ne 0) { $fgPid = [OSK]::WindowPid($fgHwnd) } } catch {}
-      try { $fhPid = [OSK]::WindowPid($fh) } catch {}
-      if ($fgPid -gt 0 -and $fhPid -gt 0 -and $fgPid -ne $fhPid) { return $null }
-    }
-    # Prefer the Win32 focused HWND: when focus sits on a child control (the
-    # common case for native apps and editors), FromHandle gives the same
-    # element as AutomationElement.FocusedElement without paying for the
-    # global cross-process FocusedElement lookup. Only fall back to the global
-    # lookup when no distinct HWND is available or FromHandle fails.
-    if ($fh -ne 0 -and $fh -ne $fgHwnd) {
-      try {
-        $fhEl = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$fh)
-        if ($null -ne $fhEl) { $el = $fhEl }
-      } catch {}
-    }
-    if ($null -eq $el) {
-      try { $el = [System.Windows.Automation.AutomationElement]::FocusedElement } catch { $el = $null }
-    }
-    if ($null -eq $el -and $fh -ne 0) {
-      try {
-        $fhEl = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$fh)
-        if ($null -ne $fhEl) { $el = $fhEl }
-      } catch {}
-    }
-    if ($null -ne $el) {
-      # Drill down from a document/pane container to the real focused control
-      # (rich edit, contenteditable host, etc.) when Windows exposes it.
-      $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
-      for ($depth = 0; $depth -lt 6; $depth++) {
-        $role0 = ''
-        try { $role0 = ($el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower() } catch {}
-        $klass0 = ''
-        try { $klass0 = [string]$el.Current.ClassName } catch {}
-        $editable0 = ($role0 -eq 'edit' -or $role0 -eq 'combobox') -or ($klass0 -match '(?i)Edit|RichEdit|ProseMirror|tiptap|CodeMirror|monaco|Scintilla|contenteditable')
-        if ($editable0) { break }
-        $child = $null
-        try {
-          $cand = $walker.GetFirstChild($el)
-          while ($null -ne $cand) {
-            $kf = $false
-            try { $kf = [bool]$cand.Current.HasKeyboardFocus } catch {}
-            $kh = 0
-            try { $kh = [long]$cand.Current.NativeWindowHandle } catch {}
-            if ($kf -or ($fh -ne 0 -and $kh -eq $fh)) { $child = $cand; break }
-            $cand = $walker.GetNextSibling($cand)
-          }
-        } catch {}
-        if ($null -eq $child -and $chromiumFg) {
-          # Chromium/Electron exposes a very small UIA tree, so this descendant
-          # probe is cheap there. Skip it for large document trees (Word/Office).
-          try {
-            $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::HasKeyboardFocusProperty, $true)
-            $deep = $el.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
-            if ($null -ne $deep -and -not $deep.Equals($el)) { $child = $deep }
-          } catch {}
-        }
-        if ($null -eq $child) { break }
-        $el = $child
-      }
-      # Pull all field properties in one cached UIA round trip instead of
-      # ~10 separate live Current.* cross-process calls. Falls back to live
-      # Current when GetUpdatedCache is unavailable.
-      $props = $null
-      try {
-        $fEl = $el.GetUpdatedCache((Get-FocusCache))
-        if ($null -ne $fEl) { $props = $fEl.Cached }
-      } catch { $props = $null }
-      if ($null -eq $props) { $props = $el.Current }
-      $r = $props.BoundingRectangle
-      if ($r.IsEmpty) {
-        # A provider that does not populate cached geometry would otherwise hide
-        # the focused field entirely; retry with a live read in that case.
-        try {
-          $liveProps = $el.Current
-          if (-not $liveProps.BoundingRectangle.IsEmpty) { $props = $liveProps; $r = $liveProps.BoundingRectangle }
-        } catch {}
-      }
-      if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0 -and -not [double]::IsInfinity($r.Width)) {
-        $rid = ''
-        try { $rid = ($el.GetRuntimeId() -join '.') } catch {}
-        $name = ''
-        try { $name = [string]$props.Name } catch {}
-        $role = ''
-        try { $role = [string]($props.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower() } catch {}
-        if (-not $role) {
-          # Cached ControlType missing (legacy provider): fall back to a live read.
-          try { $role = [string]($el.Current.ControlType.ProgrammaticName -replace '^ControlType\.', '').ToLower() } catch {}
-        }
-        $klass = ''
-        try { $klass = [string]$props.ClassName } catch {}
-        if (-not $klass) {
-          try { $klass = [string]$el.Current.ClassName } catch {}
-        }
-        $aid = ''
-        try { $aid = [string]$props.AutomationId } catch {}
-        $kfocus = $false
-        try { $kfocus = [bool]$props.IsKeyboardFocusable } catch {}
-        $hfocus = $false
-        try { $hfocus = [bool]$props.HasKeyboardFocus } catch {}
-        $nh = 0
-        try { $nh = [long]$props.NativeWindowHandle } catch {}
-        $isPass = $false
-        try { $isPass = [bool]$props.IsPassword } catch {}
-        if (-not $isPass -and ($role -eq 'edit' -or $role -eq 'combobox')) {
-          if (Test-SensitiveField $aid $name) { $isPass = $true }
-        }
-        $editableByClass = ($klass -match '(?i)Edit|RichEdit|ProseMirror|tiptap|CodeMirror|monaco|Scintilla|contenteditable')
-        $chromiumContainer = ($klass -match '(?i)Chrome_RenderWidgetHostHWND|Chrome_WidgetWin|Intermediate D3D Window')
-        $editable = ($role -eq 'edit' -or $role -eq 'combobox') -or $editableByClass -or ($role -eq 'document' -and ($kfocus -or $hfocus) -and (-not $chromiumContainer) -and (-not $chromiumFg))
-        $container = ($role -eq 'document' -or $role -eq 'pane' -or $role -eq 'group' -or $role -eq 'custom' -or $role -eq 'window') -and (-not $editable)
-        $display = ($name -replace '\s+', ' ').Trim()
-        if ($isPass) {
-          $base = ($display -replace '\s*\[(?:password field|sensitive)[^\]]*\]\s*$', '').Trim()
-          if ($base -match '(?i)^(?:password|passwd|pwd|\u5bc6\u7801|\u5bc6\u78bc|\u53e3\u4ee4|passcode|pin|text input)$') {
-            $display = "$base [password field - input blocked]"
-          } else {
-            $display = 'Password field [password field - input blocked]'
-          }
-          if ($display.Length -gt 96) { $display = $display.Substring(0, 96) }
-        }
-        $field = [pscustomobject]@{
-          id = $rid; name = $display; role = $role; className = $klass; automationId = $(if ($isPass) { '' } else { $aid });
-          sensitive = $isPass; isPassword = $isPass; editable = $editable; containerOnly = $container;
-          isKeyboardFocusable = $kfocus; hasKeyboardFocus = $hfocus; nativeHwnd = "$nh";
-          rect = @([int][Math]::Round($r.X), [int][Math]::Round($r.Y), [int][Math]::Round($r.Width), [int][Math]::Round($r.Height))
-        }
-      }
-    }
-  } catch {}
-  return $field
-}
-
-function Get-WindowInfoForHandle([long]$hwnd) {
-  if ($hwnd -eq 0 -or -not [OSK]::WindowExists($hwnd)) {
-    return [pscustomobject]@{
-      exists = $false; visible = $false; iconic = $false; foreground = $false
-      hwnd = "$hwnd"; title = ''; pid = 0; process = ''; exe = ''; exePath = ''
-      rect = @(0, 0, 0, 0); dpi = 0; reason = 'not-found'
-    }
-  }
-  $procId = 0
-  try { $procId = [OSK]::WindowPid($hwnd) } catch {}
-  $exePath = ''
-  try { $exePath = [OSK]::ProcessPath($procId) } catch {}
-  $exe = ''
-  if ($exePath) { try { $exe = [System.IO.Path]::GetFileName($exePath) } catch {} }
-  $fgHwnd = 0
-  try { $fgHwnd = [OSK]::ForegroundLong() } catch {}
-  $rect = @(0, 0, 0, 0)
-  try { $rect = [OSK]::WindowRect($hwnd) } catch {}
-  $dpi = 0
-  try { $dpi = [OSK]::Dpi($hwnd) } catch {}
-  $title = ''
-  try { $title = [OSK]::WindowTitle($hwnd) } catch {}
-  $klass = ''
-  try { $klass = [OSK]::WindowClass($hwnd) } catch {}
-  return [pscustomobject]@{
-    exists = $true
-    visible = [bool][OSK]::WindowVisible($hwnd)
-    iconic = [bool][OSK]::WindowIconic($hwnd)
-    foreground = ($fgHwnd -eq $hwnd)
-    hwnd = "$hwnd"; title = $title; pid = [int]$procId; process = $klass
-    exe = $exe; exePath = $exePath; rect = $rect; dpi = [int]$dpi
-  }
-}
-
-$script:settleOwner = $null
-function Test-SettleOwner($fg) {
-  $so = $script:settleOwner
-  if ($null -eq $so -or $null -eq $fg) { return $false }
-  if ([string]$fg.hwnd -ne [string]$so.hwnd) { return $false }
-  if ([int]$fg.pid -ne [int]$so.pid) { return $false }
-  if ([string]$fg.process -ne [string]$so.process) { return $false }
-  if ([int]$fg.dpi -ne [int]$so.dpi) { return $false }
-  return ((@($fg.rect) -join ',') -eq [string]$so.rect)
-}
-function Handle-Request($req) {
-  switch ($req.action) {
-    'info' {
-      $fg = Get-ForegroundInfo
-      $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-      $c = [OSK]::Cursor()
-      $mon = @(Get-MonitorList)
-      return [pscustomobject]@{
-        screen = [pscustomobject]@{ left = $b.X; top = $b.Y; width = $b.Width; height = $b.Height }
-        primary = [pscustomobject]@{ left = $b.X; top = $b.Y; width = $b.Width; height = $b.Height }
-        virtualScreen = (Get-VirtualScreenRect)
-        monitors = $mon
-        cursor = [pscustomobject]@{ x = $c[0]; y = $c[1] }
-        foreground = $fg
-      }
-    }
-    'window' {
-      $hw = [long]0
-      $hwSpecified = $false
-      if ($null -ne $req.hwnd) {
-        $rawHw = ([string]$req.hwnd).Trim()
-        if ($rawHw -ne '') {
-          $hwSpecified = $true
-          $tmp = [long]0
-          if ([long]::TryParse($rawHw, [ref]$tmp) -and $tmp -gt 0) { $hw = $tmp }
-        }
-      }
-      $wantPid = 0
-      if ($null -ne $req.pid) { try { $wantPid = [int]$req.pid } catch { $wantPid = 0 } }
-      $wantTitle = ''
-      if ($null -ne $req.title) { $wantTitle = ([string]$req.title).Trim() }
-      if (-not $hwSpecified -and $wantPid -le 0 -and -not $wantTitle) {
-        return [pscustomobject]@{
-          exists = $false; visible = $false; iconic = $false; foreground = $false
-          hwnd = '0'; title = ''; pid = 0; process = ''; exe = ''; exePath = ''
-          rect = @(0, 0, 0, 0); dpi = 0; reason = 'empty-target'
-        }
-      }
-      if ($hwSpecified -and $hw -le 0) {
-        return [pscustomobject]@{
-          exists = $false; visible = $false; iconic = $false; foreground = $false
-          hwnd = ([string]$req.hwnd); title = ''; pid = 0; process = ''; exe = ''; exePath = ''
-          rect = @(0, 0, 0, 0); dpi = 0; reason = 'invalid-hwnd'
-        }
-      }
-      if ($hw -eq 0) {
-        try { $hw = [OSK]::FindWindow($wantPid, $wantTitle) } catch { $hw = 0 }
-      }
-      if ($hw -eq 0) {
-        return [pscustomobject]@{
-          exists = $false; visible = $false; iconic = $false; foreground = $false
-          hwnd = '0'; title = ''; pid = 0; process = ''; exe = ''; exePath = ''
-          rect = @(0, 0, 0, 0); dpi = 0; reason = 'not-found'
-        }
-      }
-      $info = Get-WindowInfoForHandle $hw
-      if (-not $info.exists) { return $info }
-      if ($wantPid -gt 0 -and [int]$info.pid -ne $wantPid) {
-        return [pscustomobject]@{
-          exists = $false; visible = $false; iconic = [bool]$info.iconic; foreground = $false
-          hwnd = "$hw"; title = [string]$info.title; pid = [int]$info.pid; process = [string]$info.process
-          exe = [string]$info.exe; exePath = [string]$info.exePath; rect = $info.rect; dpi = [int]$info.dpi
-          reason = 'pid-mismatch'
-        }
-      }
-      if ($wantTitle) {
-        $okTitle = $false
-        try { $okTitle = ([string]$info.title).IndexOf($wantTitle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } catch {}
-        if (-not $okTitle) {
-          return [pscustomobject]@{
-            exists = $false; visible = $false; iconic = [bool]$info.iconic; foreground = $false
-            hwnd = "$hw"; title = [string]$info.title; pid = [int]$info.pid; process = [string]$info.process
-            exe = [string]$info.exe; exePath = [string]$info.exePath; rect = $info.rect; dpi = [int]$info.dpi
-            reason = 'title-mismatch'
-          }
-        }
-      }
-      return $info
-    }
-    'cursor' { $c = [OSK]::Cursor(); return [pscustomobject]@{ x = $c[0]; y = $c[1] } }
-    'windowat' {
-      $wx = [int]$req.x; $wy = [int]$req.y
-      $wh = [long][OSK]::WindowAt($wx, $wy)
-      return [pscustomobject]@{ hwnd = "$wh"; x = $wx; y = $wy }
-    }
-    'move' { if ($req.dry) { return $true }; [OSK]::MoveTo([int]$req.x, [int]$req.y); return $true }
-    'click' {
-      $right = [bool]$req.right; if ($null -eq $req.right) { $right = $false }
-      $count = 1; if ($req.count) { $count = [int]$req.count }
-      if ($req.dry) { return $true }
-      if ($null -ne $req.x -and $null -ne $req.y) { [OSK]::Click([int]$req.x, [int]$req.y, $right, $count) }
-      else { $c = [OSK]::Cursor(); [OSK]::Click($c[0], $c[1], $right, $count) }
-      return $true
-    }
-    'scroll' {
-      if ($req.dry) { return $true }
-      # The wheel is delivered to whatever is under the pointer. Move to the
-      # requested (x,y) first so a scroll aimed at the message area never ends
-      # up scrolling the sidebar / conversation history list.
-      if ($null -ne $req.x -and $null -ne $req.y) { [OSK]::MoveTo([int]$req.x, [int]$req.y) }
-      [OSK]::Scroll([int]$req.dy); return $true
-    }
-    'press' {
-      $vks = New-Object 'System.Collections.Generic.List[int]'
-      foreach ($part in @($req.vks)) { $vks.Add([int]$part) }
-      if ($req.dry) { return $true }
-      $repeat = 1; if ($req.repeat) { $repeat = [int]$req.repeat }
-      $hold = 0; if ($req.hold) { $hold = [int]$req.hold }
-      [OSK]::KeyChordEx($vks.ToArray(), $repeat, $hold); return $true
-    }
-    'drag' { if ($req.dry) { return $true }; [OSK]::DragPath([int]$req.x1, [int]$req.y1, [int]$req.x2, [int]$req.y2); return $true }
-    'activity' {
-      $c = [OSK]::Cursor()
-      return [pscustomobject]@{ cursor = [pscustomobject]@{ x = $c[0]; y = $c[1] }; idle = [long][OSK]::IdleMs() }
-    }
-    'appwindows' {
-      $handles = @([OSK]::AppWindows([bool]$req.calculator))
-      $result = @{ handles = $handles }
-      if ($req.includeForeground) { $result.foreground = Get-ForegroundInfo }
-      return $result
-    }
-    'focusapp' {
-      $target = [long]$req.hwnd
-      $source = [long]$req.source
-      if ([OSK]::AppWindows([bool]$req.calculator) -notcontains $target -or [OSK]::WindowPid($target) -ne [int]$req.pid) { return 'lost' }
-      if (!$source -or [OSK]::WindowPid($source) -ne [int]$req.sourcePid -or [OSK]::ForegroundLong() -ne $source) { return 'changed' }
-      if ([OSK]::ForceForeground($target, $false)) { return 'activated' }
-      return 'pending'
-    }
-    'activate' { return [OSK]::Activate([long]$req.hwnd) }
-    'crop' {
-      $size = [OSK]::CropPng([string]$req.png, [string]$req.out, [int]$req.x, [int]$req.y, [int]$req.w, [int]$req.h)
-      return [pscustomobject]@{ size = $size }
-    }
-    'record' {
-      $info = [OSK]::RecordGif([string]$req.out, [int]$req.seconds, [int]$req.fps, [int]$req.maxEdge)
-      return [pscustomobject]@{ info = $info }
-    }
-    'type' { if ($req.dry) { return $true }; [OSK]::TypeText([string]$req.text); return $true }
-    'foreground' {
-      return (Get-ForegroundInfo)
-    }
-    'state' {
-      $withMark = [bool]$req.mark
-      $withUia = $true
-      if ($null -ne $req.uia) { $withUia = [bool]$req.uia }
-      # Read the foreground once and scan UIA against that exact HWND: reading
-      # fg and then scanning the unnamed foreground could pair one window's
-      # geometry/title with another window's controls if focus changes between
-      # the two calls.
-      $fg = Get-ForegroundInfo
-      $hwnd = 0
-      try { $hwnd = [long]$fg.hwnd } catch {}
-      $mk = $null
-      $markArgs = $null
-      $markStarted = $false
-      $markDone = $false
-      if ($withMark) {
-        if ($null -ne $req.markRect -and @($req.markRect).Count -ge 4) {
-          $markArgs = @([int]$req.markRect[0], [int]$req.markRect[1], [int]$req.markRect[2], [int]$req.markRect[3])
-        } elseif ($null -ne $req.monitor) {
-          $mon = Resolve-MonitorSpec $req.monitor $fg
-          $markArgs = @([int]$mon.left, [int]$mon.top, [int]$mon.width, [int]$mon.height)
-        } else {
-          $mb = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $markArgs = @([int]$mb.X, [int]$mb.Y, [int]$mb.Width, [int]$mb.Height)
-        }
-        # Capture on a worker thread while focus/UIA are scanned below.
-        try { [OSK]::MarkStart($markArgs[0], $markArgs[1], $markArgs[2], $markArgs[3]); $markStarted = $true } catch {}
-      }
-      try {
-        $field = Get-FocusedFieldInfo $hwnd
-        $maxNodes = 320; if ($req.maxNodes) { $maxNodes = [int]$req.maxNodes }
-        $maxItems = 64; if ($req.maxItems) { $maxItems = [int]$req.maxItems }
-        $items = @()
-        if ($withUia) { $items = @(Uia-Items $maxNodes $maxItems $hwnd -BudgetMs 160) }
-        if ($markArgs) {
-          $markDone = $true
-          $m = $null
-          try { $m = [OSK]::MarkFinish() } catch {}
-          if ($null -eq $m) {
-            try { $m = [OSK]::MarkScreenRect($markArgs[0], $markArgs[1], $markArgs[2], $markArgs[3]) } catch {}
-          }
-          if ($null -ne $m) { $mk = [pscustomobject]@{ left = $m[0]; top = $m[1]; width = $m[2]; height = $m[3] } }
-        }
-        $result = @{
-          foreground = $fg
-          focus = [pscustomobject]@{ hwnd = "$hwnd"; rect = [OSK]::WindowRect($hwnd); field = $field }
-          items = $items
-          mark = $mk
-        }
-        if ($req.verifyForeground) { $result['verifiedForeground'] = Get-ForegroundInfo }
-        return [pscustomobject]$result
-      } finally {
-        if ($markStarted -and -not $markDone) {
-          $markDone = $true
-          try { [void][OSK]::MarkFinish() } catch {}
-        }
-      }
-    }
-    'capture' {
-      if ($null -ne $req.rect -and @($req.rect).Count -ge 4) {
-        $cx = [int]$req.rect[0]; $cy = [int]$req.rect[1]; $cw = [int]$req.rect[2]; $ch = [int]$req.rect[3]
-      } elseif ($null -ne $req.monitor) {
-        $mon = Resolve-MonitorSpec $req.monitor (Get-ForegroundInfo)
-        $cx = [int]$mon.left; $cy = [int]$mon.top; $cw = [int]$mon.width; $ch = [int]$mon.height
-      } else {
-        $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-        $cx = [int]$b.X; $cy = [int]$b.Y; $cw = [int]$b.Width; $ch = [int]$b.Height
-      }
-      [OSK]::SaveCapturePng($cx, $cy, $cw, $ch, $cw, $ch, [string]$req.file)
-      return [pscustomobject]@{ left = $cx; top = $cy; width = $cw; height = $ch }
-    }
-    'mark' {
-      $r = $null
-      if ($null -ne $req.rect -and @($req.rect).Count -ge 4) {
-        $r = [OSK]::MarkScreenRect([int]$req.rect[0], [int]$req.rect[1], [int]$req.rect[2], [int]$req.rect[3])
-      } elseif ($null -ne $req.monitor) {
-        $mon = Resolve-MonitorSpec $req.monitor (Get-ForegroundInfo)
-        $r = [OSK]::MarkScreenRect($mon.left, $mon.top, $mon.width, $mon.height)
-      } else {
-        $r = [OSK]::MarkScreen()
-      }
-      return [pscustomobject]@{ left = $r[0]; top = $r[1]; width = $r[2]; height = $r[3] }
-    }
-    'diffmark' {
-      $rx = 0; $ry = 0; $rw = 0; $rh = 0
-      if ($null -ne $req.rect) {
-        $rx = [int]$req.rect[0]; $ry = [int]$req.rect[1]; $rw = [int]$req.rect[2]; $rh = [int]$req.rect[3]
-        # An explicit empty/invalid rect is not a request for the whole mark.
-        if ($rw -le 0 -or $rh -le 0) { return [pscustomobject]@{ mismatch = $false; changed = 0; total = 1 } }
-      }
-      $r = [OSK]::DiffMarkRegion($rx, $ry, $rw, $rh)
-      if ($r -eq 'nomark') { return [pscustomobject]@{ nomark = $true } }
-      if ($r -eq 'size-mismatch') { return [pscustomobject]@{ mismatch = $true; changed = 1; total = 1 } }
-      $parts = $r.Split(',')
-      return [pscustomobject]@{ mismatch = $false; changed = [long]$parts[0]; total = [long]$parts[1] }
-    }
-    'diffmark2' {
-      $rx = 0; $ry = 0; $rw = 0; $rh = 0
-      if ($null -ne $req.rect) {
-        $rx = [int]$req.rect[0]; $ry = [int]$req.rect[1]; $rw = [int]$req.rect[2]; $rh = [int]$req.rect[3]
-        # Same rule as 'diffmark': an explicit empty/invalid rect must not be
-        # treated as a whole-mark request for the target region.
-        if ($rw -le 0 -or $rh -le 0) {
-          return [pscustomobject]@{ mismatch = $false; changed = 0; total = 1; target = [pscustomobject]@{ mismatch = $false; changed = 0; total = 1 } }
-        }
-      }
-      $r = [OSK]::DiffMarkBoth($rx, $ry, $rw, $rh)
-      if ($r -eq 'nomark') { return [pscustomobject]@{ nomark = $true } }
-      if ($r -eq 'size-mismatch') {
-        return [pscustomobject]@{ mismatch = $true; changed = 1; total = 1; target = [pscustomobject]@{ mismatch = $true; changed = 1; total = 1 } }
-      }
-      $parts = $r.Split(',')
-      return [pscustomobject]@{
-        mismatch = $false; changed = [long]$parts[0]; total = [long]$parts[1];
-        target = [pscustomobject]@{ mismatch = $false; changed = [long]$parts[2]; total = [long]$parts[3] }
-      }
-    }
-    'zoom' {
-      $rx = 0; $ry = 0; $rw = 0; $rh = 0
-      if ($null -ne $req.rect) { $rx = [int]$req.rect[0]; $ry = [int]$req.rect[1]; $rw = [int]$req.rect[2]; $rh = [int]$req.rect[3] }
-      $zMax = 1024; if ($req.maxEdge) { $zMax = [int]$req.maxEdge }
-      $zQ = 88; if ($req.quality) { $zQ = [int]$req.quality }
-      $s = [OSK]::ZoomJpeg($rx, $ry, $rw, $rh, $zMax, $zQ)
-      $p = $s.Split(',', 3)
-      return [pscustomobject]@{ jpeg = $p[2]; width = [int]$p[0]; height = [int]$p[1]; bytes = $p[2].Length }
-    }
-    'settleSample' {
-      $fg = Get-ForegroundInfo
-      $mon = Resolve-MonitorSpec $req.monitor $fg
-      $sx = [int]$mon.left; $sy = [int]$mon.top; $sw = [int]$mon.width; $sh = [int]$mon.height
-      # Optional crop mirrors snap's capture-rect choice so windowed-app
-      # settling samples (and can hand off) the exact region the next
-      # snapshot will show instead of the entire monitor.
-      if ($req.crop) {
-        $cropReq = Resolve-CaptureRequest $req
-        $cropMode = $cropReq.mode
-        $cap = Get-CaptureRect $fg $cropMode $mon
-        $sx = [int]$cap.x; $sy = [int]$cap.y; $sw = [int]$cap.w; $sh = [int]$cap.h
-      }
-      $sample = [OSK]::SettleSample($sx, $sy, $sw, $sh)
-      $script:settleOwner = [pscustomobject]@{
-        hwnd = [string]$fg.hwnd; pid = [int]$fg.pid; process = [string]$fg.process
-        rect = (@($fg.rect) -join ','); dpi = [int]$fg.dpi
-      }
-      return ([string]$fg.hwnd + ':' + $sample)
-    }
-    'snap' {
-      $tm = $null
-      if ($req.timings) { $tm = [System.Diagnostics.Stopwatch]::StartNew() }
-      $maxEdge = 1024; if ($req.maxEdge) { $maxEdge = [int]$req.maxEdge }
-      $quality = 68; if ($req.quality) { $quality = [int]$req.quality }
-      $fgSnap = Get-ForegroundInfo
-      $mon = Resolve-MonitorSpec $req.monitor $fgSnap
-      if ($tm) { $tm.Stop(); $tms = @{ prep = $tm.ElapsedMilliseconds }; $tm.Restart() }
-      $mons = @($mon.monitors)
-      $monOut = [pscustomobject]@{
-        index = [int]$mon.index; name = [string]$mon.name; primary = [bool]$mon.primary; mode = [string]$mon.mode
-        left = [int]$mon.left; top = [int]$mon.top; width = [int]$mon.width; height = [int]$mon.height
-      }
-      if ($req.numbers) {
-        $cropReq = Resolve-CaptureRequest $req
-        $cropMode = $cropReq.mode
-        # "auto" crop follows the implicit foreground monitor. When the caller
-        # explicitly asks for a monitor (primary/all/1..N), show that whole
-        # region instead of silently cropping it to the foreground window.
-        $explicitMon = $cropReq.explicitMon
-        $mraw = $cropReq.mraw
-        $cap = Get-CaptureRect $fgSnap $cropMode $mon
-        # Capture on a worker thread; UIA scan below runs concurrently on this thread.
-        $adopted = $false
-        if ($req.reuseSample) {
-          if (Test-SettleOwner $fgSnap) {
-            try { $adopted = [OSK]::SnapAdoptSample([int]$cap.x, [int]$cap.y, [int]$cap.w, [int]$cap.h, $maxEdge) } catch { $adopted = $false }
-          }
-        }
-        if (-not $adopted) { [OSK]::SnapStart([int]$cap.x, [int]$cap.y, [int]$cap.w, [int]$cap.h, $maxEdge) }
-        if ($tm) { $tm.Stop(); $tms.start = $tm.ElapsedMilliseconds; $tm.Restart() }
-        $prevList = @()
-        if ($null -ne $req.prevItems) { $prevList = @($req.prevItems) }
-        $reuse = $req.reuse
-        # Always rescan UIA so focus/name/enabled changes are not missed by the
-        # screenshot reuse check; reuse now only skips JPEG rendering/attachment.
-        # Explicit monitor/all captures also scan visible windows intersecting
-        # the capture rect, so controls on another monitor are numbered too.
-        # "primary"/"main" skips the extra UIA pass only when the foreground
-        # window already lives on that same primary monitor; if the foreground
-        # window is on a secondary display the primary capture still needs
-        # controls from the windows visible there.
-        $skipPrimaryExtras = $false
-        if ($explicitMon -and ($mraw -eq 'primary' -or $mraw -eq 'main')) {
-          try {
-            $fgMon = Resolve-MonitorSpec 'fg' $fgSnap
-            if ([int]$fgMon.index -eq [int]$mon.index) { $skipPrimaryExtras = $true }
-          } catch {}
-        }
-        $extraHwnds = @()
-        if ($explicitMon -and -not $skipPrimaryExtras) {
-          try {
-            $extraHwnds = @([OSK]::WindowsInRect([int]$cap.x, [int]$cap.y, [int]$cap.w, [int]$cap.h) |
-              Where-Object { $_ -and ([long]$_) -ne [long]$fgSnap.hwnd })
-          } catch { $extraHwnds = @() }
-        }
-        if (@($extraHwnds).Count -eq 0) {
-          $items = @([OSK]::ScanNumberedItemsSingle([long]$fgSnap.hwnd, 30, [int]$cap.x, [int]$cap.y, [int]$cap.w, [int]$cap.h, 100, $false))
-        } else {
-          $items = @(Get-NumberedItems 30 $cap ([long]$fgSnap.hwnd) $extraHwnds)
-        }
-        $items = @([OSK]::AssignStableIds($items, $prevList))
-        if ($tm) { $tm.Stop(); $tms.uia = $tm.ElapsedMilliseconds; $tm.Restart() }
-        $vis = ''
-        $pixelHash = ''
-        try {
-          $hashes = [OSK]::SnapPendingHashes()
-          if ($hashes.StartsWith('err:')) { $vis = $hashes; $pixelHash = $hashes }
-          else {
-            $hp = $hashes.Split('|')
-            if ($hp.Length -ge 3) { $vis = $hp[0]; $pixelHash = $hp[1] + '-' + $hp[2] }
-          }
-        } catch {}
-        $itemsSig = [OSK]::ItemSignature($items)
-        if ($tm) { $tm.Stop(); $tms.hash = $tm.ElapsedMilliseconds; $tm.Restart() }
-        $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-        $nw = [int]$cap.w; $nh = [int]$cap.h
-        if ([Math]::Max($nw, $nh) -gt $maxEdge) {
-          $sc = [double]$maxEdge / [Math]::Max($nw, $nh)
-          $nw = [Math]::Max(2, [int][Math]::Round([int]$cap.w * $sc))
-          $nh = [Math]::Max(2, [int][Math]::Round([int]$cap.h * $sc))
-        }
-        $unchanged = $false
-        if ($null -ne $reuse -and $reuse) {
-          $rc = $reuse.capture
-          if ($null -ne $rc -and [int]$rc.x -eq [int]$cap.x -and [int]$rc.y -eq [int]$cap.y -and [int]$rc.w -eq [int]$cap.w -and [int]$rc.h -eq [int]$cap.h -and
-              $pixelHash -and (-not $pixelHash.StartsWith('err:')) -and [string]$reuse.pixelHash -eq $pixelHash -and
-              [string]$reuse.visualHash -eq $vis -and [string]$reuse.itemsSig -eq $itemsSig -and
-              ([string]$reuse.maxEdge -eq "$maxEdge") -and ([string]$reuse.quality -eq "$quality") -and
-              [string]$reuse.hwnd -eq "$($fgSnap.hwnd)" -and [string]$reuse.title -eq [string]$fgSnap.title -and
-              ([string]$reuse.monitorIndex -eq '' -or [int]$reuse.monitorIndex -eq [int]$mon.index)) {
-            $unchanged = $true
-          }
-        }
-        $jpeg = ''; $bytes = 0
-        if ($unchanged) {
-          [OSK]::SnapPendingClear()
-        } else {
-          $rendered = [OSK]::SnapPendingJpegOut($maxEdge, $quality, $items)
-          if ($null -ne $rendered.error) {
-            $fb = [OSK]::SnapJpegMarkedOut([int]$cap.x, [int]$cap.y, [int]$cap.w, [int]$cap.h, $maxEdge, $quality, $items)
-            $jpeg = [string]$fb.jpeg; $bytes = [int]$fb.bytes
-          } else {
-            $nw = [int]$rendered.width; $nh = [int]$rendered.height
-            $jpeg = [string]$rendered.jpeg; $bytes = [int]$rendered.bytes
-          }
-        }
-        $out = [pscustomobject]@{
-          jpeg = $jpeg; bytes = $bytes; unchanged = $unchanged;
-          items = @($items); itemsSig = $itemsSig; visualHash = $vis; pixelHash = $pixelHash;
-          capture = $cap;
-          screen = [pscustomobject]@{ left = $b.X; top = $b.Y; width = $b.Width; height = $b.Height };
-          monitor = $monOut; monitors = $mons; virtualScreen = (Get-VirtualScreenRect);
-          scaled = [pscustomobject]@{ width = $nw; height = $nh };
-          foreground = $fgSnap
-        }
-        if ($tm) {
-          $tm.Stop(); $tms.render = $tm.ElapsedMilliseconds
-          $out | Add-Member -NotePropertyName timings -NotePropertyValue $tms
-        }
-        return $out
-      }
-      if (@($req.rect).Count -ge 4) {
-        $cr = [OSK]::ClampRect([int]$req.rect[0], [int]$req.rect[1], [int]$req.rect[2], [int]$req.rect[3])
-        $cx = [int]$cr[0]; $cy = [int]$cr[1]
-        $cw = [Math]::Max(1, [int]$cr[2]); $ch = [Math]::Max(1, [int]$cr[3])
-        $bytes = [OSK]::SnapJpegRect($cx, $cy, $cw, $ch, $maxEdge, $quality)
-        $cap = [pscustomobject]@{ x = $cx; y = $cy; w = $cw; h = $ch; mode = 'rect' }
-        $nw = $cw; $nh = $ch
-      } else {
-        $bytes = [OSK]::SnapJpegRect([int]$mon.left, [int]$mon.top, [int]$mon.width, [int]$mon.height, $maxEdge, $quality)
-        $cap = [pscustomobject]@{ x = [int]$mon.left; y = [int]$mon.top; w = [int]$mon.width; h = [int]$mon.height; mode = 'full' }
-        $nw = [int]$mon.width; $nh = [int]$mon.height
-      }
-      $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-      if ([Math]::Max($nw, $nh) -gt $maxEdge) {
-        $sc = [double]$maxEdge / [Math]::Max($nw, $nh)
-        $nw = [Math]::Max(2, [int][Math]::Round($nw * $sc))
-        $nh = [Math]::Max(2, [int][Math]::Round($nh * $sc))
-      }
-      return [pscustomobject]@{
-        jpeg = [Convert]::ToBase64String($bytes); bytes = $bytes.Length;
-        capture = $cap;
-        screen = [pscustomobject]@{ left = $b.X; top = $b.Y; width = $b.Width; height = $b.Height };
-        monitor = $monOut; monitors = $mons; virtualScreen = (Get-VirtualScreenRect);
-        scaled = [pscustomobject]@{ width = $nw; height = $nh };
-        foreground = $fgSnap
-      }
-    }
-    'jpeg' {
-      $size = [OSK]::SaveJpeg([string]$req.png, [string]$req.out, [int]$req.maxEdge, [long]$req.quality)
-      return [pscustomobject]@{ size = $size }
-    }
-    'compare' {
-      $rx = 0; $ry = 0; $rw = 0; $rh = 0
-      if ($null -ne $req.rect) { $rx = [int]$req.rect[0]; $ry = [int]$req.rect[1]; $rw = [int]$req.rect[2]; $rh = [int]$req.rect[3] }
-      $r = [OSK]::DiffPng([string]$req.a, [string]$req.b, $rx, $ry, $rw, $rh)
-      if ($r -eq 'size-mismatch') { return [pscustomobject]@{ mismatch = $true; changed = 1; total = 1 } }
-      $parts = $r.Split(',')
-      return [pscustomobject]@{ mismatch = $false; changed = [long]$parts[0]; total = [long]$parts[1] }
-    }
-    'warm' {
-      # Start the throwaway full-screen capture first so its worker thread
-      # (capture + hashes) overlaps with UIA/numbered-item warming below.
-      $warmRect = $null
-      try {
-        $warmRect = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-        [OSK]::SnapStart([int]$warmRect.X, [int]$warmRect.Y, [int]$warmRect.Width, [int]$warmRect.Height)
-      } catch { $warmRect = $null }
-      # Pre-initialize foreground/monitor resolution, UIAutomation, numbered
-      # item filtering and signature hashing in the background so the first
-      # live snapshot avoids the ~300 ms cold code paths while keeping its
-      # unbudgeted first-scan allowance.
-      try {
-        $fg = Get-ForegroundInfo
-        [void](Resolve-MonitorSpec 'auto' $fg)
-        $warmItems = @(Get-NumberedItems 30 $null ([long]$fg.hwnd) @() -Prewarm)
-        [void][OSK]::AssignStableIds($warmItems, $null)
-        [void][OSK]::ItemSignature($warmItems)
-      } catch {}
-      # Finish the throwaway render so the first real snapshot skips GDI+,
-      # JPEG codec and badge font cold starts too.
-      if ($null -ne $warmRect) {
-        try {
-          [void][OSK]::SnapPendingHashes()
-          [void][OSK]::SnapPendingJpeg(900, 68, [int[]]@([int]$warmRect.X), [int[]]@([int]$warmRect.Y), [int[]]@(100), [int[]]@(60), [int[]]@(1))
-        } catch {}
-      }
-      # Warm the settle-sample path on the foreground's auto crop so the first
-      # live action does not pay DIB allocation and first-capture cold costs.
-      try {
-        $sfg = Get-ForegroundInfo
-        $smon = Resolve-MonitorSpec 'auto' $sfg
-        $scap = Get-CaptureRect $sfg 'auto' $smon
-        [OSK]::WarmSettleSample([int]$scap.x, [int]$scap.y, [int]$scap.w, [int]$scap.h)
-      } catch {}
-      return $true
-    }
-    'uia' {
-      $maxNodes = 400; if ($req.maxNodes) { $maxNodes = [int]$req.maxNodes }
-      $maxItems = 48; if ($req.maxItems) { $maxItems = [int]$req.maxItems }
-      $hwnd = [long]0; if ($req.hwnd) { $hwnd = [long]$req.hwnd }
-      $budgetMs = 350; if ($req.budgetMs) { $budgetMs = [int]$req.budgetMs }
-      if ($budgetMs -lt 1) { $budgetMs = 1 }; if ($budgetMs -gt 5000) { $budgetMs = 5000 }
-      $items = Uia-Items $maxNodes $maxItems $hwnd -NoCache:([bool]$req.nocache) -BudgetMs $budgetMs
-      return [pscustomobject]@{ items = @($items) }
-    }
-    'shortcuts' {
-      $maxNodes = 600; if ($req.maxNodes) { $maxNodes = [int]$req.maxNodes }
-      $maxItems = 160; if ($req.maxItems) { $maxItems = [int]$req.maxItems }
-      $maxMs = 1500; if ($req.maxMs) { $maxMs = [int]$req.maxMs }
-      if ($maxNodes -lt 20) { $maxNodes = 20 }; if ($maxNodes -gt 2000) { $maxNodes = 2000 }
-      if ($maxItems -lt 1) { $maxItems = 1 }; if ($maxItems -gt 500) { $maxItems = 500 }
-      if ($maxMs -lt 100) { $maxMs = 100 }; if ($maxMs -gt 5000) { $maxMs = 5000 }
-      $hwnd = [long]0; if ($req.hwnd) { $hwnd = [long]$req.hwnd }
-      return (Uia-MenuShortcuts $maxNodes $maxItems $maxMs $hwnd)
-    }
-    'invoke' {
-      if ($req.dry) { return $true }
-      $iid = [string]$req.iid
-      $entry = [OSK]::FindUiaHandle($iid)
-      if ($null -eq $entry) { throw 'That control handle is stale.' }
-      $borrow = [bool]$req.borrow
-      $target = [long]0; if ($req.targetHwnd) { $target = [long]$req.targetHwnd }
-      if ($borrow) { [OSK]::RememberInvokeForeground() }
-      try {
-        $pat = $null
-        try {
-          $pat = $entry.el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-        } catch [System.InvalidOperationException] {
-          # .NET throws localizable "element does not support the requested
-          # pattern" text; normalize it so engine fallback never depends on OS locale.
-          throw 'Control has no InvokePattern.'
-        }
-        if ($null -eq $pat) { throw 'Control has no InvokePattern.' }
-        $pat.Invoke()
-        # Invoke already succeeded: a failed foreground restore must never turn
-        # this into an ambiguous error (the caller could retry and double-click).
-        if ($borrow) { try { Start-Sleep -Milliseconds 60; [OSK]::RestoreAfterBackground($target) } catch {} }
-        return $true
-      } catch {
-        if ($borrow) { try { [OSK]::RestoreAfterBackground($target) } catch {} }
-        try { [OSK]::RemoveUiaHandle($iid) } catch {}
-        throw
-      }
-    }
-    'setvalue' {
-      if ($req.dry) { return $true }
-      $iid = [string]$req.iid
-      $entry = [OSK]::FindUiaHandle($iid)
-      if ($null -eq $entry) { throw 'That control handle is stale.' }
-      $isPass = [bool]$entry.sensitive
-      if (-not $isPass) { try { $isPass = [bool]$entry.el.Current.IsPassword } catch {} }
-      if ($isPass) { throw 'SensitiveFieldRefused: Refusing to set a password or sensitive field.' }
-      $borrow = [bool]$req.borrow
-      $target = [long]0; if ($req.targetHwnd) { $target = [long]$req.targetHwnd }
-      if ($borrow) { [OSK]::RememberInvokeForeground() }
-      try {
-        $pat = $entry.el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-        if ($null -eq $pat) { if ($borrow) { [OSK]::RestoreAfterBackground($target) }; return $false }
-        $pat.SetValue([string]$req.text)
-        # Restore failures happen after SetValue already succeeded; they must
-        # never fall into the catch below and return $false ("did not work"),
-        # which would invite the engine/model to click + type over the new value.
-        if ($borrow) {
-          try { Start-Sleep -Milliseconds 40; [OSK]::RestoreAfterBackground($target) } catch {}
-        }
-        return $true
-      } catch {
-        if ($borrow) { try { [OSK]::RestoreAfterBackground($target) } catch {} }
-        $msg = [string]$_.Exception.Message
-        if ($msg -match 'password|sensitive') { throw }
-        return $false
-      }
-    }
-    'borrow_begin' {
-      $target = [long]0; if ($req.targetHwnd) { $target = [long]$req.targetHwnd }
-      $ok = [OSK]::BorrowBegin($target)
-      return [pscustomobject]@{ ok = [bool]$ok; foreground = [OSK]::ForegroundLong() }
-    }
-    'borrow_end' {
-      $flags = [OSK]::BorrowEnd()
-      return [pscustomobject]@{
-        flags = $flags;
-        restoredForeground = (($flags -band 1) -ne 0);
-        restoredCursor = (($flags -band 2) -ne 0);
-        keptForeground = (($flags -band 4) -ne 0)
-      }
-    }
-    'borrow_release' {
-      $flags = [OSK]::BorrowRelease()
-      return [pscustomobject]@{
-        restoredForeground = (($flags -band 1) -ne 0);
-        restoredCursor = (($flags -band 2) -ne 0)
-      }
-    }
-    'borrow_reset' {
-      [OSK]::BorrowReset()
-      return [pscustomobject]@{ reset = $true }
-    }
-    'ocr' {
-      $maxEdge = 1024; if ($req.maxEdge) { $maxEdge = [int]$req.maxEdge }
-      $ocrRect = $null
-      if ($null -ne $req.rect) { $ocrRect = $req.rect }
-      elseif ($null -ne $req.monitor) {
-        $mon = Resolve-MonitorSpec $req.monitor (Get-ForegroundInfo)
-        $ocrRect = @($mon.left, $mon.top, $mon.width, $mon.height)
-      }
-      return (Ocr-Screen $maxEdge $ocrRect)
-    }
-    'focus' {
-      $fg = Get-ForegroundInfo
-      $hwnd = [long]$fg.hwnd
-      return [pscustomobject]@{ hwnd = "$hwnd"; rect = [OSK]::WindowRect($hwnd); field = (Get-FocusedFieldInfo $hwnd) }
-    }
-    'clipboard' {
-      $src = New-Object System.Drawing.Bitmap([string]$req.png)
-      $rect = New-Object System.Drawing.Rectangle([int]$req.x, [int]$req.y, [math]::Max(1, [int]$req.w), [math]::Max(1, [int]$req.h))
-      $crop = $src.Clone($rect, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
-      [System.Windows.Forms.Clipboard]::SetImage($crop)
-      $crop.Dispose(); $src.Dispose()
-      return $true
-    }
-    default { throw "Unknown action: $($req.action)" }
-  }
-}
-
-# Dedicated one-shot shortcut scan mode: separate process so menu expansion
-# never blocks the long-lived RPC host used for snapshots/input.
-if ($Shortcuts) {
-  try {
-    $line = [Console]::In.ReadLine()
-    if ($null -eq $line) { throw 'missing shortcut scan payload' }
-    $spec = $line | ConvertFrom-Json
-    $h = [long]0
-    if ($null -ne $spec.hwnd) { $h = [long]$spec.hwnd }
-    $res = Uia-MenuShortcuts ([int]$spec.maxNodes) ([int]$spec.maxItems) ([int]$spec.maxMs) $h
-    [Console]::Out.WriteLine(($res | ConvertTo-Json -Depth 8 -Compress))
-    [Console]::Out.Flush()
-  } catch {
-    [Console]::Error.WriteLine("$($_.Exception.Message)")
-    exit 1
-  }
-  exit 0
-}
-
-while ($true) {
-  $line = [Console]::In.ReadLine()
-  if ($null -eq $line) { break }
-  if (-not $line.Trim()) { continue }
-  $id = $null
-  try {
-    $req = $line | ConvertFrom-Json
-    $id = $req.id
-    $res = Handle-Request $req
-    # Snapshot and zoom responses carry a large base64 JPEG string. Swap it
-    # for a placeholder during ConvertTo-Json and splice it back afterwards;
-    # base64 only uses [A-Za-z0-9+/=], so the placeholder cannot collide and
-    # needs no JSON escaping itself.
-    $jpeg = $null
-    if ($null -ne $res -and $res.PSObject.Properties['jpeg']) {
-      $jv = $res.jpeg
-      if ($jv -is [string] -and $jv.Length -gt 2048) {
-        $jpeg = $jv
-        $res.jpeg = '__OSK_JPEG__'
-      }
-    }
-    try {
-      $serialized = [pscustomobject]@{ id = $id; ok = $true; result = $res } | ConvertTo-Json -Depth 8 -Compress
-    } finally {
-      if ($null -ne $jpeg) { $res.jpeg = $jpeg }
-    }
-    if ($null -ne $jpeg) { $serialized = $serialized.Replace('__OSK_JPEG__', $jpeg) }
-    [Console]::Out.WriteLine($serialized)
-  } catch {
-    $msg = "$($_.Exception.Message)"
-    [Console]::Out.WriteLine(([pscustomobject]@{ id = $id; ok = $false; error = $msg } | ConvertTo-Json -Depth 4 -Compress))
-  }
+# PowerShell orchestration lives in scripts/host/*; the native C# core stays in OSK above.
+foreach ($hostModule in @('shortcuts', 'capture', 'windows', 'rpc')) {
+  . (Join-Path $PSScriptRoot "host\$hostModule.ps1")
 }
