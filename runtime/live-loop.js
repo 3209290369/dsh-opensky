@@ -10,7 +10,7 @@ import { planRound } from '../live-round.js'
 import { WorkflowRecorder } from '../workflows.js'
 import { liveInstructions, normalizeMonitorArg } from './live-contract.js'
 import { buildInitialUserText, summarizeRoundResults } from './live-loop-format.js'
-import { normalizeLiveArgs, buildLiveRunNotes, finalizeLiveRecording } from './live-loop-finalize.js'
+import { normalizeLiveArgs, buildLiveRunNotes, finalizeLiveRecording, shouldHandoffLive } from './live-loop-finalize.js'
 import { resolveMonitorCount, dispatchLiveRound, appendRoundResults } from './live-loop-round.js'
 import { resetTaskWindows, clearTaskWindows } from './live-task-window.js'
 
@@ -154,7 +154,7 @@ export const liveLoopMethods = {
         // Refresh physical display count before planning the complete turn.
         const monitorCount = await resolveMonitorCount(this, calls)
         live.check()
-        const plan = planRound(calls, round, value => normalizeMonitorArg(value, monitorCount))
+        const plan = planRound(calls, round, value => normalizeMonitorArg(value, monitorCount), { allowOpenBatch: true })
         const callBlocks = plan.calls
         consecutiveInvalid = plan.error ? consecutiveInvalid + 1 : 0
         if (consecutiveInvalid > 3) throw Error(`Invalid tool call: ${plan.error}`)
@@ -207,6 +207,11 @@ export const liveLoopMethods = {
           reason = 'paused'
           error = reflection.message || 'Paused · No visible progress after 3 consecutive actions. Human help needed.'
           this.diag({ type: 'reflection-pause', round, message: error, reflection })
+          break
+        }
+        if (shouldHandoffLive(plan, results, stop)) {
+          say = ''
+          reason = 'handoff'
           break
         }
         if (round === maxRounds) { reason = 'max-rounds'; break }

@@ -683,6 +683,14 @@ fn draw_numbered(rgb: &mut [u8], nw: i32, nh: i32, sx: f64, sy: f64, ox: i32, oy
     }
 }
 
+fn unstable_probe_requested(defer_unstable: bool, settle_check: bool, settle_diff: Option<&Value>) -> bool {
+    defer_unstable
+        && settle_check
+        && settle_diff
+            .map(|diff| !crate::focus_state::settle_diff_stable(diff))
+            .unwrap_or(false)
+}
+
 pub fn snap_json(
     req: &Value,
     max_edge: i32,
@@ -707,6 +715,7 @@ pub fn snap_json(
     };
     let settle_check = req.get("settleCheck").and_then(Value::as_bool).unwrap_or(false);
     let use_prefetch = req.get("usePrefetch").and_then(Value::as_bool).unwrap_or(false);
+    let defer_unstable = req.get("deferUnstable").and_then(Value::as_bool).unwrap_or(false);
     let prefetched = if use_prefetch { take_prefetch(fg, cap) } else { None };
     let prefetch_ready = prefetched.is_some();
     struct CapturedSnapshot {
@@ -722,6 +731,7 @@ pub fn snap_json(
         hash_compute_ms: u64,
         scale_ms: u64,
         worker_ms: u64,
+        probe: bool,
     }
     let (items, uia_ms, uia_prefetched, captured) = std::thread::scope(|scope| -> Result<(Vec<UiaItem>, u64, bool, CapturedSnapshot), String> {
         let capture_worker = scope.spawn(|| -> Result<CapturedSnapshot, String> {
@@ -754,6 +764,24 @@ pub fn snap_json(
                 None
             };
             let settle_ms = settle_start.elapsed().as_millis() as u64;
+            if unstable_probe_requested(defer_unstable, settle_check, settle_diff.as_ref()) {
+                let worker_ms = worker_start.elapsed().as_millis() as u64;
+                return Ok(CapturedSnapshot {
+                    scaled_rgb: Vec::new(),
+                    deferred_frame: None,
+                    visual_hash: String::new(),
+                    pixel_hash: String::new(),
+                    before_diff: None,
+                    settle_diff,
+                    hash_ms: 0,
+                    capture_ms,
+                    settle_ms,
+                    hash_compute_ms: 0,
+                    scale_ms: 0,
+                    worker_ms,
+                    probe: true,
+                });
+            }
             let pre_stable = prefetch_ready
                 && settle_diff.as_ref().map(crate::focus_state::settle_diff_stable).unwrap_or(false);
             if pre_stable {
@@ -786,6 +814,7 @@ pub fn snap_json(
                     hash_compute_ms,
                     scale_ms: 0,
                     worker_ms,
+                    probe: false,
                 });
             }
             let hash_compute_start = Instant::now();
@@ -823,6 +852,7 @@ pub fn snap_json(
                 hash_compute_ms,
                 scale_ms,
                 worker_ms,
+                probe: false,
             })
         });
         let uia_start = Instant::now();
@@ -835,6 +865,9 @@ pub fn snap_json(
             let captured = capture_worker
                 .join()
                 .map_err(|_| "capture worker panicked".to_string())??;
+            if captured.probe {
+                return Ok((Vec::new(), 0, false, captured));
+            }
             let stable = captured
                 .settle_diff
                 .as_ref()
@@ -850,6 +883,20 @@ pub fn snap_json(
             crate::uia::register_handles(&mut items);
             let uia_ms = uia_start.elapsed().as_millis() as u64;
             return Ok((items, uia_ms, used_prefetch, captured));
+        }
+        if defer_unstable {
+            let captured = capture_worker
+                .join()
+                .map_err(|_| "capture worker panicked".to_string())??;
+            if captured.probe {
+                return Ok((Vec::new(), 0, false, captured));
+            }
+            let uia_start = Instant::now();
+            let mut items = scan_numbered(fg_hw, &extra, cap);
+            assign_stable_ids(&mut items, &prev);
+            crate::uia::register_handles(&mut items);
+            let uia_ms = uia_start.elapsed().as_millis() as u64;
+            return Ok((items, uia_ms, false, captured));
         }
         let mut items = scan_numbered(fg_hw, &extra, cap);
         assign_stable_ids(&mut items, &prev);
@@ -873,7 +920,39 @@ pub fn snap_json(
         hash_compute_ms,
         mut scale_ms,
         mut worker_ms,
+        probe,
     } = captured;
+    if probe {
+        let mut out = json!({
+            "settleProbe": true,
+            "settleDiff": settle_diff.unwrap_or(Value::Null),
+            "bytes": 0,
+            "capture": {
+                "x": cap.left,
+                "y": cap.top,
+                "w": cap.width,
+                "h": cap.height,
+                "mode": cap_mode,
+            },
+            "foreground": fg.clone(),
+        });
+        if req.get("timings").and_then(Value::as_bool).unwrap_or(false) {
+            out["timings"] = json!({
+                "prep": prep_ms,
+                "uia": uia_ms,
+                "uiaPrefetched": false,
+                "hash": hash_ms,
+                "capture": capture_ms,
+                "settle": settle_ms,
+                "hashCompute": hash_compute_ms,
+                "scale": scale_ms,
+                "worker": worker_ms,
+                "render": 0,
+                "probe": 1,
+            });
+        }
+        return Ok(out);
+    }
     let items_sig = item_signature(&items);
 
     let unchanged = reuse_matches(
@@ -1167,6 +1246,19 @@ mod tests {
             let frame = crate::capture::CaptureFrame { rgb: std::sync::Arc::new(rgb), width: w, height: h };
             assert_eq!(compute_hashes(&frame), reference(&frame), "hash mismatch at {w}x{h}");
         }
+    }
+
+    #[test]
+    fn unstable_probe_requires_defer_check_and_unstable_diff() {
+        let unstable = json!({ "mismatch": false, "changed": 5000, "total": 800000 });
+        let stable = json!({ "mismatch": false, "changed": 10, "total": 800000 });
+        let mismatch = json!({ "mismatch": true, "changed": 1, "total": 1 });
+        assert!(unstable_probe_requested(true, true, Some(&unstable)));
+        assert!(unstable_probe_requested(true, true, Some(&mismatch)));
+        assert!(!unstable_probe_requested(false, true, Some(&unstable)));
+        assert!(!unstable_probe_requested(true, false, Some(&unstable)));
+        assert!(!unstable_probe_requested(true, true, Some(&stable)));
+        assert!(!unstable_probe_requested(true, true, None));
     }
 
     #[test]

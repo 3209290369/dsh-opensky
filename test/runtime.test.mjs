@@ -20,7 +20,8 @@ import { runGuardedCall } from '../runtime/live-call-start-batch.js'
 import { liveCallStartMethods } from '../runtime/live-call-start.js'
 import { finishDeferredReflection } from '../runtime/engine-steps.js'
 import { appendDiag } from '../runtime/diagnostics.js'
-import { toleranceSettle, parseSettleSample, settleWindowStart, deferToleranceSettle } from '../runtime/live-settle-diff.js'
+import { toleranceSettle, parseSettleSample, settleDiffUnstable, settleWindowStart, deferToleranceSettle } from '../runtime/live-settle-diff.js'
+import { acquireFrame, probeCaptureResult } from '../runtime/capture.js'
 
 const bounds = { x: -1280, y: -100, width: 1280, height: 1024 }
 const fg = { hwnd: '10', pid: 1, title: 'Editor', process: 'Editor', rect: [-1280, -100, 1280, 1024], dpi: 120 }
@@ -709,6 +710,9 @@ test('deferred tolerance settle checks settleDiff inside the snapshot without a 
   assert.equal(out, stable)
   assert.equal(seen.length, 1)
   assert.equal(seen[0].settleCheck, true)
+  assert.equal(seen[0].deferUnstable, true)
+  assert.equal(typeof seen[0].settleUnstable, 'function')
+  assert.equal(typeof seen[0].settleDeadline, 'number')
   assert.equal(seen[0].keepOcr, false)
 })
 
@@ -811,6 +815,215 @@ test('deferred settle retries unstable snapshot frames and falls back when the h
   assert.equal(calls.length, 2)
   assert.equal(calls[0].settleCheck, true)
   assert.equal('settleCheck' in calls[1], false)
+})
+
+test('settleDiffUnstable uses the same tolerance boundary as the deferred loop', () => {
+  assert.equal(settleDiffUnstable(null), false)
+  assert.equal(settleDiffUnstable({ mismatch: true, changed: 9999, total: 800000 }), false)
+  assert.equal(settleDiffUnstable({ mismatch: false, changed: 9999, total: 0 }), false)
+  assert.equal(settleDiffUnstable({ mismatch: false, changed: 400, total: 1000 }), false)
+  assert.equal(settleDiffUnstable({ mismatch: false, changed: 401, total: 1000 }), true)
+  assert.equal(settleDiffUnstable({ mismatch: false, changed: 1200, total: 800000 }), false)
+  assert.equal(settleDiffUnstable({ mismatch: false, changed: 1201, total: 800000 }), true)
+})
+
+function deferredCaptureFixture(frames) {
+  const base = '100:{X=0,Y=0,Width=1000,Height=800}:'
+  const fg = { hwnd: '100', pid: 1, title: 'Calc', rect: [0, 0, 1000, 800], dpi: 96 }
+  const capture = { x: 0, y: 0, w: 1000, h: 800, mode: 'window' }
+  const reqs = []
+  const saved = []
+  let n = 0
+  const driver = {
+    hostKind: 'rust',
+    async markSample() { return base + 'a' },
+    async settleSample() { return base + 'a' },
+    async diffMark() { return { mismatch: false, changed: 0, total: 800000 } },
+    async prefetchUia() { return { ok: true, items: 0 } },
+    async foreground() { return fg },
+    async snap(req) {
+      reqs.push(req)
+      const frame = frames[Math.min(n++, frames.length - 1)]
+      if (frame.probe) {
+        return {
+          settleProbe: true, settleDiff: frame.settleDiff, foreground: fg, capture,
+          monitor: { index: 1 }, monitors: [{ index: 1 }],
+          timings: { prep: 1, capture: 2, settle: 3, uia: 0, render: 0 },
+        }
+      }
+      if (frame.reused) {
+        return {
+          unchanged: true, items: [], foreground: fg, capture, monitor: { index: 1 }, monitors: [{ index: 1 }],
+          visualHash: 'v1', pixelHash: 'p1', itemsSig: 's1',
+          settleDiff: { mismatch: false, changed: 10, total: 800000 },
+        }
+      }
+      return {
+        jpeg: Buffer.from(frame.jpeg), items: [], foreground: fg, capture, width: 1000, height: 800,
+        screen: { x: 0, y: 0, width: 1000, height: 800 }, monitor: { index: 1 }, monitors: [{ index: 1 }],
+        visualHash: 'v1', pixelHash: 'p1', itemsSig: 's1', scaledWidth: 1000, scaledHeight: 800,
+        settleDiff: frame.settleDiff,
+      }
+    },
+  }
+  const runner = new LiveRunner({
+    route: { model: 'test', provider: 'local' }, llm: {},
+    engine: { guard: null, exclusive: f => f() }, driver,
+    attachments: {
+      async saveImages(list) {
+        saved.push(...list)
+        return [`att-${saved.length}`]
+      },
+    },
+  })
+  runner.som = true
+  runner.snapCrop = 'auto'
+  return { driver, runner, reqs, saved }
+}
+
+test('deferred settle keeps unstable frames out of attachments and finalizes a pending reuse once', async () => {
+  const fixture = deferredCaptureFixture([
+    { jpeg: 'pending-frame', settleDiff: { mismatch: false, changed: 5000, total: 800000 } },
+    { reused: true },
+  ])
+  const { driver, runner, reqs, saved } = fixture
+  const state = await deferToleranceSettle(driver, {
+    monitor: 'auto', sampleCrop: 'auto', t0: performance.now(), minMs: 1, maxMs: 400, delay: async () => {},
+  })
+  const out = await state.run(runner, {})
+  assert.equal(reqs.length, 2)
+  assert.equal(reqs[0].numbers, true)
+  assert.equal(reqs[1].reuse.visualHash, 'v1', 'pending frame must still offer native reuse hints')
+  assert.equal(reqs[1].reuse.pixelHash, 'p1')
+  assert.equal(saved.length, 1, 'the rejected unstable frame must not reach attachments')
+  assert.equal(saved[0].data.toString(), 'pending-frame')
+  assert.equal(out.ref, 'att-1')
+  assert.equal(out.pending, false)
+  assert.equal(runner.lastSnap.ref, 'att-1')
+  assert.equal(runner.lastSnap.jpeg.toString(), 'pending-frame')
+})
+
+test('deferred settle drops a pending unstable frame when a later fresh frame becomes stable', async () => {
+  const { driver, runner, reqs, saved } = deferredCaptureFixture([
+    { jpeg: 'unstable-frame', settleDiff: { mismatch: false, changed: 5000, total: 800000 } },
+    { jpeg: 'stable-frame', settleDiff: { mismatch: false, changed: 10, total: 800000 } },
+  ])
+  const state = await deferToleranceSettle(driver, {
+    monitor: 'auto', sampleCrop: 'auto', t0: performance.now(), minMs: 1, maxMs: 400, delay: async () => {},
+  })
+  const out = await state.run(runner, {})
+  assert.equal(reqs.length, 2)
+  assert.equal(reqs[1].reuse.visualHash, 'v1')
+  assert.equal(saved.length, 1, 'only the accepted stable frame is saved')
+  assert.equal(saved[0].data.toString(), 'stable-frame')
+  assert.equal(out.ref, 'att-1')
+  assert.equal(out.pending, false)
+})
+
+test('deferred save falls back to immediate saving near the settle deadline', async () => {
+  const { runner, reqs, saved } = deferredCaptureFixture([
+    { jpeg: 'near-deadline', settleDiff: { mismatch: false, changed: 5000, total: 800000 } },
+  ])
+  const out = await runner.captureFrame({
+    settleCheck: true, deferUnstable: true, settleUnstable: settleDiffUnstable,
+    settleDeadline: performance.now() + 10,
+  })
+  assert.equal(reqs.length, 1)
+  assert.equal(saved.length, 1, 'a frame near the deadline must still receive a saved reference')
+  assert.equal(out.ref, 'att-1')
+  assert.equal(out.pending, false)
+})
+
+test('probe snapshots are accepted without jpeg and mapped to a pending probe result', async () => {
+  const probe = {
+    settleProbe: true, settleDiff: { mismatch: false, changed: 5000, total: 800000 },
+    foreground: fg, monitor: { index: 1 }, capture: { x: 0, y: 0, w: 1000, h: 800, mode: 'window' },
+    timings: { prep: 2, capture: 3, settle: 4, uia: 0, render: 0 },
+  }
+  let snaps = 0
+  const driver = {
+    async snap(req) {
+      snaps++
+      assert.equal(req.settleCheck, true)
+      assert.equal(req.deferUnstable, true)
+      return probe
+    },
+  }
+  const img = await acquireFrame(driver, { settleCheck: true, deferUnstable: true }, {}, null, null, () => {})
+  assert.equal(img, probe)
+  assert.equal(snaps, 1)
+  const events = []
+  const out = probeCaptureResult({ diag: (e) => events.push(e) }, img, performance.now() - 5)
+  assert.equal(out.probe, true)
+  assert.equal(out.pending, true)
+  assert.equal(out.ref, null)
+  assert.equal(out.controls, '')
+  assert.equal(out.obsId, null)
+  assert.equal(out.fg, probe.foreground)
+  assert.deepEqual(out.settleDiff, probe.settleDiff)
+  assert.deepEqual(out.capture, probe.capture)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].type, 'snapshot-probe')
+  assert.equal(events[0].perf.hostUiaMs, 0)
+  assert.equal(events[0].perf.hostRenderMs, 0)
+})
+
+test('probe snapshots never count as stable and the deadline falls back to a plain full snapshot', async () => {
+  const base = '100:{X=0,Y=0,Width=1000,Height=800}:'
+  const fgNow = { hwnd: '100', rect: [0, 0, 1000, 800] }
+  const driver = {
+    hostKind: 'rust',
+    async markSample() { return base + 'a' },
+    async foreground() { return fgNow },
+    async settleSample() {}, async markScreen() {}, async diffMark() {},
+  }
+  const pending = await deferToleranceSettle(driver, {
+    monitor: 'auto', sampleCrop: 'auto', t0: performance.now(), minMs: 1, maxMs: 500, delay: async () => {},
+  })
+  pending.t0 = performance.now(); pending.maxMs = 500
+  const seen = []
+  const probe = { ref: null, probe: true, pending: true, fg: fgNow, settleDiff: { mismatch: false, changed: 5, total: 800000 } }
+  const full = { ref: 'r2', fg: fgNow, settleDiff: { mismatch: false, changed: 5, total: 800000 } }
+  const out = await pending.run({
+    async annotatedSnap(o) { seen.push(o); return seen.length === 1 ? probe : full },
+  }, {})
+  assert.equal(out, full)
+  assert.equal(seen.length, 2)
+  assert.equal(seen[0].deferUnstable, true)
+  assert.equal(seen[1].deferUnstable, true)
+
+  const deadline = await deferToleranceSettle(driver, {
+    monitor: 'auto', sampleCrop: 'auto', t0: performance.now(), minMs: 1, maxMs: 500, delay: async () => {},
+  })
+  deadline.t0 = performance.now() - deadline.maxMs - 100
+  const fallback = []
+  const plain = { ref: 'plain', fg: fgNow }
+  const out2 = await deadline.run({
+    async annotatedSnap(o) {
+      fallback.push(o)
+      return o.settleCheck ? { ref: null, probe: true, pending: true, fg: fgNow, settleDiff: { mismatch: false, changed: 1, total: 800000 } } : plain
+    },
+  }, {})
+  assert.equal(out2, plain)
+  assert.equal(fallback.length, 2)
+  assert.equal(fallback[0].settleCheck, true)
+  assert.equal(fallback[0].deferUnstable, false)
+  assert.equal('settleCheck' in fallback[1], false)
+})
+
+test('captureFrame returns a probe result without saving or replacing lastSnap', async () => {
+  const { runner, reqs, saved } = deferredCaptureFixture([
+    { probe: true, settleDiff: { mismatch: false, changed: 5000, total: 800000 } },
+  ])
+  const out = await runner.captureFrame({ settleCheck: true, deferUnstable: true })
+  assert.equal(reqs.length, 1)
+  assert.equal(reqs[0].settleCheck, true)
+  assert.equal(reqs[0].deferUnstable, true)
+  assert.equal(out.probe, true)
+  assert.equal(out.pending, true)
+  assert.equal(out.ref, null)
+  assert.equal(saved.length, 0)
+  assert.equal(runner.lastSnap ?? null, null)
 })
 
 test('settling waits through changing frames, re-marks the baseline and accepts the next stable pair', async () => {
@@ -2013,6 +2226,9 @@ test('appendDiag keeps only numeric perf fields and drops free text', () => {
     const row = JSON.parse(readFileSync(file, 'utf8').trim())
     assert.deepEqual(row.perf, { totalMs: 123.5, rpcBy: { snap: 12.3, state: 4 } })
     assert.equal(JSON.stringify(row).includes('Secret'), false)
+    appendDiag(file, { type: 'run-end', reason: 'handoff', rounds: 1 })
+    const handoffRow = JSON.parse(readFileSync(file, 'utf8').trim().split('\n').pop())
+    assert.equal(handoffRow.reason, 'handoff', 'handoff must not be normalized to paused in live.log')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

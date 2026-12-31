@@ -56,12 +56,14 @@ export function failLiveHud(hud, runError) {
 }
 
 export function finishLiveHud({ hud, out, helperStop, resolution }) {
-  const finalPhase = out.reason === 'done' ? 'done' : (out.error && !helperStop) ? 'error' : 'paused'
+  const finalPhase = (out.reason === 'done' || out.reason === 'handoff') ? 'done' : (out.error && !helperStop) ? 'error' : 'paused'
   const finalMsg = resolution?.action === 'message'
     ? '已收到你的消息'
     : resolution?.action === 'resume'
       ? '已结束接管，由你继续操作'
-      : ((out.notes && out.notes[0]) || out.reason || '')
+      : out.reason === 'handoff'
+        ? '最后动作已完成，结果已交回答题'
+        : ((out.notes && out.notes[0]) || out.reason || '')
   hud.finishAndStop({
     phase: finalPhase,
     message: finalMsg,

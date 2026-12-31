@@ -14,13 +14,23 @@ export const captureAdvice = {
   permission: '当前桌面不允许截图。请手动回到正常桌面后再试。',
 }
 
+export function probeCaptureResult(host, img, startedAt) {
+  const ms = Math.round((performance.now() - startedAt) * 10) / 10
+  const t = img.timings && typeof img.timings === 'object' ? img.timings : {}
+  host?.diag?.({ type: 'snapshot-probe', ms, perf: { totalMs: ms, acquireMs: ms, hostPrepMs: t.prep, hostCaptureMs: t.capture, hostSettleMs: t.settle, hostUiaMs: t.uia, hostRenderMs: t.render } })
+  return {
+    ref: null, controls: '', obsId: null, fg: img.foreground || null, monitor: img.monitor || null,
+    capture: img.capture || null, beforeDiff: null, settleDiff: img.settleDiff || null, pending: true, probe: true,
+  }
+}
+
 export async function acquireFrame(driver, request, plain, previous, signal, diag) {
   for (let attempt = 0; attempt < 2; attempt++) {
     signal?.throwIfAborted()
     try {
       const img = await driver.snap(attempt ? plain : request)
       signal?.throwIfAborted()
-      if (img?.jpeg?.length || (img?.unchanged === true && previous?.ref && !attempt && request.reuse)) return img
+      if (img?.jpeg?.length || img?.settleProbe === true || (img?.unchanged === true && (previous?.ref || previous?.pending) && !attempt && request.reuse)) return img
       throw Error('Snapshot contains no image data.')
     } catch (error) {
       signal?.throwIfAborted()

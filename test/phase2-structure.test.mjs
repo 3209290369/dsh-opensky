@@ -1637,6 +1637,10 @@ test('phase6 tool-live split keeps result shaping and HUD lifecycle helpers outs
   assert.equal(offCalled, true)
   assert.equal(host.activeTakeover, null)
   assert.equal(calls[1].phase, 'paused')
+  hudHelpers.finishLiveHud({ hud: { finishAndStop: (o) => calls.push(o) }, out: { reason: 'handoff', elapsedMs: 5, notes: ['handoff note'] }, helperStop: null, resolution: null })
+  assert.equal(calls[2].phase, 'done')
+  assert.equal(calls[2].action, '完成')
+  assert.match(calls[2].message, /最后动作已完成/)
 })
 
 test('phase6 live frames snap split keeps captureFrame in its own method module behind the snap group', async () => {
@@ -1659,7 +1663,7 @@ test('phase6 live frames snap split keeps captureFrame in its own method module 
   ])
   assert.equal(typeof cap.liveFrameCaptureMethods.captureFrame, 'function')
   const capSrc = readFileSync(new URL(capRel, root), 'utf8')
-  assert.match(capSrc, /import \{ acquireFrame \} from '\.\/capture\.js'/)
+  assert.match(capSrc, /import \{ acquireFrame, probeCaptureResult \} from '\.\/capture\.js'/)
   assert.match(capSrc, /import \{ bindCapture \} from '\.\/observation\.js'/)
   assert.match(capSrc, /from '\.\/live-frames-capture-state\.js'/)
   assert.doesNotMatch(capSrc, /liveFrameSnapMethods/)
@@ -4455,7 +4459,7 @@ test('phase6 driver-capture split separates marks/diffs, snapshots/recording and
           ? { changed: 2, total: 4, mismatch: true, target: { changed: 1, total: 2, mismatch: false } }
           : { nomark: true }
         if (method === 'snap') return {
-          jpeg: Buffer.from('hi').toString('base64'), unchanged: true, bytes: 2,
+          jpeg: Buffer.from('hi').toString('base64'), unchanged: true, bytes: 2, settleProbe: payload.deferUnstable === true,
           items: [{ id: 1 }], itemsSig: 'sig', visualHash: 'v', pixelHash: 'p', capture: 'dxgi',
           screen: { w: 100, h: 100 }, monitor: 1, monitors: [{ index: 1 }], virtualScreen: { w: 200, h: 100 },
           scaled: { width: 640, height: 480 }, foreground: { title: 'App' },
@@ -4545,6 +4549,12 @@ test('phase6 driver-capture split separates marks/diffs, snapshots/recording and
     assert.deepEqual(calls.at(-1).payload, {
       maxEdge: 800, quality: 60, timings: true, numbers: true, settleCheck: true, usePrefetch: true,
     })
+    assert.equal(withSettle.settleProbe, false)
+    const withProbe = await call('snap', { maxEdge: 800, quality: 60, numbers: true, settleCheck: true, deferUnstable: true })
+    assert.deepEqual(calls.at(-1).payload, {
+      maxEdge: 800, quality: 60, timings: true, numbers: true, settleCheck: true, deferUnstable: true,
+    })
+    assert.equal(withProbe.settleProbe, true)
 
     assert.deepEqual(await call('crop', 'in.png', { x: 1, y: 2, w: 3, h: 4 }, 'out.png'), { cropped: true })
     assert.deepEqual(calls.at(-1).payload, { png: 'in.png', out: 'out.png', x: 1, y: 2, w: 3, h: 4 })
@@ -6756,7 +6766,7 @@ test('phase6 live-loop split isolates formatting and run-boundary recording help
   const finalizeMod = await import('../runtime/live-loop-finalize.js')
   const { liveLoopMethods } = await import('../runtime/live-loop.js')
   assert.deepEqual(Object.keys(formatMod).sort(), ['buildInitialUserText', 'buildToolResultParts', 'summarizeRoundResults'])
-  assert.deepEqual(Object.keys(finalizeMod).sort(), ['buildLiveRunNotes', 'finalizeLiveRecording', 'normalizeLiveArgs'])
+  assert.deepEqual(Object.keys(finalizeMod).sort(), ['buildLiveRunNotes', 'finalizeLiveRecording', 'normalizeLiveArgs', 'shouldHandoffLive'])
   assert.deepEqual(Object.keys(liveLoopMethods), ['run'])
 
   assert.deepEqual(finalizeMod.normalizeLiveArgs('  hi  ', {}), {
@@ -6880,6 +6890,10 @@ test('phase6 live-loop split isolates formatting and run-boundary recording help
   assert.deepEqual(finalizeMod.buildLiveRunNotes({ reason: 'error', error: '', maxSeconds: 90, maxRounds: 20 }), ['error'])
   assert.deepEqual(finalizeMod.buildLiveRunNotes({ reason: 'paused', error: 'help', maxSeconds: 90, maxRounds: 20 }), ['help'])
   assert.deepEqual(finalizeMod.buildLiveRunNotes({ reason: 'paused', error: '', maxSeconds: 90, maxRounds: 20 }), ['paused'])
+  const handoffNotes = finalizeMod.buildLiveRunNotes({ reason: 'handoff', error: '', maxSeconds: 90, maxRounds: 20 })
+  assert.equal(handoffNotes.length, 1)
+  assert.match(handoffNotes[0], /Final action batch executed/)
+  assert.match(handoffNotes[0], /continue with opensky_act\/opensky_live/)
   assert.deepEqual(finalizeMod.buildLiveRunNotes({ reason: 'custom', error: '', maxSeconds: 90, maxRounds: 20 }), ['custom'])
 
   const resolveCalls = []
@@ -7137,6 +7151,10 @@ test('phase6 live-frames-capture split extracts request, surface, metadata and l
   const noReuseReq = state.buildCaptureRequest({ ...baseReq, som: true, prev: { ...prev, visualHash: '' } })
   assert.equal('reuse' in noReuseReq.request, false)
   assert.equal('prevItems' in noReuseReq.request, true)
+  const pendingReq = state.buildCaptureRequest({ ...baseReq, som: true, prev: { ...prev, ref: null, pending: true } })
+  assert.equal(pendingReq.request.reuse.visualHash, 'v1', 'a pending snapshot with retained hashes can still offer reuse')
+  assert.equal(state.buildCaptureRequest({ ...baseReq, som: true, prev: { ...prev, ref: null, pending: true, itemsSig: '' } }).request.reuse, undefined)
+  assert.equal(state.sameFrameBytes({ jpeg: Buffer.from('same') }, { ref: null, pending: true, jpeg: Buffer.from('same') }, false), false)
   const beforeReq = state.buildCaptureRequest({
     ...baseReq, som: true, beforeDiff: true, beforeTarget: { x: 1.4, y: 2.6, w: 3.2, h: 4.8 },
   })
@@ -7148,6 +7166,9 @@ test('phase6 live-frames-capture split extracts request, surface, metadata and l
   const prefetchReq = state.buildCaptureRequest({ ...baseReq, som: true, usePrefetch: true })
   assert.equal(prefetchReq.request.usePrefetch, true)
   assert.equal('usePrefetch' in state.buildCaptureRequest({ ...baseReq, som: false, usePrefetch: true }).request, false)
+  const deferReq = state.buildCaptureRequest({ ...baseReq, som: true, deferUnstable: true })
+  assert.equal(deferReq.request.deferUnstable, true)
+  assert.equal('deferUnstable' in state.buildCaptureRequest({ ...baseReq, som: false, deferUnstable: true }).request, false)
 
   const samePrev = { ref: 'r', jpeg: Buffer.from('same') }
   assert.equal(state.sameFrameBytes({ jpeg: Buffer.from('same') }, samePrev, false), true)

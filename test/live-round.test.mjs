@@ -1,7 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { LiveRunner } from '../live.js'
+import { LiveRunner, desktopDeclaration } from '../live.js'
 import { planRound } from '../live-round.js'
+import { runLiveBlock } from '../runtime/live-round-dispatch.js'
+import { shouldHandoffLive } from '../runtime/live-loop-finalize.js'
+import { liveOutput } from '../runtime/plugin-contracts-live-output.js'
 import { actions, tool, validate } from '../commands.js'
 
 const click = JSON.stringify({ steps: [{ action: 'click', x: 50, y: 50, effect: 'none' }] })
@@ -40,6 +43,76 @@ function simulate({ args = [], finish = 'tool-calls', first = {}, text = '', ext
   })
   return runner.run('test').then(out => ({ out, requests, executions }))
 }
+
+test('finish:true on the final desktop call hands the fresh screenshot to the caller without another model round', async () => {
+  const requests = [], executions = []
+  const runner = new LiveRunner({
+    route: { provider: 'local-test', model: 'simulated' },
+    attachments: { async saveImages() { return ['fixture'] } },
+    driver: {
+      async snap() { return { jpeg: Buffer.from('fixture') } },
+      async activity() { return { idle: 999999 } },
+    },
+    engine: {
+      exclusive: fn => fn(),
+      async runSteps(steps) { executions.push(steps); return { result: 'Clicked', notes: [], marks: [] } },
+    },
+    llm: {
+      async *stream({ messages }) {
+        requests.push(messages)
+        if (requests.length > 1) {
+          yield { type: 'text-delta', index: 0, text: 'should not be requested' }
+          yield { type: 'finish', reason: { kind: 'completed' } }
+          return
+        }
+        yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: JSON.stringify({
+          steps: [{ action: 'click', x: 50, y: 50, effect: 'none' }], finish: true,
+        }) }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      },
+    },
+  })
+  const out = await runner.run('test finish handoff')
+  assert.equal(requests.length, 1, 'no closing live model round is requested')
+  assert.equal(executions.length, 1)
+  assert.equal(out.reason, 'handoff')
+  assert.equal(out.rounds, 1)
+  assert.equal(out.say, '')
+  assert.equal(out.lastImage, 'fixture')
+  assert.equal(out.log.length, 1)
+  assert.equal(out.log[0].actions[0].result, 'Clicked')
+  assert.match(out.notes[0], /Final action batch executed/)
+  const text = liveOutput.render({}, {
+    say: out.say, reason: out.reason, rounds: out.rounds, elapsedMs: 12, notes: out.notes, log: out.log, image: 'attached',
+  })[0].text
+  assert.match(text, /Final action batch executed/)
+  assert.match(text, /已附最后一张截图/)
+})
+
+test('finish:true is ignored for pause, failures and non-clean results; default without it stays unchanged', async () => {
+  assert.equal(desktopDeclaration.parameters.properties.finish.type, 'boolean')
+  const args = JSON.stringify({ steps: [{ action: 'click', x: 50, y: 50, effect: 'none' }], finish: true })
+  const planned = planRound([{ id: 'c1', index: 0, name: 'desktop', args }], 1, () => {})
+  assert.equal(planned.calls[0].finish, true)
+  assert.equal(planned.calls[0].steps.some(s => 'finish' in s), false)
+  const without = planRound([{ id: 'c1', index: 0, name: 'desktop', args: click }], 1, () => {})
+  assert.equal('finish' in without.calls[0], false)
+  const good = { out: { ref: 'img', res: {} } }
+  assert.equal(shouldHandoffLive(planned, [good], null), true)
+  assert.equal(shouldHandoffLive(planned, [{ out: { ref: 'img', res: { reflection: { pause: true, message: 'x' } } } }], null), false)
+  assert.equal(shouldHandoffLive(planned, [{ out: { ref: 'img', res: {} } }], 'replan'), false)
+  assert.equal(shouldHandoffLive(planned, [{ out: { res: {} } }], null), false)
+  assert.equal(shouldHandoffLive(planned, [{ out: { ref: 'img', res: {}, snapError: 'no frame' } }], null), false)
+  assert.equal(shouldHandoffLive(planned, [{ out: { ref: 'img', res: { stale: true } } }], null), false)
+  assert.equal(shouldHandoffLive(planned, [{ out: { ref: 'img', res: { interrupted: 'wait-timeout' } } }], null), false)
+  assert.equal(shouldHandoffLive(planned, [good, good], null), false)
+  assert.equal(shouldHandoffLive({ calls: [planned.calls[0], planned.calls[0]] }, [good, good], null), false)
+
+  const paused = await simulate({ args: [args], first: { reflection: { pause: true, message: 'human needed' } } })
+  assert.equal(paused.out.reason, 'paused')
+  assert.equal(paused.requests.length, 1)
+  assert.doesNotMatch(paused.out.notes.join('\n'), /Final action batch executed/)
+})
 
 test('empty responses and missing tool calls cannot report success', async () => {
   for (const finish of ['stop', 'completed', 'tool-calls']) {
@@ -258,4 +331,123 @@ test('local group validation rejects unsafe inner actions, nesting and oversized
   }], 1, () => {})
   assert.match(afterOpen.error, /Inspect the new window/)
   assert.equal(afterOpen.calls[0].steps, undefined)
+})
+
+test('live open batch executes open plus keyboard tail in one round and hands off with finish:true', async () => {
+  const requests = [], executions = [], refs = []
+  let frame = 0
+  const runner = new LiveRunner({
+    route: { provider: 'local-test', model: 'simulated' },
+    liveSettleMs: 0,
+    attachments: { async saveImages() { const ref = `shot-${refs.length + 1}`; refs.push(ref); return [ref] } },
+    driver: {
+      async snap() { return { jpeg: Buffer.from(`frame-${++frame}`) } },
+      async activity() { return { idle: 999999 } },
+    },
+    engine: {
+      exclusive: fn => fn(),
+      async runSteps(steps) {
+        executions.push(steps.map(s => s.action).join('+'))
+        if (steps[0]?.action === 'open') return { result: 'Calculator focused. NEXT desktop call MUST be ONE batch containing both type and press.', notes: [], marks: [] }
+        return { result: 'Typed 238*47+156 and pressed enter.', notes: [], marks: [] }
+      },
+    },
+    llm: { async *stream({ messages }) {
+      requests.push(messages)
+      yield { type: 'tool-call-delta', index: 0, id: 'c1', name: 'desktop', argumentsDelta: JSON.stringify({
+        steps: [
+          { action: 'open', text: 'calculator', effect: 'none' },
+          { action: 'type', text: '238*47+156', effect: 'none' },
+          { action: 'press', text: 'enter', effect: 'none' },
+        ],
+        finish: true,
+      }) }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    } },
+  })
+  const out = await runner.run('open calculator and compute')
+  assert.deepEqual(executions, ['open', 'type+press'])
+  assert.equal(requests.length, 1)
+  assert.equal(out.reason, 'handoff')
+  assert.equal(out.rounds, 1)
+  assert.deepEqual(out.log[0].actions.map(a => a.steps), [['open', 'type', 'press']])
+  assert.match(out.log[0].actions[0].result, /^Calculator focused; continued with the remaining actions in the same call\./)
+  assert.match(out.log[0].actions[0].result, /Typed 238\*47\+156 and pressed enter\./)
+  assert.equal(out.lastImage, refs.at(-1))
+  assert.match(out.notes[0], /Final action batch executed/)
+})
+
+test('live open batch shares readiness validation and merges receipts/perf across its two stages', async () => {
+  const openResult = 'Calculator focused. NEXT desktop call MUST be ONE batch containing both type and press.'
+  const fallbackResult = 'Opened Notepad. A startup path alert or restored tab may still be present: inspect the fresh frame before typing.'
+  const makeRunner = (openText, { openSnapError = null, restError = null } = {}) => {
+    const calls = [], progress = []
+    const runner = {
+      turnObsId: 'obs-before', currentObsId: 'obs-before',
+      onProgress: (ev) => progress.push(ev),
+      startCall(block, steps, signal, options = {}) {
+        calls.push({ block, steps, options, turnObsId: this.turnObsId })
+        if (steps[0]?.action === 'open') {
+          this.currentObsId = 'obs-open'
+          return { promise: Promise.resolve({
+            res: { result: openText, notes: [], trace: [{ action: 'open' }] },
+            ref: 'open-shot', attachImage: true, obsId: 'obs-open', snapError: openSnapError,
+            beforeObs: { id: 'obs-before' }, afterObs: { id: 'obs-open' },
+            perf: { callMs: 100, stepsMs: 60, zoomMs: 0, settleMs: 0, refreshMs: 20 },
+          }) }
+        }
+        if (restError) return { promise: Promise.reject(restError) }
+        this.currentObsId = 'obs-done'
+        return { promise: Promise.resolve({
+          res: { result: 'Typed 238*47+156 and pressed enter.', notes: [], trace: [{ action: 'type' }, { action: 'press' }] },
+          ref: 'done-shot', attachImage: true, obsId: 'obs-done', snapError: null,
+          beforeObs: { id: 'obs-open' }, afterObs: { id: 'obs-done' },
+          perf: { callMs: 80, stepsMs: 30, zoomMs: 0, settleMs: 20, refreshMs: 10 },
+        }) }
+      },
+    }
+    return { runner, calls, progress }
+  }
+  const steps = [
+    { action: 'open', text: 'calculator', effect: 'none' },
+    { action: 'type', text: '238*47+156', effect: 'none' },
+    { action: 'press', text: 'enter', effect: 'none' },
+  ]
+  const block = { id: 'c1', index: 0, name: 'desktop', args: '{}', steps }
+  const signal = new AbortController().signal
+
+  const ok = makeRunner(openResult)
+  const out = await runLiveBlock(ok.runner, block, steps, signal, 3)
+  assert.deepEqual(ok.calls.map(c => c.steps.map(s => s.action).join('+')), ['open', 'type+press'])
+  assert.equal(ok.calls[0].options.lightFinalWhen({ result: openResult }), true)
+  assert.equal(ok.calls[0].options.lightFinalWhen({ result: fallbackResult }), false)
+  assert.equal(ok.calls[1].options.lightFinalWhen, undefined)
+  assert.equal(ok.calls[1].turnObsId, 'obs-open', 'the tail binds to the fresh open observation')
+  assert.deepEqual(ok.progress, [{ type: 'call-start', round: 3, id: 'c1', steps: ['open', 'type', 'press'] }])
+  assert.match(out.res.result, /^Calculator focused; continued with the remaining actions in the same call\./)
+  assert.match(out.res.result, /Typed 238\*47\+156 and pressed enter\./)
+  assert.deepEqual(out.res.trace, [{ action: 'open' }, { action: 'type' }, { action: 'press' }])
+  assert.equal(out.ref, 'done-shot')
+  assert.deepEqual(out.beforeObs, { id: 'obs-before' })
+  assert.deepEqual(out.perf, { callMs: 180, stepsMs: 90, zoomMs: 0, settleMs: 20, refreshMs: 30 })
+
+  const fallback = makeRunner(fallbackResult)
+  const stopped = await runLiveBlock(fallback.runner, block, steps, signal, 1)
+  assert.deepEqual(fallback.calls.map(c => c.steps.map(s => s.action).join('+')), ['open'], 'unverified open must stop before the tail')
+  assert.equal(stopped.ref, 'open-shot')
+  assert.equal(stopped.res.result, fallbackResult)
+  assert.equal(stopped.openBatchStopped, true)
+  assert.equal(shouldHandoffLive({ calls: [{ finish: true }] }, [{ block, out: stopped }], null), false, 'an unverified open batch must not hand off early')
+
+  const snapFailed = makeRunner(openResult, { openSnapError: 'no frame' })
+  const bad = await runLiveBlock(snapFailed.runner, block, steps, signal, 1)
+  assert.deepEqual(snapFailed.calls.map(c => c.steps.map(s => s.action).join('+')), ['open'], 'failed open capture must stop before the tail')
+  assert.equal(bad.snapError, 'no frame')
+
+  const restFailed = makeRunner(openResult, { restError: Error('boom') })
+  await assert.rejects(
+    () => runLiveBlock(restFailed.runner, block, steps, signal, 1),
+    /The open step \(calculator\) already executed; the remaining 2 step\(s\) failed: boom\. Inspect the screen before retrying\./,
+  )
+  assert.deepEqual(restFailed.calls.map(c => c.steps.map(s => s.action).join('+')), ['open', 'type+press'])
 })

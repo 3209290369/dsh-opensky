@@ -2,7 +2,7 @@
 import { buildToolResultParts } from './live-loop-format.js'
 import { resetTakeoverState } from './tool-act-session.js'
 import { folderPath } from './driver-apps-paths.js'
-import { openBatchPrefix } from './live-round-plan.js'
+import { openBatchPrefix, openBatchReady, isOpenReadyResult } from './live-round-plan.js'
 
 const pad2 = (n) => String(n).padStart(2, '0')
 // Every act receipt ends with the local clock and the Desktop folder so the
@@ -59,17 +59,6 @@ const noteCompletedSave = (out, beforeFg, afterFg, afterTitle, steps = []) => {
   }
 }
 
-const OPEN_READY = {
-  notepad: {
-    match: /^Opened Notepad with a fresh blank tab\./,
-    summary: 'Opened Notepad with a fresh blank tab; continued with the remaining actions in the same call.',
-  },
-  calculator: {
-    match: /^Calculator focused\./,
-    summary: 'Calculator focused; continued with the remaining actions in the same call.',
-  },
-}
-const isOpenReadyResult = (res) => Object.values(OPEN_READY).some((rule) => rule.match.test(String(res?.result || '').trim()))
 const round1 = (n) => Math.round(n * 10) / 10
 const putNum = (target, key, value) => {
   if (typeof value === 'number' && Number.isFinite(value)) target[key] = round1(value)
@@ -210,8 +199,8 @@ export async function runActOpenBatch({ runner, steps, args, signal }) {
     lightFinalWhen: (res) => isOpenReadyResult(res),
   })
   if (!first.ok) return first
-  const ready = OPEN_READY[prefix.app]
-  if (!ready?.match.test(String(first.result || '').trim())) return first
+  const ready = openBatchReady(prefix.app, first.result)
+  if (!ready) return first
   let second
   try {
     second = await runActCall({ runner, steps: rest, args: { ...args, steps: rest }, signal })

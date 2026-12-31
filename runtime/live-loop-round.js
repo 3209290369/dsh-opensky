@@ -1,6 +1,7 @@
 // Per-round execution helpers for live-loop: monitor count refresh, call dispatch and result message assembly.
 import { randomUUID } from 'node:crypto'
 import { parseArgs, dispatchRound } from '../live-round.js'
+import { runLiveBlock } from './live-round-dispatch.js'
 import { buildToolResultParts } from './live-loop-format.js'
 
 export async function resolveMonitorCount(runner, calls) {
@@ -37,10 +38,8 @@ function roundCallPerf(results) {
 
 export async function dispatchLiveRound(runner, plan, round, live, lastImage) {
   const actionStart = performance.now()
-  const { results, stop, failure } = await dispatchRound(plan, live, block => {
-    runner.onProgress?.({ type: 'call-start', round, id: block.id, steps: block.steps.map(s => s.action) })
-    return runner.startCall(block, block.steps, live.signal).promise
-  }, message => runner.recoverCall(message, live))
+  const { results, stop, failure } = await dispatchRound(plan, live, block =>
+    runLiveBlock(runner, block, block.steps, live.signal, round), message => runner.recoverCall(message, live))
   runner.latestZoom = results.findLast(r => r.out)?.out?.zoomRef ?? null
   for (const { out } of results) {
     if (out?.snapError) lastImage = null

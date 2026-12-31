@@ -5,12 +5,12 @@ export const driverCaptureSnapMethods = {
   // monitor: "auto" (foreground window's monitor), "primary", "all" (virtual
   // desktop) or a 1-based monitor index; null keeps the host default (primary).
   // numbers:true asks for numbered Set-of-Mark badges and items alongside the JPEG.
-  async snap({ maxEdge = 1024, quality = 68, numbers = false, crop = null, rect = null, prevItems = null, reuse = null, reuseSample = false, monitor = null, beforeDiff = false, beforeTarget = null, settleCheck = false, usePrefetch = false } = {}) {
+  async snap({ maxEdge = 1024, quality = 68, numbers = false, crop = null, rect = null, prevItems = null, reuse = null, reuseSample = false, monitor = null, beforeDiff = false, beforeTarget = null, settleCheck = false, usePrefetch = false, deferUnstable = false } = {}) {
     const payload = { maxEdge, quality, timings: true }
     if (numbers) payload.numbers = true
     if (crop) payload.crop = crop
     if (reuseSample) payload.reuseSample = true
-    if (settleCheck) payload.settleCheck = true; if (usePrefetch) payload.usePrefetch = true
+    if (settleCheck) payload.settleCheck = true; if (usePrefetch) payload.usePrefetch = true; if (deferUnstable) payload.deferUnstable = true
     if (beforeDiff) {
       payload.beforeDiff = true
       const t = Array.isArray(beforeTarget) ? beforeTarget : (beforeTarget && typeof beforeTarget === 'object'
@@ -42,7 +42,7 @@ export const driverCaptureSnapMethods = {
     return {
       jpeg: out.jpeg ? Buffer.from(out.jpeg, 'base64') : null,
       ...(typeof out.jpeg === 'string' && out.jpeg ? { jpegBase64: out.jpeg } : {}),
-      unchanged: out.unchanged === true,
+      unchanged: out.unchanged === true, settleProbe: out.settleProbe === true,
       bytes: out.bytes,
       ...(Array.isArray(out.items) ? { items: out.items } : {}),
       ...(out.itemsSig ? { itemsSig: out.itemsSig } : {}),

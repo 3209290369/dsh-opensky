@@ -19,8 +19,18 @@ const BLOCKED_LIVE_SHORTCUTS = {
 }
 const OPEN_FOLLOW_ACTIONS = new Set(['press', 'type', 'waitFor'])
 const OPEN_BATCH_APPS = new Set(['notepad', 'calculator'])
+const OPEN_READY = {
+  notepad: {
+    match: /^Opened Notepad with a fresh blank tab\./,
+    summary: 'Opened Notepad with a fresh blank tab; continued with the remaining actions in the same call.',
+  },
+  calculator: {
+    match: /^Calculator focused\./,
+    summary: 'Calculator focused; continued with the remaining actions in the same call.',
+  },
+}
 
-// `opensky_act` may combine a ready app launch with deterministic keyboard steps.
+// `opensky_act` and `opensky_live` may combine a ready app launch with deterministic keyboard steps.
 // The runner splits the batch internally and continues only after the app is verified ready.
 export function openBatchPrefix(steps) {
   if (!Array.isArray(steps) || steps.length < 2) return null
@@ -30,6 +40,17 @@ export function openBatchPrefix(steps) {
   if (!OPEN_BATCH_APPS.has(app)) return null
   if (!steps.slice(1).every((step) => OPEN_FOLLOW_ACTIONS.has(step?.action))) return null
   return { app }
+}
+
+export function openBatchReady(app, value) {
+  const rule = OPEN_READY[app]
+  if (!rule) return null
+  const text = typeof value === 'string' ? value.trim() : String(value?.result || '').trim()
+  return rule.match.test(text) ? rule : null
+}
+
+export function isOpenReadyResult(res) {
+  return Object.keys(OPEN_READY).some((app) => !!openBatchReady(app, res))
 }
 
 export function parseArgs(raw) {
@@ -59,7 +80,7 @@ export function planRound(calls, round, checkMonitor, { allowOpenBatch = false }
         }
         clampLiveWait(step)
       }
-      return { ...call, id, steps }
+      return { ...call, id, steps, ...(input.finish === true ? { finish: true } : {}) }
     } catch (err) {
       return { ...call, id, error: err.message || 'invalid desktop actions' }
     }

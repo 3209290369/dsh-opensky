@@ -5,7 +5,7 @@ const num = (v) => (v == null || typeof v === 'boolean' || (typeof v === 'string
 // default) with the Set-of-Mark crop and previous-frame reuse hints.
 export function buildCaptureRequest({
   monitor, fallbackMonitor, snapMaxEdge, snapQuality, som, canSnap, snapCrop, prev, reuseSample,
-  beforeDiff, beforeTarget, settleCheck, usePrefetch,
+  beforeDiff, beforeTarget, settleCheck, usePrefetch, deferUnstable,
 }) {
   const monPref = monitor != null && String(monitor).trim() ? String(monitor).trim() : (fallbackMonitor || 'auto')
   const opts = { maxEdge: snapMaxEdge, quality: snapQuality, monitor: monPref }
@@ -14,6 +14,7 @@ export function buildCaptureRequest({
     request = { ...opts, numbers: true, crop: snapCrop }
     if (reuseSample) request.reuseSample = true
     if (settleCheck) request.settleCheck = true
+    if (deferUnstable) request.deferUnstable = true
     if (usePrefetch) request.usePrefetch = true
     if (beforeDiff) {
       request.beforeDiff = true
@@ -22,7 +23,7 @@ export function buildCaptureRequest({
       }
     }
     if (prev?.fullItems?.length || prev?.items?.length) request.prevItems = (prev?.fullItems?.length ? prev.fullItems : prev.items)
-    if (prev?.ref && prev?.capture && prev?.visualHash && prev?.pixelHash && prev?.itemsSig) {
+    if ((prev?.ref || prev?.pending) && prev?.capture && prev?.visualHash && prev?.pixelHash && prev?.itemsSig) {
       request.reuse = {
         hwnd: String(prev.fg?.hwnd ?? ''),
         title: String(prev.fg?.title ?? ''),

@@ -24,6 +24,20 @@ function limitFor(total) {
   return Math.max(MIN_CHANGED, Math.floor(total * CHANGE_SHARE))
 }
 
+export function settleDiffUnstable(diff) {
+  return !!(diff && diff.mismatch !== true && diff.total > 0 && diff.changed > limitFor(diff.total))
+}
+
+async function finalizePending(host, snap, signal) {
+  if (!snap?.pending || snap.ref) return snap
+  const cur = host.lastSnap
+  if (!cur?.pending || !cur.jpeg || typeof host.saveFrame !== 'function') return snap
+  const ref = await host.saveFrame(cur.jpeg, signal)
+  cur.ref = ref; cur.pending = false
+  snap.ref = ref; snap.pending = false
+  return snap
+}
+
 export const SETTLE_BACKDATE_MAX_MS = 20
 
 // Credit only the short post-action bookkeeping (after-state focus probe etc.)
@@ -99,17 +113,18 @@ async function snapshotWithSettle(host, args, state, signal) {
     signal?.throwIfAborted()
     const usePrefetch = state.prefetched === true
     state.prefetched = false
+    const deferUnstable = state.t0 + state.maxMs - performance.now() > 120
     const snap = fallback
       ? await host.annotatedSnap(args)
-      : await host.annotatedSnap({ ...args, settleCheck: true, ...(usePrefetch ? { usePrefetch: true } : {}) })
+      : await host.annotatedSnap({ ...args, settleCheck: true, deferUnstable, settleUnstable: settleDiffUnstable, settleDeadline: state.t0 + state.maxMs, ...(usePrefetch ? { usePrefetch: true } : {}) })
     signal?.throwIfAborted()
     if (fallback) return snap
     const diff = snap?.settleDiff
     const sameFg = fgKey(snap?.fg) === state.baseline.fg
     if (sameFg && diff && diff.mismatch !== true && diff.total > 0) {
-      if (diff.changed <= limitFor(diff.total)) return snap
+      if (!snap?.probe && diff.changed <= limitFor(diff.total)) return finalizePending(host, snap, signal)
       const left = state.maxMs - (performance.now() - state.t0)
-      if (left <= 0) return snap
+      if (left <= 0) return snap?.probe ? await host.annotatedSnap(args) : finalizePending(host, snap, signal)
       await delay(Math.min(FRAME_GAP_MS, left), undefined, { signal })
       continue
     }

@@ -64,7 +64,7 @@ test('package manifest declares DSH 0.4 compatibility metadata', () => {
   assert.equal(pkg.dsh.manifestVersion, 1)
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml')
   assert.deepEqual(pkg.dsh.bundle.platforms, ['win32'])
-  assert.equal(pkg.version, '2.1.4')
+  assert.equal(pkg.version, '2.1.5')
   assert.equal(pkg.files.includes('native/'), false, 'package files must not pull in native/openskyd/target build artifacts')
   assert.ok(pkg.files.includes('native/openskyd/src/'))
   assert.ok(pkg.files.includes('scripts/'))
